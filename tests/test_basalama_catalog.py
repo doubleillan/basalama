@@ -1,0 +1,213 @@
+"""CPU-only unit tests for basalama catalog, NTFS junction/cycle safety, and module validation."""
+
+from __future__ import annotations
+
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+_REPO = str(Path(__file__).resolve().parent.parent)
+if _REPO not in sys.path:
+    sys.path.insert(0, _REPO)
+
+from basalama.catalog import ModelCatalog
+from basalama.config import BasalamaConfig, resolve_config
+from basalama.modules import apply as apply_modules
+from basalama.modules import view as view_modules
+
+
+def _pack_gguf_str(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return struct.pack("<Q", len(b)) + b
+
+
+def _write_minimal_gguf(
+    path: Path,
+    *,
+    arch: str,
+    name: str,
+    layers: int = 4,
+    experts: int = 0,
+    embd: int = 2048,
+    ple_width: int | None = None,
+    ple_rows: int | None = None,
+    ple_tensor_only: bool = False,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    kvs: list[tuple[str, int, bytes]] = []
+    if not ple_tensor_only:
+        kvs.append(("general.architecture", 8, _pack_gguf_str(arch)))
+        kvs.append(("general.name", 8, _pack_gguf_str(name)))
+        kvs.append((f"{arch}.block_count", 4, struct.pack("<I", layers)))
+        kvs.append((f"{arch}.embedding_length", 4, struct.pack("<I", embd)))
+        kvs.append((f"{arch}.context_length", 4, struct.pack("<I", 16384)))
+        if experts > 0:
+            kvs.append((f"{arch}.expert_count", 4, struct.pack("<I", experts)))
+        if ple_width is not None:
+            # array of uint32 [1]
+            kvs.append((f"{arch}.ple.layers", 9, struct.pack("<IQI", 4, 1, 1)))
+            kvs.append((f"{arch}.embedding_length_per_layer_input", 4, struct.pack("<I", ple_width)))
+            kvs.append((f"{arch}.ple.head_vocab_sizes", 9, struct.pack("<IQI", 4, 1, 1000)))
+            kvs.append((f"{arch}.ple.head_offsets", 9, struct.pack("<IQI", 4, 1, 0)))
+
+    tensors: list[tuple[str, list[int], int, int]] = []
+    if ple_tensor_only and ple_width is not None and ple_rows is not None:
+        tensors.append(("per_layer_token_embd.weight", [ple_width, ple_rows], 8, 0))  # Q8_0
+    else:
+        tensors.append(("token_embd.weight", [embd, 32], 1, 0))  # F16
+
+    buf = bytearray()
+    buf += b"GGUF"
+    buf += struct.pack("<IQQ", 3, len(tensors), len(kvs))
+    for k, vtype, payload in kvs:
+        buf += _pack_gguf_str(k)
+        buf += struct.pack("<I", vtype)
+        buf += payload
+    for tname, shape, ttype, toff in tensors:
+        buf += _pack_gguf_str(tname)
+        buf += struct.pack("<I", len(shape))
+        for d in shape:
+            buf += struct.pack("<Q", d)
+        buf += struct.pack("<IQ", ttype, toff)
+    path.write_bytes(bytes(buf))
+
+
+class BasalamaCatalogAndModulesTest(unittest.TestCase):
+    def test_models_dir_resolution_priority(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            local_cfg = root / "local_config.json"
+            local_cfg.write_text(json.dumps({"models_dir": str(root / "from_local")}), encoding="utf-8")
+
+            old_env = os.environ.get("BASALAMA_MODELS_DIR")
+            try:
+                os.environ["BASALAMA_MODELS_DIR"] = str(root / "from_env")
+                c1 = resolve_config(models_dir_arg=root / "from_cli", local_config_path=local_cfg)
+                self.assertEqual(c1.models_dir, root / "from_cli")
+                self.assertEqual(c1.models_dir_source, "cli")
+
+                c2 = resolve_config(local_config_path=local_cfg)
+                self.assertEqual(c2.models_dir, root / "from_env")
+                self.assertEqual(c2.models_dir_source, "env:BASALAMA_MODELS_DIR")
+
+                del os.environ["BASALAMA_MODELS_DIR"]
+                c3 = resolve_config(local_config_path=local_cfg)
+                self.assertEqual(c3.models_dir, root / "from_local")
+                self.assertEqual(c3.models_dir_source, "local_config")
+            finally:
+                if old_env is None:
+                    os.environ.pop("BASALAMA_MODELS_DIR", None)
+                else:
+                    os.environ["BASALAMA_MODELS_DIR"] = old_env
+
+    def test_mismatched_filename_excludes_attachments_and_archives(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            models_dir = root / "models"
+            cache_dir = root / "cache"
+            # Folder name != gguf filename
+            _write_minimal_gguf(
+                models_dir / "qwen4_35b_q4" / "Qwen4-35B-A3B-UD-Q4_K_XL-nomtp.gguf",
+                arch="qwen4exp",
+                name="Qwen4-35B-A3B",
+                layers=40,
+                experts=256,
+                ple_width=128,
+            )
+            # Archive & intermediate files must NOT be registered as bodies
+            _write_minimal_gguf(
+                models_dir / "qwen4_35b_q4" / "archive" / "old.gguf",
+                arch="qwen4exp",
+                name="Old",
+            )
+            (models_dir / "qwen4_35b_q4" / "convert.gguf.tmp").write_bytes(b"GGUF")
+            # Attachment engram must NOT be registered as a chat model
+            _write_minimal_gguf(
+                models_dir / "attachments" / "engram" / "qwen4-engram.gguf",
+                arch="qwen4exp",
+                name="engram",
+                ple_width=128,
+                ple_rows=1024,
+                ple_tensor_only=True,
+            )
+            # Dense model without PLE
+            _write_minimal_gguf(
+                models_dir / "gemma4-12b" / "gemma4-12b.gguf",
+                arch="gemma4",
+                name="Gemma4-12B",
+                layers=48,
+                experts=0,
+                embd=3840,
+            )
+
+            cfg = BasalamaConfig(
+                repo_root=root,
+                models_dir=models_dir,
+                models_dir_source="test",
+                cache_dir=cache_dir,
+                readonly_mmproj_bindings=None,
+                default_engine_exe=None,
+                default_engine_source="none",
+            )
+            cat = ModelCatalog(cfg)
+            models = cat.refresh()
+            self.assertEqual(set(models.keys()), {"qwen4_35b_q4", "gemma4-12b"})
+            self.assertEqual(Path(models["qwen4_35b_q4"]["path"]).name, "Qwen4-35B-A3B-UD-Q4_K_XL-nomtp.gguf")
+
+            # Compatible engram passes
+            mv = view_modules(cat, models["qwen4_35b_q4"])
+            self.assertEqual(len(mv["engram"]), 1)
+            self.assertEqual(mv["engram"][0]["compatibility"], "compatible")
+            applied = apply_modules(cat, models["qwen4_35b_q4"], {"engram-module": "qwen4-engram.gguf"})
+            self.assertIsNotNone(applied["engram_path"])
+
+            # Incompatible engram on dense model is rejected
+            with self.assertRaises(ValueError):
+                apply_modules(cat, models["gemma4-12b"], {"engram-module": "qwen4-engram.gguf"})
+
+            # Nonexistent module is rejected
+            with self.assertRaises(ValueError):
+                apply_modules(cat, models["qwen4_35b_q4"], {"engram-module": "does-not-exist.gguf"})
+
+    def test_ntfs_junction_and_cycle_prevention(self) -> None:
+        if os.name != "nt":
+            self.skipTest("NTFS junction test is Windows-only")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            models_dir = root / "models"
+            ext_dir = root / "external_drive" / "jmodel"
+            _write_minimal_gguf(ext_dir / "ext-model.gguf", arch="qwen4exp", name="ExtModel", layers=40, experts=256)
+            models_dir.mkdir(parents=True, exist_ok=True)
+
+            # Create junction models/jmodel -> external_drive/jmodel
+            jpath = models_dir / "jmodel"
+            res = subprocess.run(["cmd", "/c", "mklink", "/J", str(jpath), str(ext_dir)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            # Create a cycle junction inside ext_dir pointing back to ext_dir
+            cycle = ext_dir / "loop_back"
+            res2 = subprocess.run(["cmd", "/c", "mklink", "/J", str(cycle), str(ext_dir)], capture_output=True, text=True)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+
+            cfg = BasalamaConfig(
+                repo_root=root,
+                models_dir=models_dir,
+                models_dir_source="test",
+                cache_dir=root / "cache",
+                readonly_mmproj_bindings=None,
+                default_engine_exe=None,
+                default_engine_source="none",
+            )
+            cat = ModelCatalog(cfg)
+            models = cat.refresh()
+            self.assertIn("jmodel", models)
+            self.assertTrue(models["jmodel"]["is_junction"])
+            self.assertEqual(len(cat.warnings), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,419 @@
+"""Module library, compatibility inspection, selection validation, and application.
+
+Ported from illama/dev/tools/illama/cluster/model_modules.py and expert_ranks.py:
+- Separates body weights from optional modules (engram, mmproj, mtp/dflash/dspark, rank).
+- Never infers compatibility from filename alone.
+- Uses header metadata, explicit read-only bindings, and geometry checks; marks
+  insufficient evidence as `unchecked` rather than guessing.
+- Distinguishes discoverable library entries (`library`/`view`) from explicitly
+  selected & applied inference modules (`validate_selection`/`apply`).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import struct
+from pathlib import Path
+from typing import Any, Optional
+
+from .catalog import ModelCatalog
+from .gguf_meta import read_gguf_header
+
+MODULE_KINDS = ("engram", "mmproj", "mtp", "rank")
+OPTION_KEYS = ("engram-module", "mmproj-module", "mtp-module", "rank-module")
+SUPPORTED_PLE_TYPES = {"IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "Q4_0", "BF16", "I8"}
+MAX_RANK_BYTES = 32 * 1024 * 1024
+
+
+def _path_key(path: str | Path) -> str:
+    return os.path.normcase(os.path.realpath(str(path)))
+
+
+def _asset_id(prefix: str, path: Path) -> str:
+    key = _path_key(path)
+    return f"{prefix}:{hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]}"
+
+
+def _read_readonly_mmproj_bindings(catalog: ModelCatalog) -> list[dict[str, Any]]:
+    path = catalog.config.readonly_mmproj_bindings
+    if not path or not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        rows = data.get("bindings", [])
+        return rows if isinstance(rows, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def inspect_rank_file(path: Path) -> dict[str, Any]:
+    """Inspect STRP or pairs-i32 rank file without mutating anything."""
+    st = path.stat()
+    if not 8 <= st.st_size <= MAX_RANK_BYTES:
+        raise ValueError("rank file size must be between 8 bytes and 32 MiB")
+    raw = path.read_bytes()
+    if raw[:4] == b"STRP":
+        if len(raw) < 24:
+            raise ValueError("truncated STRP header")
+        version, nl, ne, slots, n = struct.unpack_from("<5I", raw, 4)
+        if version != 1 or not (1 <= nl <= 4096 and 1 <= ne <= 65536 and nl * ne <= 2_000_000):
+            raise ValueError("invalid STRP dimensions")
+        if not (0 < n <= nl * ne) or slots < n or len(raw) != 24 + n * 4 + nl * ne * 4:
+            raise ValueError("invalid STRP length")
+        pairs = tuple(struct.iter_unpack("<HH", raw[24 : 24 + n * 4]))
+        fmt = "strp"
+    else:
+        if len(raw) % 8 != 0:
+            raise ValueError("unsupported rank format (expected STRP or int32 pairs)")
+        pairs = tuple(struct.iter_unpack("<ii", raw))
+        if not pairs or any(l < 0 or e < 0 for l, e in pairs):
+            raise ValueError("negative indices in pairs-i32 rank file")
+        nl = max(l for l, _ in pairs) + 1
+        ne = max(e for _, e in pairs) + 1
+        fmt = "pairs-i32"
+    totals = [0] * nl
+    for l, e in pairs:
+        if l >= nl or e >= ne:
+            raise ValueError("rank index out of range")
+        totals[l] += 1
+    return {
+        "id": _asset_id("rank", path),
+        "label": path.name,
+        "path": str(path),
+        "format": fmt,
+        "layers": nl,
+        "experts": ne,
+        "ranked": len(pairs),
+        "covered_layers": [l for l, count in enumerate(totals) if count == ne],
+        "bytes": st.st_size,
+    }
+
+
+def _walk_attachments(folder: Path, extensions: tuple[str, ...]) -> list[Path]:
+    """Walk attachment folder safely, following junctions without duplicates or cycles."""
+    if not folder.is_dir():
+        return []
+    found: list[Path] = []
+    visited_dirs: set[str] = set()
+    visited_files: set[str] = set()
+
+    def _visit(cur: Path, depth: int) -> None:
+        if depth > 6:
+            return
+        try:
+            ckey = _path_key(cur)
+        except OSError:
+            return
+        if ckey in visited_dirs:
+            return
+        visited_dirs.add(ckey)
+        try:
+            entries = sorted(cur.iterdir(), key=lambda p: p.name.casefold())
+        except OSError:
+            return
+        for entry in entries:
+            if entry.is_dir():
+                _visit(entry, depth + 1)
+            elif entry.is_file() and entry.suffix.lower() in extensions:
+                try:
+                    fkey = _path_key(entry)
+                except OSError:
+                    continue
+                if fkey not in visited_files:
+                    visited_files.add(fkey)
+                    found.append(entry)
+
+    _visit(folder, 0)
+    return found
+
+
+def library(catalog: ModelCatalog) -> dict[str, list[dict[str, Any]]]:
+    """Return the shared attachment library under `<models_dir>/attachments/`."""
+    attachments = catalog.models_dir / "attachments"
+    groups: dict[str, dict[str, dict[str, Any]]] = {k: {} for k in MODULE_KINDS}
+
+    def add(kind: str, path: Path, method: str, extra: Optional[dict[str, Any]] = None) -> None:
+        key = _path_key(path)
+        if key in groups[kind]:
+            return
+        row: dict[str, Any] = {
+            "id": _asset_id("asset" if kind != "rank" else "rank", path),
+            "label": path.name,
+            "path": str(path),
+            "relpath": _safe_rel(path, catalog.models_dir),
+            "method": method,
+        }
+        if extra:
+            row.update(extra)
+        groups[kind][key] = row
+
+    # Engram (GGUF PLE tables or directory stores)
+    engram_root = attachments / "engram"
+    if engram_root.is_dir():
+        for p in _walk_attachments(engram_root, (".gguf",)):
+            add("engram", p, "ple-gguf")
+        # Also list immediate subdirectories that look like directory-based engram stores (e.g. DeepSeek)
+        for child in sorted(engram_root.iterdir(), key=lambda x: x.name.casefold()):
+            if child.is_dir() and not any(child.glob("*.gguf")):
+                if any(child.iterdir()):
+                    add("engram", child, "engram-dir")
+
+    # Vision projectors (mmproj)
+    for p in _walk_attachments(attachments / "mmproj", (".gguf",)):
+        add("mmproj", p, "mmproj")
+
+    # Speculative / draft modules (mtp, dflash, dspark)
+    for sub, method in (("mtp", "mtp"), ("dflash", "dflash"), ("dspark", "dspark")):
+        for p in _walk_attachments(attachments / sub, (".gguf",)):
+            add("mtp", p, method)
+
+    # Expert placement ranks
+    rank_root = attachments / "rank"
+    if rank_root.is_dir():
+        for p in _walk_attachments(rank_root, (".bin", ".prof")):
+            try:
+                info = inspect_rank_file(p)
+                add("rank", p, info["format"], extra=info)
+            except (OSError, ValueError, struct.error):
+                # Keep unparsed .prof or non-STRP files visible as unchecked rather than crashing
+                add("rank", p, "profile" if p.suffix.lower() == ".prof" else "unknown")
+
+    return {k: list(v.values()) for k, v in groups.items()}
+
+
+def _safe_rel(path: Path, root: Path) -> str:
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def check_engram_compatibility(model: dict[str, Any], module_row: dict[str, Any]) -> tuple[str, str]:
+    """Check PLE/Engram compatibility using GGUF header metadata (never filename)."""
+    p = Path(module_row["path"])
+    if not p.exists():
+        return "missing", f"파일이 존재하지 않습니다: {p}"
+    if p.is_dir():
+        return "unchecked", "디렉터리형 engram 저장소는 아키텍처별 전용 검증이 필요합니다."
+
+    ple_meta = model.get("ple")
+    if not ple_meta or not ple_meta.get("layers"):
+        return "incompatible", "본체 GGUF가 PLE(Engram) 구조를 선언하지 않았습니다."
+
+    try:
+        head = read_gguf_header(p)
+    except (OSError, struct.error) as exc:
+        return "incompatible", f"Engram GGUF 헤더를 읽지 못했습니다: {exc}"
+
+    if not head or not head.get("ple_tensor"):
+        return "incompatible", "Engram 파일에 per_layer_token_embd.weight 텐서가 없습니다."
+
+    tensor = head["ple_tensor"]
+    shape = tensor.get("shape", [])
+    tname = tensor.get("type_name", "")
+    if len(shape) != 2:
+        return "incompatible", f"PLE 텐서 차원이 2D가 아닙니다: {shape}"
+
+    body_width = ple_meta.get("width")
+    if body_width and shape[0] != body_width:
+        return "incompatible", f"PLE 폭 불일치 (본체={body_width}, 모듈={shape[0]})"
+
+    sizes = ple_meta.get("head_vocab_sizes") or []
+    offsets = ple_meta.get("head_offsets") or []
+    if sizes and len(sizes) == len(offsets):
+        required = max((o + s for o, s in zip(offsets, sizes)), default=0)
+        # Shipped PLE GGUF tables pad the final head up to 256- or 512-row alignment.
+        max_padded = ((required + 511) // 512) * 512
+        if not (required <= shape[1] <= max_padded):
+            return "incompatible", f"PLE 테이블 행 수 불일치 (요구={required}..{max_padded}, 모듈={shape[1]})"
+
+    if tname not in SUPPORTED_PLE_TYPES:
+        return "incompatible", f"지원하지 않는 PLE 양자화 형식입니다: {tname}"
+
+    return "compatible", f"PLE 헤더 일치 (width={shape[0]}, rows={shape[1]}, type={tname})"
+
+
+def check_mmproj_compatibility(
+    catalog: ModelCatalog, model: dict[str, Any], module_row: dict[str, Any]
+) -> tuple[str, str]:
+    p = Path(module_row["path"])
+    if not p.is_file():
+        return "missing", f"파일이 존재하지 않습니다: {p}"
+
+    # 1. Explicit read-only binding takes precedence
+    base_key = _path_key(model["path"])
+    mod_key = _path_key(p)
+    for row in _read_readonly_mmproj_bindings(catalog):
+        try:
+            if _path_key(row["base"]) == base_key and _path_key(row["file"]) == mod_key:
+                return "compatible", f"읽기 전용 명시적 바인딩 일치 ({row.get('source', 'binding')})"
+        except (KeyError, OSError):
+            continue
+
+    # 2. Header-only metadata check (never auto-bind by filename)
+    try:
+        head = read_gguf_header(p)
+    except (OSError, struct.error):
+        return "unchecked", "mmproj GGUF 헤더를 읽지 못했습니다."
+    clip = (head or {}).get("clip") or {}
+    proj_dim = clip.get("projection_dim")
+    body_embd = model.get("embedding_length")
+    if proj_dim and body_embd and proj_dim != body_embd:
+        return "incompatible", f"projection_dim({proj_dim}) != 본체 embedding_length({body_embd})"
+    return "unchecked", "명시적 바인딩이 없고 헤더만으로 호환을 확정할 수 없습니다."
+
+
+def check_mtp_compatibility(model: dict[str, Any], module_row: dict[str, Any]) -> tuple[str, str]:
+    p = Path(module_row["path"])
+    if not p.is_file():
+        return "missing", f"파일이 존재하지 않습니다: {p}"
+    try:
+        head = read_gguf_header(p)
+    except (OSError, struct.error):
+        return "unchecked", "드래프트/MTP GGUF 헤더를 읽지 못했습니다."
+    if not head:
+        return "unchecked", "GGUF 헤더 정보 부족"
+    dflash = head.get("dflash") or {}
+    d_embd = dflash.get("embedding_length")
+    b_embd = model.get("embedding_length")
+    if d_embd and b_embd:
+        if d_embd != b_embd:
+            return "incompatible", f"DFlash embedding_length({d_embd}) != 본체({b_embd})"
+        return "unchecked", f"DFlash embedding_length({d_embd}) 일치하나 실행 호환은 미확인"
+    return "unchecked", "명시적 바인딩 또는 호환 메타데이터가 부족합니다."
+
+
+def check_rank_compatibility(model: dict[str, Any], module_row: dict[str, Any]) -> tuple[str, str]:
+    p = Path(module_row["path"])
+    if not p.is_file():
+        return "missing", f"파일이 존재하지 않습니다: {p}"
+    if "layers" not in module_row or "experts" not in module_row:
+        return "unchecked", "랭크 파일 형식이 STRP/pairs-i32가 아닙니다."
+    nl = model.get("layers")
+    ne = model.get("expert_count")
+    if not nl or not ne:
+        return "incompatible", "본체가 MoE(레이어/전문가 수) 정보를 가지지 않습니다."
+    if module_row["experts"] != ne:
+        return "incompatible", f"전문가 수 불일치 (본체={ne}, 랭크={module_row['experts']})"
+    covered = set(module_row.get("covered_layers", []))
+    if any(l not in covered for l in range(nl)):
+        return "incompatible", f"랭크가 본체의 전체 레이어(0..{nl-1})를 덮지 않습니다."
+    return "compatible", f"MoE 랭크 지오메트리 일치 ({nl}x{ne}, {module_row['format']})"
+
+
+def view(catalog: ModelCatalog, model: dict[str, Any]) -> dict[str, Any]:
+    """Return model-specific module view showing all discovered assets with compatibility & reason."""
+    lib = library(catalog)
+    result: dict[str, Any] = {
+        "model_id": model["id"],
+        "arch": model["arch"],
+        "path": model["path"],
+        "applied_defaults": {"engram": None, "mmproj": None, "mtp": None, "rank": None},
+    }
+    for kind, rows in lib.items():
+        annotated = []
+        for row in rows:
+            if kind == "engram":
+                state, reason = check_engram_compatibility(model, row)
+            elif kind == "mmproj":
+                state, reason = check_mmproj_compatibility(catalog, model, row)
+            elif kind == "mtp":
+                state, reason = check_mtp_compatibility(model, row)
+            else:
+                state, reason = check_rank_compatibility(model, row)
+            annotated.append({**row, "compatibility": state, "reason": reason})
+        result[kind] = annotated
+    return result
+
+
+def _find_module_row(rows: list[dict[str, Any]], selector: str) -> Optional[dict[str, Any]]:
+    """Resolve a module by ID, exact path, relative path, or filename (only when explicitly named by user)."""
+    sel_cf = selector.casefold()
+    sel_norm = None
+    try:
+        if Path(selector).exists():
+            sel_norm = _path_key(selector)
+    except OSError:
+        sel_norm = None
+
+    for row in rows:
+        if row["id"] == selector or row["id"].casefold() == sel_cf:
+            return row
+        if sel_norm and _path_key(row["path"]) == sel_norm:
+            return row
+        if row.get("relpath", "").casefold() == sel_cf or row["label"].casefold() == sel_cf:
+            return row
+    return None
+
+
+def validate_selection(
+    catalog: ModelCatalog,
+    model: dict[str, Any],
+    options: dict[str, Optional[str]],
+    allow_unchecked: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Validate explicit module choices before execution. Raises ValueError with clear reason on failure."""
+    mv = view(catalog, model)
+    resolved: dict[str, dict[str, Any]] = {}
+
+    for key in OPTION_KEYS:
+        val = options.get(key)
+        if not val or val == "none":
+            continue
+        kind = key.removesuffix("-module")
+        row = _find_module_row(mv[kind], val)
+        if row is None:
+            # Allow explicit file path outside attachments if user passed an existing path
+            p = Path(val)
+            if p.exists():
+                temp_row = {"id": _asset_id("explicit", p), "label": p.name, "path": str(p.resolve()), "method": kind}
+                if kind == "engram":
+                    state, reason = check_engram_compatibility(model, temp_row)
+                elif kind == "mmproj":
+                    state, reason = check_mmproj_compatibility(catalog, model, temp_row)
+                elif kind == "mtp":
+                    state, reason = check_mtp_compatibility(model, temp_row)
+                else:
+                    try:
+                        temp_row.update(inspect_rank_file(p))
+                    except (OSError, ValueError, struct.error):
+                        pass
+                    state, reason = check_rank_compatibility(model, temp_row)
+                row = {**temp_row, "compatibility": state, "reason": reason}
+            else:
+                raise ValueError(f"선택한 {kind} 모듈을 찾을 수 없습니다: {val}")
+
+        state = row["compatibility"]
+        if state == "missing":
+            raise ValueError(f"선택한 {kind} 모듈 파일이 없습니다: {row['reason']}")
+        if state == "incompatible":
+            raise ValueError(f"선택한 {kind} 모듈({row['label']})이 본체({model['id']})와 비호환입니다: {row['reason']}")
+        if state == "unchecked" and not allow_unchecked:
+            raise ValueError(
+                f"선택한 {kind} 모듈({row['label']})의 호환성이 미확인 상태입니다: {row['reason']}"
+            )
+        resolved[kind] = row
+
+    return resolved
+
+
+def apply(
+    catalog: ModelCatalog,
+    model: dict[str, Any],
+    options: dict[str, Optional[str]],
+    allow_unchecked: bool = False,
+) -> dict[str, Any]:
+    """Return an execution descriptor combining the body model and explicitly validated modules."""
+    selected = validate_selection(catalog, model, options, allow_unchecked=allow_unchecked)
+    result = dict(model)
+    result["applied_modules"] = {
+        kind: {"id": row["id"], "label": row["label"], "path": row["path"], "reason": row["reason"]}
+        for kind, row in selected.items()
+    }
+    result["engram_path"] = selected["engram"]["path"] if "engram" in selected else None
+    result["mmproj_path"] = selected["mmproj"]["path"] if "mmproj" in selected else None
+    result["mtp_path"] = selected["mtp"]["path"] if "mtp" in selected else None
+    result["rank_path"] = selected["rank"]["path"] if "rank" in selected else None
+    return result
