@@ -98,8 +98,8 @@ def make_api_server(
                     model_id = str(body.get("model") or "").removeprefix("illama/").removeprefix("basalama/")
                     if not model_id:
                         raise ValueError("model is required")
-                    ctx = int(body.get("context") or 16384)
-                    kv = str(body.get("kv") or "fp16")
+                    ctx = int(body["context"]) if body.get("context") else None
+                    kv = str(body["kv"]) if body.get("kv") else None
                     engram = body.get("engram")
                     st = session.load(model_id, engram=engram, context=ctx, kv=kv)
                     self._send_json(st)

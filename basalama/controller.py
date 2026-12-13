@@ -37,6 +37,7 @@ class BasalamaController:
         self.config: BasalamaConfig = resolve_config(models_dir_arg, modules_dir_arg, engine_arg)
         self.catalog: ModelCatalog = ModelCatalog(self.config)
         self.session: BasalamaEngineSession = BasalamaEngineSession(self.config, self.catalog)
+        self.session.saved_settings_getter = self.get_saved_model_settings
         self.presets: PresetStore = PresetStore()
         self.cluster: ClusterCoordinator = ClusterCoordinator()
         self._model_settings: dict[str, dict[str, Any]] = self._load_model_settings()
@@ -247,6 +248,12 @@ class BasalamaController:
         self._save_model_settings()
 
         self.session.module_selections[model["id"]] = {k: v for k, v in clean_mods.items() if v}
+
+        # If this model is currently loaded and not deferred, reload with the updated settings
+        st = self.session.status()
+        if st.get("loaded") and st.get("model") == model["id"] and not payload.get("defer_reload"):
+            self.session.load(model["id"])
+
         return self.local_model_view(model["id"])
 
     def close(self) -> None:

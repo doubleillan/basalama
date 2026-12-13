@@ -198,6 +198,7 @@ class BasalamaEngineSession:
         self.pending_live_input: Optional[str] = None
         self.active_modules: dict[str, str] = {}
         self.spec_mode: str = "off"
+        self.saved_settings_getter = None
 
     def set_paused(self, paused: bool) -> dict[str, Any]:
         if paused:
@@ -264,9 +265,9 @@ class BasalamaEngineSession:
         mmproj: Optional[str] = None,
         mtp: Optional[str] = None,
         rank: Optional[str] = None,
-        spec_mode: str = "off",
-        context: int = 16384,
-        kv: str = "fp16",
+        spec_mode: Optional[str] = None,
+        context: Optional[int] = None,
+        kv: Optional[str] = None,
     ) -> dict[str, Any]:
         with self._lock:
             self.catalog.refresh()
@@ -274,11 +275,19 @@ class BasalamaEngineSession:
             if not model:
                 raise ValueError(f"모델을 찾을 수 없습니다: {model_id}")
 
+            saved_all = self.saved_settings_getter(model["id"]) if callable(self.saved_settings_getter) else {}
             saved_sel = self.module_selections.get(model["id"], {})
-            engram_sel = engram or (self.pick_default_engram(model) if model["arch"] == "qwen4exp" else None)
+            engram_sel = engram or saved_sel.get("engram-module") or (self.pick_default_engram(model) if model["arch"] == "qwen4exp" else None)
             mmproj_sel = mmproj or saved_sel.get("mmproj-module")
             mtp_sel = mtp or saved_sel.get("mtp-module")
             rank_sel = rank or saved_sel.get("rank-module")
+
+            eff_kv = str(kv or saved_all.get("kv-cache") or "fp16")
+            eff_ctx = int(context or saved_all.get("context") or 16384)
+            if spec_mode is None:
+                eff_spec = "lookup" if saved_all.get("draft") is True else "off"
+            else:
+                eff_spec = str(spec_mode)
 
             opts = {
                 "engram-module": engram_sel,
@@ -296,9 +305,9 @@ class BasalamaEngineSession:
                 and self._proc.poll() is None
                 and self.state.model_id == model["id"]
                 and self.state.engram_path == engram_path
-                and self.state.context == int(context)
-                and self.state.kv == kv
-                and self.spec_mode == spec_mode
+                and self.state.context == eff_ctx
+                and self.state.kv == eff_kv
+                and self.spec_mode == eff_spec
             ):
                 return self.status()
 
@@ -317,7 +326,8 @@ class BasalamaEngineSession:
                 if applied.get("rank_path") and str(applied["rank_path"]).lower().endswith(".prof")
                 else default_expert_profile(model["arch"], model.get("layers"), model.get("expert_count"))
             )
-            spec_n = 4 if spec_mode in ("mtp", "dflash", "lookup") else 0
+            draft_max = int(saved_all.get("draft-max") or 4)
+            spec_n = draft_max if eff_spec in ("mtp", "dflash", "lookup") else 0
 
             stack = ExitStack()
             try:
@@ -332,15 +342,18 @@ class BasalamaEngineSession:
                     "--spec",
                     str(spec_n),
                     "--max-context",
-                    str(int(context)),
+                    str(eff_ctx),
                     "--max-new",
                     "2048",
                     "--kv",
-                    kv,
+                    eff_kv,
                     "--serve",
                 ]
                 if model["arch"] == "qwen4exp":
-                    cmd.extend(["--prefill", "512", "--stats"])
+                    prefill_b = int(saved_all.get("batch") or 512)
+                    cmd.extend(["--prefill", str(prefill_b), "--stats"])
+                    if saved_all.get("threads"):
+                        cmd.extend(["--pool-workers", str(int(saved_all["threads"]))])
                 if applied.get("mmproj_path"):
                     cmd.append("--vision-external")
                 if profile and profile.is_file():
@@ -394,13 +407,13 @@ class BasalamaEngineSession:
                     model_id=model["id"],
                     model_path=applied["path"],
                     engram_path=engram_path,
-                    context=int(context),
-                    kv=kv,
+                    context=eff_ctx,
+                    kv=eff_kv,
                     load_s=load_s,
                     ready_line=ready,
                     engine_exe=str(engine_exe.resolve()),
                 )
-                self.spec_mode = spec_mode
+                self.spec_mode = eff_spec
                 self.active_modules = {k: v["label"] for k, v in applied.get("applied_modules", {}).items()}
                 self.phase = "ready"
                 return self.status()
