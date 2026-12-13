@@ -149,13 +149,20 @@ def open_qwen4exp_reference(
         if not all(check.verify(section) for section in check.names()):
             raise RuntimeError("reference manifest verification failed")
 
+        manifest_size = manifest.stat().st_size
+        # Release Python-side metadata/builders before yielding so host RAM is available to basalt.exe
+        del check, wr, meta, tensor_refs, served, expert_names, scale_names, kv
+        del layout_rows, dense_index, dense, expert, source_model, table
+        import gc
+        gc.collect()
+
         yield ReferenceSession(
             manifest_path=manifest,
             model_path=base,
             engram_path=engram,
             dense_bytes=dense_len,
             hc8_bytes=hc_len,
-            manifest_bytes=manifest.stat().st_size,
+            manifest_bytes=manifest_size,
             tag=tag,
         )
     finally:

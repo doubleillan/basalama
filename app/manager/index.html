@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>basalama · 모델 및 모듈 관리</title>
+  <link rel="stylesheet" href="/manager/style.css">
+  <script defer src="/manager/app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <a class="back" href="/">← 채팅으로 돌아가기</a>
+      <strong>basalama</strong>
+      <span>모델 · 모듈 · 폴더 관리</span>
+    </div>
+    <div class="chips">
+      <span class="chip" id="chip-engine">엔진: 대기</span>
+      <span class="chip" id="chip-model">로드된 모델 없음</span>
+    </div>
+  </header>
+
+  <main>
+    <p id="notice" role="status" hidden></p>
+
+    <section class="card">
+      <div class="head">
+        <div>
+          <h2>모델 · 모듈 폴더 경로 설정</h2>
+          <p class="hint">설정은 이 PC의 <code>.local/local_config.json</code>에 저장되며 Git에 올라가지 않습니다. 원본 가중치는 읽기 전용으로만 읽습니다.</p>
+        </div>
+        <button type="button" id="btn-refresh" class="secondary">새로고침</button>
+      </div>
+      <div class="path-grid">
+        <label>
+          <span>모델 폴더 (<code>models_dir</code>) <em id="models-src" class="badge"></em></span>
+          <input id="input-models-dir" type="text" placeholder="예: D:/AI/models">
+        </label>
+        <label>
+          <span>모듈 폴더 (<code>modules_dir</code>) <em id="modules-src" class="badge"></em></span>
+          <input id="input-modules-dir" type="text" placeholder="비워두면 <models_dir>/attachments 사용">
+        </label>
+      </div>
+      <div class="buttons">
+        <button type="button" id="btn-save-paths">경로 저장 및 다시 스캔</button>
+        <button type="button" id="btn-reset-modules" class="secondary">모듈 폴더 기본값 복원</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="head">
+        <div>
+          <h2>엔진 상태</h2>
+          <p class="hint" id="engine-meta"></p>
+        </div>
+        <div class="buttons">
+          <button type="button" id="btn-cancel" class="secondary">생성 중단</button>
+          <button type="button" id="btn-unload" class="danger">모델 언로드</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="head">
+        <div>
+          <h2>발견된 모델 (<span id="model-count">0</span>)</h2>
+          <p class="hint">모델을 클릭하면 호환되는 모듈(Engram / mmproj / MTP / Rank)을 확인하고 선택해 로드할 수 있습니다.</p>
+        </div>
+      </div>
+      <div id="models-list" class="models-grid"></div>
+    </section>
+
+    <section class="card" id="detail-card" hidden>
+      <div class="head">
+        <div>
+          <h2 id="detail-title">모델 상세</h2>
+          <p class="hint" id="detail-sub"></p>
+        </div>
+        <div class="buttons">
+          <label class="inline-field">KV <select id="sel-kv"><option value="fp16">FP16</option><option value="int8">INT8</option></select></label>
+          <label class="inline-field">Context <input id="sel-ctx" type="number" value="16384" min="1024" max="131072" step="1024"></label>
+          <button type="button" id="btn-save-mods" class="secondary">모듈 선택 저장</button>
+          <button type="button" id="btn-load-model">이 구성으로 로드</button>
+        </div>
+      </div>
+      <div id="module-groups" class="module-groups"></div>
+    </section>
+  </main>
+</body>
+</html>

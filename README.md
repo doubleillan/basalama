@@ -82,6 +82,24 @@ Original weight files are treated strictly **read-only**. All temporary manifest
 
 ---
 
+## Unified Web GUI & OpenAI Loopback API (illama-compatible)
+
+Launch the unified web GUI (ported from `illama`'s chat UI + basalama's `/manager/` model/module/folder settings UI) and the loopback OpenAI-compatible API server:
+
+```cmd
+:: Double-click or run from terminal (opens http://127.0.0.1:8100/)
+basalama-gui.bat
+
+:: Custom ports or headless mode
+basalama-gui.bat --no-browser --port 8100 --api-port 19543
+```
+
+- **Chat GUI**: `http://127.0.0.1:8100/` (streaming, `<think>` reasoning display, Continue, KaTeX math, chat history stored separately in `.local/chat_data`)
+- **Model & Module Manager**: `http://127.0.0.1:8100/manager/` (configure `models_dir` and `modules_dir`, inspect/select `engram`/`mmproj`/`mtp`/`rank` modules, load/unload/cancel)
+- **OpenAI Loopback API**: `http://127.0.0.1:19543/v1` (`/health`, `/v1/models`, `/v1/chat/completions` with streaming SSE & mid-stream cancellation via `STOP`)
+
+---
+
 ## CLI Usage
 
 ```cmd
