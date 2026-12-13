@@ -66,15 +66,17 @@ class UnifiedNodes(InferenceNodes):
         before = self.provider.runtime.status()
         if name not in before["models"]:
             raise self.Error(f"설치된 basalama 모델을 선택하십시오: {name}")
-        context = chat_context(options) or 16384
+        saved = controller().get_saved_model_settings(name)
+        context = chat_context(options) or int(saved.get("context") or 16384)
+        kv = str(saved.get("kv-cache") or "fp16")
         st = controller().session.status()
-        if st.get("loaded") and st.get("model") == name and st.get("context") == context:
+        if st.get("loaded") and st.get("model") == name and st.get("context") == context and st.get("kv") == kv:
             return {"reused": True}
         self.report(progress, "loading", engine="basalama", runtime_model=name)
         request_json(
             self.provider.api_base,
             "/v1/illama/load",
-            payload={"model": name, "context": context},
+            payload={"model": name, "context": context, "kv": kv},
             timeout=3600,
         )
         return {"reused": False}

@@ -1,17 +1,27 @@
-"""Unified controller connecting basalama's config, catalog, modules, and Basalt engine session."""
+"""Unified controller connecting basalama's config, catalog, modules, presets, cluster, and Basalt engine session.
+
+Implements the exact `local_model_view` / `application_model_settings` schema expected by
+the ported illama chat GUI (`app/chat/illama_chat.py` + `web/inference-network.js`), so KV cache,
+context, batch, threads, speculative drafting, and module pickers all render and persist cleanly.
+"""
 
 from __future__ import annotations
 
+import json
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
 from .catalog import ModelCatalog
 from .cluster import ClusterCoordinator
-from .config import LOCAL_CONFIG_PATH, BasalamaConfig, resolve_config, save_local_config
+from .config import LOCAL_CONFIG_PATH, LOCAL_DIR, BasalamaConfig, resolve_config, save_local_config
 from .engine_session import BasalamaEngineSession
 from .modules import validate_selection, view as view_modules
 from .monitor import collect_telemetry
 from .presets import PresetStore
+
+MODEL_SETTINGS_PATH = LOCAL_DIR / "model_settings.json"
+BASALT_KV_TYPES = ["fp16", "int8", "nvfp4", "q4_0", "k8v4", "k8v5", "fp8"]
 
 
 class BasalamaController:
@@ -29,6 +39,35 @@ class BasalamaController:
         self.session: BasalamaEngineSession = BasalamaEngineSession(self.config, self.catalog)
         self.presets: PresetStore = PresetStore()
         self.cluster: ClusterCoordinator = ClusterCoordinator()
+        self._model_settings: dict[str, dict[str, Any]] = self._load_model_settings()
+
+        # Sync any previously saved module selections into the session
+        for mid, opts in self._model_settings.items():
+            mods = {k: str(opts[k]) for k in ("engram-module", "mmproj-module", "mtp-module", "rank-module") if opts.get(k) not in (None, "", "none", "auto")}
+            if mods:
+                self.session.module_selections[mid] = mods
+
+    def _load_model_settings(self) -> dict[str, dict[str, Any]]:
+        if not MODEL_SETTINGS_PATH.is_file():
+            return {}
+        try:
+            data = json.loads(MODEL_SETTINGS_PATH.read_text(encoding="utf-8-sig"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_model_settings(self) -> None:
+        MODEL_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = MODEL_SETTINGS_PATH.with_name(f"{MODEL_SETTINGS_PATH.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            tmp.write_text(json.dumps(self._model_settings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(MODEL_SETTINGS_PATH)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+
+    def get_saved_model_settings(self, model_id: str) -> dict[str, Any]:
+        return dict(self._model_settings.get(model_id, {}))
 
     def telemetry(self) -> dict[str, Any]:
         return collect_telemetry(self.config.models_dir, self.config.cache_dir, self.session.status())
@@ -82,25 +121,99 @@ class BasalamaController:
         }
 
     def local_model_view(self, model_id: str) -> dict[str, Any]:
-        """Return model metadata + module library view for both /manager/ and in-chat model settings."""
+        """Return full illama-compatible model settings & module view for both chat dialog and /manager/."""
         self.catalog.refresh()
         model = self.catalog.get(model_id)
         if not model:
             raise ValueError(f"모델을 찾을 수 없습니다: {model_id}")
+
         mv = view_modules(self.catalog, model)
-        selected = dict(self.session.module_selections.get(model["id"], {}))
-        default_engram = self.session.pick_default_engram(model) or "none"
+        own = dict(self._model_settings.get(model["id"], {}))
+        default_engram_id = self.session.pick_default_engram(model) or "none"
+        default_engram_label = next((r["label"] for r in mv["engram"] if r["id"] == default_engram_id), "없음")
+
+        # Annotate modules dict with exact fields expected by illama's chat settings dialog
+        rank_rows = [{"id": "auto", "label": "자동 / 기존 설정", "compatibility": "compatible", "reason": ""}] + list(mv["rank"])
+        modules_view = {
+            **mv,
+            "rank": rank_rows,
+            "supported": True,
+            "mtp_supported": True,
+            "mmproj_supported": True,
+            "engram_supported": True,
+            "note": "",
+            "default_rank": "auto",
+            "current_rank": "자동",
+            "default_mtp": "none",
+            "default_mmproj": "none",
+            "default_engram": default_engram_id,
+            "current_mtp": "내장 MTP" if model.get("mtp") else "없음",
+            "current_mmproj": "없음",
+            "current_engram": default_engram_label,
+            "mmproj_registration_supported": False,
+            "mmproj_devices": ["cpu", "cuda"],
+            "default_mmproj_device": "cuda",
+            "mmproj_threads_shared": True,
+            "mmproj_load_modes": ["sequential", "resident"],
+            "default_mmproj_load_mode": "sequential",
+        }
+
+        eff_kv = str(own.get("kv-cache") or "fp16")
+        eff_ctx = int(own.get("context") or 16384)
+        eff_batch = int(own.get("batch") or 512)
+        eff_ubatch = int(own.get("ubatch") or eff_batch)
+        eff_settings = {
+            "context": eff_ctx,
+            "kv-cache": eff_kv,
+            "batch": eff_batch,
+            "ubatch": eff_ubatch,
+            "parallel-slots": 1,
+            "prefill-async": True,
+            "prefill-mode": "async-chunk",
+            "cache-storage": str(own.get("cache-storage") or "ram"),
+            "engram-module": own.get("engram-module", default_engram_id),
+            "mmproj-module": own.get("mmproj-module", "none"),
+            "mtp-module": own.get("mtp-module", "none"),
+            "rank-module": own.get("rank-module", "auto"),
+            **own,
+        }
+
+        st = self.session.status()
         return {
+            "engine_kind": "llama",
+            "controls": {
+                "context": True,
+                "kv_cache": True,
+                "kv_cache_v": False,
+                "draft": True,
+                "draft_max": True,
+                "batch": True,
+                "ubatch": True,
+                "batch_auto": True,
+                "prefill_async": True,
+                "prefill_mode": True,
+                "threads": True,
+                "ram_margin": True,
+                "cache_storage": True,
+            },
+            "cache_storage_types": ["ram", "vram"],
             "model": model["id"],
             "info": model,
-            "settings": {
-                "engram-module": selected.get("engram-module", default_engram),
-                "mmproj-module": selected.get("mmproj-module", "none"),
-                "mtp-module": selected.get("mtp-module", "none"),
-                "rank-module": selected.get("rank-module", "none"),
-            },
-            "modules": mv,
-            "status": self.session.status(),
+            "saved": own,
+            "settings": eff_settings,
+            "modules": modules_view,
+            "native": False,
+            "preset": False,
+            "effective_threads": own.get("threads"),
+            "draft": True,
+            "mtp": bool(model.get("mtp")),
+            "dspark": False,
+            "draft_max": 16,
+            "kv_v": False,
+            "context_length": model.get("context_length"),
+            "kv_types": list(BASALT_KV_TYPES),
+            "loaded": bool(st.get("loaded") and st.get("model") == model["id"]),
+            "status": st,
         }
 
     def application_model_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -113,13 +226,27 @@ class BasalamaController:
         if not model:
             raise ValueError(f"모델을 찾을 수 없습니다: {model_id}")
 
-        clean_opts: dict[str, Optional[str]] = {}
+        # Validate explicit module selections
+        clean_mods: dict[str, Optional[str]] = {}
         for key in ("engram-module", "mmproj-module", "mtp-module", "rank-module"):
             if key in settings and settings[key] not in (None, "", "none", "auto"):
-                clean_opts[key] = str(settings[key])
+                clean_mods[key] = str(settings[key])
 
-        validate_selection(self.catalog, model, clean_opts, allow_unchecked=False)
-        self.session.module_selections[model["id"]] = {k: v for k, v in clean_opts.items() if v}
+        validate_selection(self.catalog, model, clean_mods, allow_unchecked=False)
+
+        # Persist all execution settings (kv-cache, context, batch, threads, modules, etc.)
+        merged = dict(self._model_settings.get(model["id"], {}))
+        for k, v in settings.items():
+            if v is None or v == "":
+                merged.pop(k, None)
+            else:
+                merged[k] = v
+        if merged.get("kv-cache") and merged["kv-cache"] not in BASALT_KV_TYPES:
+            raise ValueError(f"지원하지 않는 KV 캐시 형식입니다: {merged['kv-cache']}")
+        self._model_settings[model["id"]] = merged
+        self._save_model_settings()
+
+        self.session.module_selections[model["id"]] = {k: v for k, v in clean_mods.items() if v}
         return self.local_model_view(model["id"])
 
     def close(self) -> None:
