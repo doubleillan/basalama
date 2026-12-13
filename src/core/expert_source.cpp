@@ -292,6 +292,66 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
         return false;
     }
     const std::string& path = experts.path;
+    if (path.rfind("basalt-gguf:", 0) == 0) {
+        try {
+            auto g = std::make_unique<basalt::GgufFile>(path.substr(12));
+            const uint64_t payload = g->file_size() - g->data_start();
+            std::vector<GgufLayer> gl((size_t) n_layers);
+            uint64_t max_b = 0;
+            for (int64_t l = 0; l < n_layers; ++l) {
+                GgufLayer& cur = gl[(size_t) l];
+                uint64_t sum = 0;
+                const char* roles[3] = {"gate", "up", "down"};
+                for (int r = 0; r < 3; ++r) {
+                    const std::string name = "blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight";
+                    const auto* t = g->find(name);
+                    if (!t || t->shape.size() != 3 || t->shape[2] != (uint64_t) n_expert)
+                        throw std::runtime_error("reference tensor shape mismatch: " + name);
+                    const uint64_t sz = basalt::tensor_payload_bytes(*t);
+                    if (!sz || sz % (uint64_t) n_expert || t->offset > payload || sz > payload - t->offset)
+                        throw std::runtime_error("reference tensor range mismatch: " + name);
+                    cur.ptr[r] = g->tensor_data(*t);
+                    cur.stride[r] = sz / (uint64_t) n_expert;
+                    sum += cur.stride[r];
+                    if (t->type == 40) {
+                        cur.has_tail = true;
+                        const std::string sname = name.substr(0, name.size() - 6) + "scale";
+                        const auto* sc = g->find(sname);
+                        const uint64_t ssz = (uint64_t) n_expert * sizeof(float);
+                        if (!sc || sc->type != 0 || sc->shape.size() != 1 || sc->shape[0] != (uint64_t) n_expert ||
+                            sc->offset > payload || ssz > payload - sc->offset)
+                            throw std::runtime_error("reference expert scale range mismatch: " + sname);
+                        cur.scale[r] = g->tensor_data(*sc);
+                    }
+                }
+                const uint64_t expect = sum + (cur.has_tail ? 4 * sizeof(float) : 0);
+                if (expect != layer_blob_bytes[(size_t) l])
+                    throw std::runtime_error("reference expert layout size mismatch at layer " + std::to_string(l));
+                if (expect > max_b) max_b = expect;
+            }
+            gguf_ring_stride_ = (max_b + 63) & ~63ull;
+            gguf_ring_.resize((size_t) (gguf_ring_stride_ * kGgufRingSlots));
+            gguf_ring_pos_.store(0, std::memory_order_relaxed);
+            gguf_ = std::move(g);
+            gguf_layers_ = std::move(gl);
+            path_ = path;
+            fd_ = -1;
+            file_off_ = 0;
+            base_ = gguf_ring_.data();
+            blobs_ = (int64_t) blob_count;
+            n_layers_ = n_layers;
+            n_expert_ = n_expert;
+            mapped_bytes_ = want;
+            layer_offsets_ = std::move(layer_offsets);
+            layer_blob_bytes_ = std::move(layer_blob_bytes);
+            expert_bytes_ = std::move(expert_bytes);
+            expert_off_ = std::move(expert_off);
+            return true;
+        } catch (const std::exception& ex) {
+            err = std::string("FileExpertSource: ") + ex.what();
+            return false;
+        }
+    }
     uint64_t fsize = 0;
     if (!platform::file_size(path, fsize)) { err = "FileExpertSource: cannot open " + path; return false; }
     // a whole file is exactly the experts; a section must be, and lie inside the file
@@ -405,6 +465,10 @@ void FileExpertSource::close() {
     platform::close_fd(fd_);
     fd_ = -1;
     path_.clear();
+    gguf_.reset();
+    gguf_layers_.clear();
+    gguf_ring_.clear();
+    gguf_ring_stride_ = 0;
     base_ = nullptr;
     blobs_ = 0;
     n_layers_ = 0;
@@ -437,6 +501,31 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
 bool plan_cache_slots(LoadPlan& plan, ExpertSource& src, ExpertCache& cache, int device, const std::pair<int32_t, int32_t>* pairs,
                       const int32_t* slots, int64_t n, std::string& err) {
     const auto& lay = basalt::kernels::cpu::expert_layout();
+    if (src.is_streaming_gguf()) {
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        cudaSetDevice(device);
+        std::vector<uint8_t> stage((size_t) lay.max_blob);
+        for (int64_t i = 0; i < n; ++i) {
+            const auto [layer, expert] = pairs[i];
+            uint8_t* dst = cache.device_slot(slots[i]);
+            if (dst == nullptr) {
+                cudaSetDevice(prev_dev);
+                err = "ExpertCache::fill_slot: slot " + std::to_string(slots[i]) + " is outside the arena";
+                return false;
+            }
+            const uint64_t bytes = lay.blob_size(layer, expert);
+            if (!src.copy_blob(layer, expert, stage.data()) ||
+                cudaMemcpy(dst, stage.data(), (size_t) bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaSetDevice(prev_dev);
+                err = "streaming GGUF expert upload failed at " + std::to_string(layer) + "/" + std::to_string(expert);
+                return false;
+            }
+        }
+        cudaSetDevice(prev_dev);
+        cache.note_filled(n);
+        return true;
+    }
     for (int64_t i = 0; i < n; ++i) {
         const auto [layer, expert] = pairs[i];
         uint8_t* dst = cache.device_slot(slots[i]);
@@ -489,9 +578,27 @@ uint64_t FileExpertSource::expert_bytes() const {
     return total;
 }
 
+bool FileExpertSource::assemble_gguf_blob(int64_t layer, int64_t expert, uint8_t* dst) const {
+    if (!gguf_ || dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    const GgufLayer& cur = gguf_layers_[(size_t) layer];
+    uint8_t* out = dst;
+    for (int r = 0; r < 3; ++r) {
+        std::memcpy(out, cur.ptr[r] + (uint64_t) expert * cur.stride[r], (size_t) cur.stride[r]);
+        out += cur.stride[r];
+    }
+    if (cur.has_tail) {
+        float tail[4] = {};
+        for (int r = 0; r < 3; ++r)
+            std::memcpy(&tail[r], cur.scale[r] + (uint64_t) expert * sizeof(float), sizeof(float));
+        std::memcpy(out, tail, sizeof(tail));
+    }
+    return true;
+}
+
 bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     if (base_ == nullptr || dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_)
         return false;
+    if (gguf_) return assemble_gguf_blob(layer, expert, dst);
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t bytes = blob_bytes_at(layer, expert);
     if (complement_ready_) {
@@ -524,7 +631,7 @@ bool FileExpertSource::file_extent(int64_t layer, int64_t expert, int& fd, uint6
 }
 
 const uint8_t* FileExpertSource::mapped_blob(int64_t layer, int64_t expert) const {
-    if (base_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
+    if (gguf_ || base_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
     const size_t i = (size_t) layer;
     if (i >= layer_offsets_.size() || i >= layer_blob_bytes_.size()) return nullptr;
     const uint64_t blob_bytes = blob_bytes_at(layer, expert);
@@ -860,12 +967,17 @@ bool FileExpertSource::plan_cache_complement(
     // evicts anything; ranges that are not block-aligned, or a file system without unbuffered reads, take the mapped copy.
     // The GPU cache's experts kept here for the prompt path's loan are counted by its fill; experts left on the file are
     // not placed at all.
-    const int load_file = fd_ >= 0 ? load_plan.file_fd(fd_) : load_plan.file(path_);   // the path when the descriptor did not open
+    const int load_file = (bytes == 0 || gguf_) ? -1 : (fd_ >= 0 ? load_plan.file_fd(fd_) : load_plan.file(path_));   // the path when the descriptor did not open
     uint64_t read_bytes = 0;
     for (int64_t layer = 0; layer < n_layers_; ++layer)
         for (int64_t expert = 0; expert < n_expert_; ++expert) {
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
             if (offsets[index] == kNoComplement) continue;
+            if (gguf_) {
+                assemble_gguf_blob(layer, expert, (uint8_t*) host + offsets[index]);
+                read_bytes += blob_bytes_at(layer, expert);
+                continue;
+            }
             LoadItem it;
             it.file = load_file;
             it.off = file_off_ + blob_off_at(layer, expert);
@@ -1496,10 +1608,19 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
         }
     }
     if (from_files) {
-        result = mapped_blob(layer, expert);
-        if (result != nullptr)
-            file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
-        if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
+        if (gguf_) {
+            const uint64_t slot = gguf_ring_pos_.fetch_add(1, std::memory_order_relaxed) % kGgufRingSlots;
+            uint8_t* dst = gguf_ring_.data() + (size_t) (slot * gguf_ring_stride_);
+            if (assemble_gguf_blob(layer, expert, dst)) {
+                result = dst;
+                file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+            }
+        } else {
+            result = mapped_blob(layer, expert);
+            if (result != nullptr)
+                file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+            if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     if (result != nullptr) ++reads_;
     return result;
@@ -1852,27 +1973,31 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
                 std::vector<uint64_t> strides;
                 std::vector<const uint8_t*> scales;
                 uint64_t sum = 0;
+                bool has_tail = false;
                 for (const char* role : {"gate", "up", "down"}) {
                     const auto name = "blk." + std::to_string(layer) + ".ffn_" + role + "_exps.weight";
                     const auto* t = raw.find(name);
-                    if (!t || t->shape.size()!=3 || t->shape[2]!=(uint64_t)n_expert || t->type!=40)
-                        throw std::runtime_error("reference tensor shape or type mismatch: "+name);
+                    if (!t || t->shape.size()!=3 || t->shape[2]!=(uint64_t)n_expert)
+                        throw std::runtime_error("reference tensor shape mismatch: "+name);
                     const uint64_t size = basalt::tensor_payload_bytes(*t);
                     const uint64_t payload = raw.file_size()-raw.data_start();
                     if (!size || size % n_expert || t->offset>payload || size>payload-t->offset)
                         throw std::runtime_error("reference tensor range mismatch: "+name);
-                    const auto scale_name = name.substr(0,name.size()-6) + "scale";
-                    const auto* scale = raw.find(scale_name);
-                    const auto scale_size = (uint64_t)n_expert * sizeof(float);
-                    if (!scale || scale->type!=0 || scale->shape.size()!=1 || scale->shape[0]!=(uint64_t)n_expert ||
-                        scale->offset>payload || scale_size>payload-scale->offset)
-                        throw std::runtime_error("reference expert scale range mismatch: "+scale_name);
-                    scales.push_back(raw.tensor_data(*scale));
+                    if (t->type == 40) {
+                        has_tail = true;
+                        const auto scale_name = name.substr(0,name.size()-6) + "scale";
+                        const auto* scale = raw.find(scale_name);
+                        const auto scale_size = (uint64_t)n_expert * sizeof(float);
+                        if (!scale || scale->type!=0 || scale->shape.size()!=1 || scale->shape[0]!=(uint64_t)n_expert ||
+                            scale->offset>payload || scale_size>payload-scale->offset)
+                            throw std::runtime_error("reference expert scale range mismatch: "+scale_name);
+                        scales.push_back(raw.tensor_data(*scale));
+                    }
                     src.push_back(raw.tensor_data(*t));
                     strides.push_back(size / n_expert);
                     sum += strides.back();
                 }
-                if ((sum + 4 * sizeof(float)) * n_expert != lbytes[(size_t)layer])
+                if ((sum + (has_tail ? 4 * sizeof(float) : 0)) * n_expert != lbytes[(size_t)layer])
                     throw std::runtime_error("reference expert layout size mismatch");
                 auto* dest = a->data() + loff[(size_t)layer];
                 for (int64_t expert = 0; expert < n_expert; ++expert) {
@@ -1880,12 +2005,14 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
                         std::memcpy(dest, src[role] + expert * strides[role], strides[role]);
                         dest += strides[role];
                     }
-                    float tail[4] = {};
-                    for (size_t role = 0; role < scales.size(); ++role)
-                        std::memcpy(&tail[role], scales[role] + expert * sizeof(float), sizeof(float));
-                    std::memcpy(dest,tail,sizeof(tail));
-                    dest += sizeof(tail);
+                    if (has_tail) {
+                        float tail[4] = {};
+                        for (size_t role = 0; role < scales.size(); ++role)
+                            std::memcpy(&tail[role], scales[role] + expert * sizeof(float), sizeof(float));
+                        std::memcpy(dest,tail,sizeof(tail));
+                        dest += sizeof(tail);
                     }
+                }
             }
             read_ok = true;
         } catch (const std::exception& ex) { read_err=ex.what(); }

@@ -254,6 +254,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
                 prefill=args.prefill if model["arch"] == "qwen4exp" else None,
                 spec=0,
                 expert_profile=profile,
+                on_ready=ref.release_ram_mappings,
             )
             print(out["stdout"], end="")
             if out["stderr"]:

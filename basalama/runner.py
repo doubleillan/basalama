@@ -72,6 +72,7 @@ def run_serve_tasks(
     log_path: Optional[Path] = None,
     ready_timeout: float = 180.0,
     gen_timeout: float = 180.0,
+    on_ready: Optional[Any] = None,
 ) -> ServeRunResult:
     """Run one or more greedy generation tasks through Basalt `--serve` (READY -> GEN -> T -> DONE -> QUIT)."""
     if not engine_exe.is_file():
@@ -140,6 +141,8 @@ def run_serve_tasks(
                     head = "\n".join(log_lines[:15])
                     tail = "\n".join(log_lines[-15:])
                     raise RuntimeError(f"Engine did not reach READY: {ready}\n--- head ---\n{head}\n--- tail ---\n{tail}")
+                if callable(on_ready):
+                    on_ready()
 
                 results: list[ServeTaskResult] = []
                 for label, prompt_ids, n_new in tasks:
@@ -220,6 +223,7 @@ def run_prompt_oneshot(
     spec: int = 0,
     expert_profile: Optional[Path] = None,
     timeout: float = 180.0,
+    on_ready: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Run a single greedy text prompt via Basalt --serve using tools/tokenizer.py."""
     import sys
@@ -247,6 +251,7 @@ def run_prompt_oneshot(
         expert_profile=expert_profile,
         ready_timeout=timeout,
         gen_timeout=timeout,
+        on_ready=on_ready,
     )
     tr = res.tasks[0]
     decoded = tok.decode(tr.token_ids)

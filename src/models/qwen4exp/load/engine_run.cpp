@@ -54,7 +54,6 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             srcs.dense = basalt::core::FileRange(dense->s);
             srcs.hc8 = basalt::core::FileRange(hc->s);
             srcs.experts = basalt::core::FileRange("basalt-gguf:" + gguf->s);
-            o.mmap_experts = false;
             o.resident_cpu_experts = false;
             if (!srcs.dense.exists() || !srcs.hc8.exists())
                 return fatal_start_error("illama compatibility mappings are not available");

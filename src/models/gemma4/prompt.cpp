@@ -4,8 +4,10 @@
 #include "basalt/model/beside.hpp"
 
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
@@ -236,7 +238,12 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
 void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced) {
     const Geometry& g = m_->geo();
     stage(tokens, rows, pos0, st);
-    embed_rows(m_->embedding(), io_, rows, g.n_embd, g.embed_scale, x_, st);
+    if (m_->embd_type() == 30) {
+        embed_rows(m_->embedding(), io_, rows, g.n_embd, g.embed_scale, x_, st);
+    } else {
+        bk::iq_embed_rows(m_->embd_type(), m_->embedding(), m_->embd_row_bytes(), io_, rows, g.n_embd, x_, st);
+        bk::scale_values(x_, m_->embed_scale_dev(), (int64_t) rows * g.n_embd, st);
+    }
     layers(rows, pos0, false, caches, st, paced);
 }
 
@@ -266,10 +273,21 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         const LayerShape& s = w.sh;
         const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
         // attention
-        fp8::rms_norm_quantize(x_, w.attn_norm, eps, rows, E, act_, nullptr, st);
-        const fp8::Segment qkv[3] = {{w.q.w, w.q.rows, w.q.scale, q_, qd}, {w.k.w, w.k.rows, w.k.scale, k_, kd},
-                                     {w.v.w, w.v.rows, w.v.scale, v_, kd}};
-        fp8::gemm_segmented(qkv, s.one ? 2 : 3, E, act_, rows, fp8::Epilogue::Store, st);
+        if (w.q.ggml_type != 0) {
+            bk::rms_norm_rows(x_, w.attn_norm, rows, E, eps, xn_, st);
+            for (int r0 = 0; r0 < rows; r0 += 8) {
+                const int c = std::min(8, rows - r0);
+                bk::native_quantize_q8_1(xn_ + (size_t) r0 * E, act_, E, c, st);
+                bk::native_mmvq(w.q.ggml_type, w.q.w, act_, q_ + (size_t) r0 * qd, E, (int) qd, c, st);
+                bk::native_mmvq(w.k.ggml_type, w.k.w, act_, k_ + (size_t) r0 * kd, E, (int) kd, c, st);
+                if (!s.one) bk::native_mmvq(w.v.ggml_type, w.v.w, act_, v_ + (size_t) r0 * kd, E, (int) kd, c, st);
+            }
+        } else {
+            fp8::rms_norm_quantize(x_, w.attn_norm, eps, rows, E, act_, nullptr, st);
+            const fp8::Segment qkv[3] = {{w.q.w, w.q.rows, w.q.scale, q_, qd}, {w.k.w, w.k.rows, w.k.scale, k_, kd},
+                                         {w.v.w, w.v.rows, w.v.scale, v_, kd}};
+            fp8::gemm_segmented(qkv, s.one ? 2 : 3, E, act_, rows, fp8::Epilogue::Store, st);
+        }
         Prep p;
         p.q = q_, p.k = k_, p.v = v_, p.ldq = qd, p.ldk = kd, p.ldv = kd, p.pos = pos;
         p.q_norm = w.q_norm, p.k_norm = w.k_norm, p.rope = w.rope, p.eps = eps, p.sh = s, p.kv_type = m.kv_type();
@@ -288,11 +306,33 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         }
         a.out = q_;   // the projections are spent
         attn_prompt(a, rows, st);
-        fp8::quantize(q_, rows, qd, qd, act_, st);
-        fp8::gemm(w.o.w, E, qd, w.o.scale, act_, rows, tmp_, E, fp8::Epilogue::Store, st);
+        if (w.o.ggml_type != 0) {
+            for (int r0 = 0; r0 < rows; r0 += 8) {
+                const int c = std::min(8, rows - r0);
+                bk::native_quantize_q8_1(q_ + (size_t) r0 * qd, act_, (int) qd, c, st);
+                bk::native_mmvq(w.o.ggml_type, w.o.w, act_, tmp_ + (size_t) r0 * E, (int) qd, E, c, st);
+            }
+        } else {
+            fp8::quantize(q_, rows, qd, qd, act_, st);
+            fp8::gemm(w.o.w, E, qd, w.o.scale, act_, rows, tmp_, E, fp8::Epilogue::Store, st);
+        }
         add_norm(x_, tmp_, w.post_attn, eps, rows, E, st);
         // the MLP
-        if (m.mlp_nvfp4()) {
+        if (w.gate.ggml_type != 0) {
+            bk::rms_norm_rows(x_, w.ffn_norm, rows, E, eps, xn_, st);
+            for (int r0 = 0; r0 < rows; r0 += 8) {
+                const int c = std::min(8, rows - r0);
+                bk::native_quantize_q8_1(xn_ + (size_t) r0 * E, act_, E, c, st);
+                bk::native_mmvq(w.gate.ggml_type, w.gate.w, act_, g_ + (size_t) r0 * F, E, (int) F, c, st);
+                bk::native_mmvq(w.up.ggml_type, w.up.w, act_, u_ + (size_t) r0 * F, E, (int) F, c, st);
+            }
+            gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
+            for (int r0 = 0; r0 < rows; r0 += 8) {
+                const int c = std::min(8, rows - r0);
+                bk::native_quantize_q8_1(g_ + (size_t) r0 * F, act_, (int) F, c, st);
+                bk::native_mmvq(w.down.ggml_type, w.down.w, act_, mlp_ + (size_t) r0 * E, (int) F, E, c, st);
+            }
+        } else if (m.mlp_nvfp4()) {
             fp4d::rms_norm_quantize(x_, w.ffn_norm, eps, rows, E, a4m_, gsm_, nullptr, st);
             fp4d::product(w.gate.w, w.gate.scale, F, E, a4m_, gsm_, rows, g_, F, false, st);
             fp4d::product(w.up.w, w.up.scale, F, E, a4m_, gsm_, rows, u_, F, false, st);

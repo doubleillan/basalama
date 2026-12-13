@@ -33,7 +33,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Any, Iterator, Optional
 
 import numpy as np
 
@@ -161,7 +161,7 @@ def _quantize_bf16_to_i8_into(
     dst_map[scales_offset : scales_offset + len(sb)] = sb
 
 
-@dataclass(frozen=True)
+@dataclass
 class ReferenceSession:
     manifest_path: Path
     model_path: Path
@@ -170,6 +170,13 @@ class ReferenceSession:
     hc8_bytes: int
     manifest_bytes: int
     tag: str
+    _release_cb: Optional[Any] = None
+
+    def release_ram_mappings(self) -> None:
+        if callable(self._release_cb):
+            cb = self._release_cb
+            self._release_cb = None
+            cb()
 
 
 @contextmanager
@@ -202,11 +209,7 @@ def open_qwen4exp_reference(
     expert = sections.Experts(source_model)
     if not dense.todo:
         raise ValueError("no dense tensors found in source GGUF")
-    if not all(record[1] == record[2] == record[6] == 40 for record in expert.layout):
-        raise ValueError(
-            "reference loader currently supports NVFP4 (type 40) expert layout; "
-            f"detected non-NVFP4 expert types in {base.name}"
-        )
+    all_nvfp4_experts = all(record[1] == record[2] == record[6] == 40 for record in expert.layout)
 
     # Detect BF16 projections / output.weight that need on-the-fly dense_i8 / head_i8 synthesis.
     bf16_projs: list[tuple[str, int, int, int]] = []  # (name, k, n, file_off)
@@ -231,6 +234,21 @@ def open_qwen4exp_reference(
         g_h, t_h, _ = source_model.where["output.weight"]
         if t_h.type_id == 30 and len(t_h.shape) == 2 and t_h.shape[0] % 128 == 0 and t_h.shape[1] % 128 == 0:
             head_info = (int(t_h.shape[0]), int(t_h.shape[1]), g_h.data_start + t_h.offset)
+
+    # Mark BF16 projections/head served via dense_i8/head_i8 as native placeholders in dense.todo
+    # so dense_map skips copying ~9.5 GB of unused BF16 weights into host RAM.
+    if need_dense_i8 or head_info is not None:
+        served_i8 = (
+            {name for name, _, _, _ in bf16_projs if name.endswith(_QWEN4EXP_PROJ_SUFFIXES)}
+            if need_dense_i8
+            else set()
+        )
+        if head_info is not None:
+            served_i8.add("output.weight")
+        dense.todo = [
+            (name, t, p, True if name in served_i8 else native)
+            for name, t, p, native in dense.todo
+        ]
 
     uid = uuid.uuid4().hex
     tag = f"Local\\BasaltIllama-{uid}"
@@ -310,7 +328,7 @@ def open_qwen4exp_reference(
         tensor_refs: dict[str, dict] = {}
         served = {name for name, _, _, _, _ in convert.source_tensors(source_model, arch.own_sections)[1]}
         expert_names = {name for row in expert.layout for name in row[5]}
-        scale_names = {name[:-6] + "scale" for name in expert_names}
+        scale_names = {name[:-6] + "scale" for name in expert_names if (name[:-6] + "scale") in source_model.where}
         for name in sorted(served | expert_names | scale_names):
             g, t, _ = source_model.where[name]
             tensor_refs[name] = {
@@ -335,12 +353,15 @@ def open_qwen4exp_reference(
             for item in convert.export_tokenizer(base, Path(temp)):
                 wr.add_bytes("tokenizer/" + item.name, item.read_bytes())
         wr.add_bytes("dense.index", dense_index)
-        layout_rows = []
-        expert_offset = 0
-        for layer, gt, dt, _, blob, _, _ in expert.layout:
-            layout_rows.append((layer, gt, dt, expert_offset, blob + sections.NVFP4_TAIL))
-            expert_offset += (blob + sections.NVFP4_TAIL) * expert.n_expert
-        wr.add_bytes("experts.layout", sections.nvfp4_layout_text(expert.n_expert, expert_offset, layout_rows))
+        if all_nvfp4_experts:
+            layout_rows = []
+            expert_offset = 0
+            for layer, gt, dt, _, blob, _, _ in expert.layout:
+                layout_rows.append((layer, gt, dt, expert_offset, blob + sections.NVFP4_TAIL))
+                expert_offset += (blob + sections.NVFP4_TAIL) * expert.n_expert
+            wr.add_bytes("experts.layout", sections.nvfp4_layout_text(expert.n_expert, expert_offset, layout_rows))
+        else:
+            wr.add_bytes("experts.layout", expert.layout_text())
         wr.add_bytes("meta", json.dumps(meta, separators=(",", ":")).encode("utf-8"))
         wr.close()
 
@@ -350,8 +371,18 @@ def open_qwen4exp_reference(
 
         manifest_size = manifest.stat().st_size
         del check, wr, meta, extra_meta, tensor_refs, served, expert_names, scale_names, kv
-        del layout_rows, dense_index, dense, expert, source_model, table, bf16_projs
+        del dense_index, dense, expert, source_model, table, bf16_projs
         gc.collect()
+
+        def _release_maps() -> None:
+            nonlocal hi8_map, di8_map, hc_map, dense_map
+            for m in (hi8_map, di8_map, hc_map, dense_map):
+                if m is not None:
+                    try:
+                        m.close()
+                    except OSError:
+                        pass
+            hi8_map = di8_map = hc_map = dense_map = None
 
         yield ReferenceSession(
             manifest_path=manifest,
@@ -361,6 +392,7 @@ def open_qwen4exp_reference(
             hc8_bytes=hc_len,
             manifest_bytes=manifest_size,
             tag=tag,
+            _release_cb=_release_maps,
         )
     finally:
         try:
@@ -745,6 +777,16 @@ def open_gemma4_reference(
         del check, wr, meta, tensor_refs, kv, g, tmap, synth_jobs
         gc.collect()
 
+        def _release_gemma_maps() -> None:
+            nonlocal exp_map, synth_map
+            for m in (exp_map, synth_map):
+                if m is not None:
+                    try:
+                        m.close()
+                    except OSError:
+                        pass
+            exp_map = synth_map = None
+
         yield ReferenceSession(
             manifest_path=manifest,
             model_path=base,
@@ -753,6 +795,7 @@ def open_gemma4_reference(
             hc8_bytes=exp_total_bytes,
             manifest_bytes=msize,
             tag=tag,
+            _release_cb=_release_gemma_maps,
         )
     finally:
         try:
@@ -788,6 +831,12 @@ def open_gguf_reference(
     g = sections.GGUFFile(base)
     kv = {k: v for k, v in g.metadata.items() if not k.startswith("illama.")}
     arch = kv.get("general.architecture", "")
+    tensor_names = {t.name for t in g.tensors}
+    if arch in ("qwen35", "qwen35moe"):
+        bc_key = f"{arch}.block_count"
+        bc = int(kv.get(bc_key) or 0)
+        if bc > 1 and f"blk.{bc - 1}.nextn.eh_proj.weight" in tensor_names:
+            kv[bc_key] = bc - 1
 
     tensor_refs = {
         t.name: {

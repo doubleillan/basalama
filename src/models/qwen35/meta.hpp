@@ -12,12 +12,18 @@
 
 namespace basalt::models::qwen35 {
 
-constexpr int kTypeF32 = 0, kTypeQ8_0 = 8, kTypeBf16 = 30, kTypeNvfp4 = 40, kTypeF8 = 44, kTypeNvfp4Planes = 45;
+constexpr int kTypeF32 = 0, kTypeQ8_0 = 8, kTypeQ4_K = 12, kTypeQ5_K = 13, kTypeQ6_K = 14, kTypeIQ4_NL = 20, kTypeIQ4_XS = 23,
+              kTypeBf16 = 30, kTypeNvfp4 = 40, kTypeF8 = 44, kTypeNvfp4Planes = 45;
+
+inline bool is_mmq_linear_type(uint32_t type) {
+    return type == kTypeQ8_0 || type == kTypeQ4_K || type == kTypeQ5_K || type == kTypeQ6_K ||
+           type == kTypeIQ4_NL || type == kTypeIQ4_XS;
+}
 
 /// Why `<base>.weight`, of tensor type `type` and rows x cols, is not a matrix the dense kernels read; empty when it is.
 inline std::string linear_type_error(const std::string& base, uint32_t type, int64_t rows, int64_t cols) {
-    if (type != kTypeQ8_0 && type != kTypeNvfp4Planes && type != kTypeNvfp4 && type != kTypeF8)
-        return "qwen35: " + base + ".weight is " + ggml_type_name(type) + "; the dense kernels read Q8_0, NVFP4, NVFP4_PLANES and F8_E4M3";
+    if (!is_mmq_linear_type(type) && type != kTypeNvfp4Planes && type != kTypeNvfp4 && type != kTypeF8)
+        return "qwen35: " + base + ".weight is " + ggml_type_name(type) + "; the dense kernels read Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS, NVFP4, NVFP4_PLANES and F8_E4M3";
     if ((type == kTypeNvfp4Planes || type == kTypeNvfp4) && !kernels::nvfp4p::fits(rows, cols))
         return "qwen35: " + base + ".weight: NVFP4_PLANES of " + std::to_string(rows) + " x " + std::to_string(cols) +
                " (planes need rows in 128s and 64-value groups)";

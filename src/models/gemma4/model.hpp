@@ -30,6 +30,7 @@ struct Mat {
     const float* scale = nullptr;
     int64_t rows = 0, K = 0;
     basalt::kernels::wgemm::Format fmt = basalt::kernels::wgemm::Format::F8;
+    int ggml_type = 0;  ///< 0 = FP8/NVFP4 on wgemm; > 0 = GGML quantized type on native_mmvq
 };
 
 struct LayerWeights {
@@ -88,7 +89,10 @@ public:
     const Geometry& geo() const { return pack_.geo; }
     bool mxfp8_experts() const { return mxfp8_experts_; }   ///< some layer's experts are MXFP8
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
-    const uint16_t* embedding() const { return embd_dev_; }   ///< BF16 [n_vocab][n_embd], mapped host memory or VRAM fallback
+    const uint16_t* embedding() const { return embd_dev_; }   ///< [n_vocab][n_embd], BF16 or GGML quantized
+    int embd_type() const { return embd_type_; }
+    size_t embd_row_bytes() const { return embd_row_bytes_; }
+    const float* embed_scale_dev() const { return embed_scale_dev_; }
     const Mat& head() const { return head_; }               ///< rows n_vocab, a scale per row
     const float* output_norm() const { return output_norm_; }
     const float* ones() const { return ones_; }               ///< [n_embd] of 1: the router input's unweighted norm
@@ -140,6 +144,9 @@ public:
 private:
     struct Nvfp4Fixup { void* w; int64_t rows; int64_t cols; };
     std::vector<Nvfp4Fixup> nvfp4_fixups_;
+    int embd_type_ = 30;
+    size_t embd_row_bytes_ = 0;
+    float* embed_scale_dev_ = nullptr;
     bool mxfp8_experts_ = false;
     // [vision] the image encoder's lender: the prompt path's buffers go back to the driver while pictures are read
     bool lend_room(uint64_t bytes, std::string& err);

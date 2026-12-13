@@ -811,6 +811,7 @@ bool place_start(Loader& loader, const LoadPlan& plan, std::string& err) {
     LoadProgress::shares(plan.counted_by_target(main_card));
     const bool ok = loader.run(plan, err);
     loader.release_staging();
+    platform::release_reference_ram();
     return ok;
 }
 

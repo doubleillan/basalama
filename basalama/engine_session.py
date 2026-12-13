@@ -462,6 +462,7 @@ class BasalamaEngineSession:
                 if not ready.startswith("READY"):
                     tail = "\n".join(log_tail[-20:])
                     raise RuntimeError(f"엔진 READY 실패: {ready}\n{tail}")
+                ref.release_ram_mappings()
 
                 load_s = time.monotonic() - t0
                 eos_ids: set[int] = set()

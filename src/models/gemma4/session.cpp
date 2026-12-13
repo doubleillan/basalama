@@ -12,9 +12,12 @@
 #include "basalt/core/graph.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
@@ -894,7 +897,8 @@ private:
             Attn g = a;
             g.q = a.q + (size_t) r0 * qd;
             g.pos = a.pos + r0;
-            g.act = static_cast<uint16_t*>(a.act) + (size_t) r0 * qd;
+            g.act = a.act ? (static_cast<uint16_t*>(a.act) + (size_t) r0 * qd) : nullptr;
+            g.out = a.out ? (a.out + (size_t) r0 * qd) : nullptr;
             if (a.kv.at.n > 0) {   // the segments that hold rows r0 .. r0 + n - 1, their first rows from r0
                 g.kv.at.n = 0;
                 for (int k = 0; k < a.kv.at.n; ++k) {
@@ -906,6 +910,14 @@ private:
                 g.kv.at.row0[g.kv.at.n] = n;
             }
             attn_decode(g, n, stream_);
+        }
+    }
+
+    void ggml_run(const Mat& m, const float* x_f32, float* y, int rows) {
+        for (int r0 = 0; r0 < rows; r0 += 8) {
+            const int c = std::min(8, rows - r0);
+            bk::native_quantize_q8_1(x_f32 + (size_t) r0 * (size_t) m.K, x_->act, (int) m.K, c, stream_);
+            bk::native_mmvq(m.ggml_type, m.w, x_->act, y + (size_t) r0 * (size_t) m.rows, (int) m.K, (int) m.rows, c, stream_);
         }
     }
 
@@ -927,13 +939,30 @@ private:
         const int32_t* tok = x.io;
         const int32_t* pos = x.io + x.R;
         bk::PdlScope pdl(true, true);
-        embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_);
-        wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-        for (int l = 0; l < g_.n_layers; ++l) {   // a layer starts with its attention's input in x.act
+        if (m_.embd_type() == 30) {
+            embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_);
+        } else {
+            bk::iq_embed_rows(m_.embd_type(), m_.embedding(), m_.embd_row_bytes(), tok, rows, E, x.x, stream_);
+            bk::scale_values(x.x, m_.embed_scale_dev(), (int64_t) rows * E, stream_);
+        }
+        if (m_.layer(0).q.ggml_type != 0) {
+            bk::rms_norm_rows(x.x, m_.layer(0).attn_norm, rows, E, g_.rms_eps, x.xn, stream_);
+        } else {
+            wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+        }
+        for (int l = 0; l < g_.n_layers; ++l) {   // a layer starts with its attention's input in x.act (or x.xn for GGML)
             const LayerWeights& w = m_.layer(l);
             const LayerShape& s = w.sh;
             const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
-            {
+            if (w.q.ggml_type != 0) {
+                for (int r0 = 0; r0 < rows; r0 += 8) {
+                    const int c = std::min(8, rows - r0);
+                    bk::native_quantize_q8_1(x.xn + (size_t) r0 * E, x.act, E, c, stream_);
+                    bk::native_mmvq(w.q.ggml_type, w.q.w, x.act, x.q + (size_t) r0 * qd, E, (int) qd, c, stream_);
+                    bk::native_mmvq(w.k.ggml_type, w.k.w, x.act, x.k + (size_t) r0 * kd, E, (int) kd, c, stream_);
+                    if (!s.one) bk::native_mmvq(w.v.ggml_type, w.v.w, x.act, x.v + (size_t) r0 * kd, E, (int) kd, c, stream_);
+                }
+            } else {
                 wg::Call c;
                 c.fmt = wg::Format::F8;
                 c.K = E;
@@ -960,23 +989,42 @@ private:
             a.kv = p.kv;
             a.max_keys = s.window > 0 ? s.window : full_keys;
             a.scratch = x.attn_scr;
-            a.act = x.act;
-            attn_rows(a, qd, rows);
-            product(w.o, x.tmp, E, rows);
+            if (w.o.ggml_type != 0) {
+                a.out = x.q;
+                a.act = nullptr;
+                attn_rows(a, qd, rows);
+                ggml_run(w.o, x.q, x.tmp, rows);
+            } else {
+                a.act = x.act;
+                attn_rows(a, qd, rows);
+                product(w.o, x.tmp, E, rows);
+            }
             // the MLP
             add_norm(x.x, x.tmp, w.post_attn, g_.rms_eps, rows, E, stream_);
-            wg::norm_pack(x.x, w.ffn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-            {
-                wg::Call c;
-                c.fmt = w.gate.fmt;
-                c.K = E;
-                c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, x.g, F};
-                c.m[1] = {w.up.w, w.up.rows, w.up.scale, x.u, F};
-                c.n = 2;
-                wg::gemm(c, x.act, rows, x.ws, stream_);
+            if (w.gate.ggml_type != 0) {
+                bk::rms_norm_rows(x.x, w.ffn_norm, rows, E, g_.rms_eps, x.xn, stream_);
+                for (int r0 = 0; r0 < rows; r0 += 8) {
+                    const int c = std::min(8, rows - r0);
+                    bk::native_quantize_q8_1(x.xn + (size_t) r0 * E, x.act, E, c, stream_);
+                    bk::native_mmvq(w.gate.ggml_type, w.gate.w, x.act, x.g + (size_t) r0 * F, E, (int) F, c, stream_);
+                    bk::native_mmvq(w.up.ggml_type, w.up.w, x.act, x.u + (size_t) r0 * F, E, (int) F, c, stream_);
+                }
+                gelu_mul(x.g, x.u, rows, g_.n_ff, F, F, x.g, stream_);
+                ggml_run(w.down, x.g, x.mlp, rows);
+            } else {
+                wg::norm_pack(x.x, w.ffn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+                {
+                    wg::Call c;
+                    c.fmt = w.gate.fmt;
+                    c.K = E;
+                    c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, x.g, F};
+                    c.m[1] = {w.up.w, w.up.rows, w.up.scale, x.u, F};
+                    c.n = 2;
+                    wg::gemm(c, x.act, rows, x.ws, stream_);
+                }
+                gelu_pack(x.g, x.u, rows, g_.n_ff, F, F, x.act, stream_);
+                product(w.down, x.mlp, E, rows);
             }
-            gelu_pack(x.g, x.u, rows, g_.n_ff, F, F, x.act, stream_);
-            product(w.down, x.mlp, E, rows);
             FfnEnd fe;
             fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.scalar = w.scalar, fe.eps = g_.rms_eps;
             if (g_.moe()) {   // the router reads the residual unweighted-normed; the experts its pre_ffw2 norm
@@ -997,7 +1045,9 @@ private:
                 fe.experts = x.ex_rows, fe.weights = x.rw, fe.k = g_.n_used, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
             }
             if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
-                fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+                fe.next_w = m_.layer(l + 1).attn_norm;
+                if (m_.layer(l + 1).q.ggml_type != 0) fe.xn = x.xn;
+                else fe.act = x.act;
             } else {
                 fe.next_w = m_.output_norm(), fe.xn = x.xn;
             }
@@ -1005,9 +1055,11 @@ private:
         }
         if (tap) cudaMemcpyAsync(tap, x.xn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
         if (head <= 0) return;
-        wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
-        {
-            const Mat& hm = m_.head();
+        const Mat& hm = m_.head();
+        if (hm.ggml_type != 0) {
+            ggml_run(hm, x.xn + (size_t) (rows - head) * E, logits, head);
+        } else {
+            wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
             wg::Call c;
             c.fmt = wg::Format::F8;
             c.K = hm.K;

@@ -36,6 +36,10 @@
 #include <string>
 #include <vector>
 
+namespace basalt {
+class GgufFile;
+}
+
 namespace basalt::kernels::cpu {
 struct ExpertLayout;
 }
@@ -175,6 +179,8 @@ public:
 
     /// The blob's bytes into `dst` (blob_bytes(layer) of them).
     virtual bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst);
+    /// True when this source assembles blobs on demand from a read-only GGUF mmap (no contiguous file or full RAM arena).
+    virtual bool is_streaming_gguf() const { return false; }
     /// Asks the OS for these pairs' bytes ahead of the `blob` calls that read them.  False (nothing asked) by default.
     virtual bool advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
         (void) pairs; (void) n; return false;
@@ -285,6 +291,7 @@ public:
     void close();
 
     bool mapped() const { return base_ != nullptr; }
+    bool is_streaming_gguf() const override { return gguf_ != nullptr; }
     int64_t blobs() const { return blobs_; }
     uint64_t pinned_bytes() const { return complement_pinned_ ? complement_pin_limit_ : 0; }
     uint64_t resident_bytes() const { return complement_bytes_; }
@@ -414,6 +421,19 @@ private:
     }
     /// The blob's bytes from the mapped file into `dst`.
     bool copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const;
+    bool assemble_gguf_blob(int64_t layer, int64_t expert, uint8_t* dst) const;
+    struct GgufLayer {
+        const uint8_t* ptr[3] = {};
+        uint64_t stride[3] = {};
+        const uint8_t* scale[3] = {};
+        bool has_tail = false;
+    };
+    static constexpr uint64_t kGgufRingSlots = 128;
+    std::unique_ptr<basalt::GgufFile> gguf_;
+    std::vector<GgufLayer> gguf_layers_;
+    std::vector<uint8_t> gguf_ring_;
+    uint64_t gguf_ring_stride_ = 0;
+    std::atomic<uint64_t> gguf_ring_pos_{0};
     static constexpr uint64_t kNoComplement = detail::kNoCacheComplement;
     std::atomic<uint64_t> file_us_{0};
     std::atomic<int64_t> ram_reads_{0};

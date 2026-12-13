@@ -3018,6 +3018,35 @@ void native_i8row_swiglu_down(const float* gate, const float* up, const void* we
     launch_check();
 }
 
+namespace {
+__global__ void native_i8row_mmvq_32_kernel(const int8_t* __restrict__ codes, const float* __restrict__ rs,
+                                            const Q81Block* __restrict__ x, float* __restrict__ y,
+                                            int n_in, int n_out, int ncols) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const int col = blockIdx.y;
+    if (row >= n_out || col >= ncols) return;
+    const int nb = n_in >> 5;
+    const int8_t* wrow = codes + (size_t) row * (size_t) n_in;
+    const Q81Block* xcol = x + (size_t) col * (size_t) nb;
+    float acc = 0.0f;
+    for (int b = threadIdx.x; b < nb; b += 32) {
+        const Q81Block xb = xcol[b];
+        const int8_t* wb = wrow + (b << 5);
+        int dp = 0;
+        #pragma unroll
+        for (int j = 0; j < 32; j += 4) {
+            int w4, x4;
+            memcpy(&w4, wb + j, 4);
+            memcpy(&x4, xb.qs + j, 4);
+            dp = __dp4a(w4, x4, dp);
+        }
+        acc += __low2float(xb.ds) * (float) dp;
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    if (threadIdx.x == 0) y[(size_t) col * (size_t) n_out + (size_t) row] = acc * rs[row];
+}
+}  // namespace
+
 void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     validate_planes_shape(n_in, ncols, 32);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
@@ -3027,6 +3056,13 @@ void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_
     validate_stream(stream);
     const auto* codes = static_cast<const int8_t*>(weights);
     const auto* rs = reinterpret_cast<const float*>(codes + std::size_t(n_out) * n_in);
+    if (n_in % 256 != 0) {
+        const dim3 blk(32, 4);
+        const dim3 grd((unsigned) ((n_out + 3) / 4), (unsigned) ncols);
+        native_i8row_mmvq_32_kernel<<<grd, blk, 0, static_cast<cudaStream_t>(stream)>>>(
+            codes, rs, static_cast<const Q81Block*>(x_q8_1), y, n_in, n_out, ncols);
+        return;
+    }
     if (ncols <= 3 && n_in % 512 == 0 && ((uintptr_t) weights & 15) == 0) {
         const I8RowMat m{weights, y, n_out};
         native_i8row_mmvq_multi(&m, 1, x_q8_1, n_in, ncols, stream);

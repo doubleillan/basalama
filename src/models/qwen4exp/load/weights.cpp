@@ -34,11 +34,18 @@ int weights(Context& context) {
         bool known = false;
         const uint64_t budget = basalt::platform::ram_budget(&known);
         if (known && expert_total_bytes > budget) {
-            basalt::log::error("basalt", "the experts need %.1f GiB of RAM, %.1f GiB can be pinned; use "
-                                 "--resident-experts or --mmap-experts",
-                         (double) expert_total_bytes / 1073741824.0,
-                         (double) budget / 1073741824.0);
-            return 1;
+            if (srcs.experts.path.rfind("basalt-gguf:", 0) == 0) {
+                basalt::log::info("basalt", "the experts need %.1f GiB of RAM (%.1f GiB pinnable); streaming from read-only GGUF (--mmap-experts)",
+                                  (double) expert_total_bytes / 1073741824.0,
+                                  (double) budget / 1073741824.0);
+                o.mmap_experts = true;
+            } else {
+                basalt::log::error("basalt", "the experts need %.1f GiB of RAM, %.1f GiB can be pinned; use "
+                                     "--resident-experts or --mmap-experts",
+                             (double) expert_total_bytes / 1073741824.0,
+                             (double) budget / 1073741824.0);
+                return 1;
+            }
         }
     }
     // CUDA0's int8 projections: those of its layers (a layer split: those before the first stage's) and any outside a layer

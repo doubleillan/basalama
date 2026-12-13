@@ -6,6 +6,8 @@
 #include "models/qwen35/adapter.hpp"
 
 #include "basalt/core/diag.hpp"
+#include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/loader.hpp"
@@ -78,7 +80,15 @@ bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers,
 
 // The device bytes a weight takes: its payload in its card's weight block, 256-byte aligned (load_weights carves every
 // tensor from one allocation per card, so the planner counts exactly what the load takes).
-uint64_t weight_bytes(const TensorInfo& t) { return (tensor_payload_bytes(t) + 255) & ~(uint64_t) 255; }
+uint64_t weight_bytes(const TensorInfo& t) {
+    uint64_t nb = tensor_payload_bytes(t);
+    if ((t.name.ends_with(".ssm_alpha.weight") || t.name.ends_with(".ssm_beta.weight")) && (int) t.type != kTypeBf16) {
+        uint64_t elems = 1;
+        for (uint64_t d : t.shape) elems *= d;
+        nb = std::max(nb, elems * 2);
+    }
+    return (nb + 255) & ~(uint64_t) 255;
+}
 
 // Whether the load places tensor `name` on a card: the layers [lo, hi), and with lo == 0 the head and the drafter in use.
 bool on_card(const std::string& name, const dense::Options& o, int lo, int hi) {
@@ -209,6 +219,33 @@ public:
             basalt::log::info("basalt qwen35", "converted %zu GGML NVFP4 tensors to NVFP4_PLANES on GPU", nvfp4_fixups_.size());
             nvfp4_fixups_.clear();
         }
+        if (!bf16_fixups_.empty()) {
+            size_t max_elems = 0;
+            for (const auto& f : bf16_fixups_) max_elems = std::max(max_elems, (size_t) f.elems);
+            std::map<int, std::pair<void*, float*>> scratch;
+            for (const auto& f : bf16_fixups_) {
+                const core::OnDevice on(f.device);
+                auto& sc = scratch[f.device];
+                if (!sc.first) {
+                    if (cudaMalloc(&sc.first, max_elems * 2) != cudaSuccess ||
+                        cudaMalloc(&sc.second, max_elems * sizeof(float)) != cudaSuccess) {
+                        for (auto& [dev, p] : scratch) { const core::OnDevice o2(dev); if (p.first) cudaFree(p.first); if (p.second) cudaFree(p.second); }
+                        return {model::Status::Error, "qwen35: out of VRAM dequantizing ssm_alpha/beta to BF16"};
+                    }
+                }
+                cudaMemcpy(sc.first, f.dst, f.raw_bytes, cudaMemcpyDeviceToDevice);
+                kernels::iq_dequant_f32(f.type, sc.first, f.elems, sc.second, nullptr);
+                kernels::to_bf16(sc.second, f.dst, f.elems, nullptr);
+            }
+            for (auto& [dev, p] : scratch) {
+                const core::OnDevice on(dev);
+                cudaDeviceSynchronize();
+                if (p.first) cudaFree(p.first);
+                if (p.second) cudaFree(p.second);
+            }
+            basalt::log::info("basalt qwen35", "converted %zu quantized ssm_alpha/beta tensors to BF16 on GPU", bf16_fixups_.size());
+            bf16_fixups_.clear();
+        }
         if (std::string err; !dense::attach_drafter(*model_, err)) return {model::Status::Error, err};
         if (stage_.device >= 0) {
             std::string err;
@@ -286,7 +323,12 @@ private:
         const int H = g.n_embd;
         // Allocate the token embedding before plan_cards() so any VRAM fallback (e.g. under WSL2's ~1 GiB pinned
         // budget) is already reflected in card 0's live free VRAM when split/peer room is measured.
-        const TensorInfo* te = need(gg, "token_embd.weight", kTypeBf16, (int64_t) H * g.n_vocab, err);
+        const TensorInfo* te = gg.find("token_embd.weight");
+        if (!te || ((int) te->type != kTypeBf16 && !is_mmq_linear_type(te->type))) {
+            err = "qwen35: token_embd.weight is missing or unsupported type";
+            return false;
+        }
+        te = need(gg, "token_embd.weight", (int) te->type, (int64_t) H * g.n_vocab, err);
         if (!te) return false;
         const uint64_t embd_bytes = tensor_payload_bytes(*te);
         core::LoadItem embd_it;
@@ -312,6 +354,8 @@ private:
         embd_dev_id_ = embd.device;
         plan_.add(embd_it);   // (the token embedding is never the prompt stage's)
         w.embd = static_cast<const uint16_t*>(embd.dev);
+        w.embd_type = (int) te->type;
+        w.embd_row_bytes = (size_t) (embd_bytes / (uint64_t) g.n_vocab);
         if (req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
         stage_file_ = stage_plan_.file(path);
         // a layer split's later layers sit on the cards that hold them; two cards stay on the second card alone
@@ -819,17 +863,26 @@ private:
         return t ? (const float*) upload(gg, *t, err) : nullptr;
     }
 
-    // two BF16 tensors in one buffer, the first then the second
+    // two BF16 tensors in one buffer, the first then the second (dequantizing quantized ssm_alpha/beta on GPU in attach)
     const uint16_t* bf16_pair(const GgufFile& gg, const std::string& a, const std::string& b, int64_t elems, std::string& err) {
-        const TensorInfo* ta = need(gg, a, kTypeBf16, elems, err);
-        const TensorInfo* tb = ta ? need(gg, b, kTypeBf16, elems, err) : nullptr;
+        const TensorInfo* fa = gg.find(a);
+        const TensorInfo* fb = gg.find(b);
+        if (!fa || !fb) { err = "qwen35: missing " + (!fa ? a : b); return nullptr; }
+        const TensorInfo* ta = need(gg, a, (int) fa->type, elems, err);
+        const TensorInfo* tb = ta ? need(gg, b, (int) fb->type, elems, err) : nullptr;
         if (!tb) return nullptr;
-        void* d = take(tensor_payload_bytes(*ta) + tensor_payload_bytes(*tb), a, err);
+        const uint64_t slot_bytes = (uint64_t) elems * 2;
+        void* d = take(slot_bytes * 2, a, err);
         if (!d) return nullptr;
+        int cur_dev = 0;
+        cudaGetDevice(&cur_dev);
         uint64_t at = 0;
         for (const TensorInfo* t : {ta, tb}) {
             queue(gg, *t, (char*) d + at);
-            at += tensor_payload_bytes(*t);
+            if ((int) t->type != kTypeBf16) {
+                bf16_fixups_.push_back({(uint16_t*) ((char*) d + at), (int) t->type, elems, (size_t) tensor_payload_bytes(*t), cur_dev});
+            }
+            at += slot_bytes;
         }
         dev_bytes_ += at;
         return (const uint16_t*) d;
@@ -874,6 +927,8 @@ private:
 
     struct Nvfp4Fixup { void* w; int64_t rows; int64_t cols; int device; };
     std::vector<Nvfp4Fixup> nvfp4_fixups_;
+    struct Bf16Fixup { uint16_t* dst; int type; int64_t elems; size_t raw_bytes; int device; };
+    std::vector<Bf16Fixup> bf16_fixups_;
     model::ModelDesc desc_;
     dense::ModelPtr model_;
     std::map<std::string, TensorInfo> tensors_;

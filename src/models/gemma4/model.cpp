@@ -14,6 +14,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -214,6 +215,35 @@ bool Gemma4Model::mat(const std::string& name, int64_t rows, int64_t K, core::Lo
                       std::string& err, bool per_row, bool nvfp4) {
     namespace nvfp4p = basalt::kernels::nvfp4p;
     const TensorRef* t = pack_.find(name + ".weight");
+    if (t && basalt::kernels::native_mmvq_supported(t->type)) {
+        const uint64_t want_q = basalt::kernels::native_mmvq_weight_bytes(t->type, (int) K, (int) rows);
+        if (t->bytes != want_q || t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows) {
+            err = name + ".weight: GGML quantized matrix shape/bytes mismatch";
+            return false;
+        }
+        void* p = device_buf(t->bytes);
+        if (!p) {
+            err = "out of device memory loading " + name;
+            return false;
+        }
+        core::LoadItem it;
+        it.file = (!t->file_path.empty() && t->file_path != (pack_.external_gguf.empty() ? pack_.file.path() : pack_.external_gguf))
+                      ? reads.file(t->file_path)
+                      : file;
+        it.off = t->offset;
+        it.bytes = t->bytes;
+        it.dev = p;
+        it.device = device_;
+        reads.add(it);
+        m.w = static_cast<uint8_t*>(p);
+        m.scale = nullptr;
+        m.rows = rows;
+        m.K = K;
+        m.fmt = basalt::kernels::wgemm::Format::F8;
+        m.ggml_type = t->type;
+        weight_bytes_ += t->bytes;
+        return true;
+    }
     const bool is_ggml_nvfp4 = nvfp4 && t && t->type == 40;
     const int type = nvfp4 ? kTypeNvfp4Planes : kTypeF8;
     const uint64_t want = nvfp4 ? (uint64_t) nvfp4p::bytes(rows, K) : (uint64_t) rows * K;
@@ -277,11 +307,15 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "gemma4: " + e}; };
     const int64_t E = g.n_embd, V = g.n_vocab;
 
-    // the token embedding: BF16 rows in mapped host memory, gathered by the card (or in VRAM when host pinning fails,
-    // e.g. under WSL2's ~1 GiB pinned budget)
+    // the token embedding: BF16 or GGML quantized rows in mapped host memory, gathered by the card
     {
         const TensorRef* t = pack_.find("token_embd.weight");
-        if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * E * 2) return fail("token_embd.weight is not BF16 [n_embd][n_vocab]");
+        const bool is_bf16 = t && t->type == kTypeBF16 && t->bytes == (uint64_t) V * E * 2;
+        const bool is_ggml = t && basalt::kernels::native_mmvq_supported(t->type) &&
+                             t->bytes == basalt::kernels::native_mmvq_weight_bytes(t->type, (int) E, (int) V);
+        if (!is_bf16 && !is_ggml) return fail("token_embd.weight is not BF16 or supported GGML quant [n_embd][n_vocab]");
+        embd_type_ = t->type;
+        embd_row_bytes_ = (size_t) (t->bytes / (uint64_t) V);
         core::LoadItem it;
         it.file = file;
         it.off = t->offset;
@@ -293,8 +327,17 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         embd_host_ = static_cast<uint16_t*>(embd.host);
         embd_dev_ = static_cast<uint16_t*>(embd.dev);
         reads.add(it);
+        if (!is_bf16) {
+            if (!(embed_scale_dev_ = (float*) device_buf(sizeof(float))) ||
+                core::device_copy(embed_scale_dev_, &g.embed_scale, sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail("out of device memory for embed_scale");
+        }
     }
-    if (!mat("output", V, E, reads, file, head_, err, true)) return fail(err);
+    if (!pack_.find("output.weight") && embd_type_ != kTypeBF16) {
+        if (!mat("token_embd", V, E, reads, file, head_, err, true)) return fail(err);
+    } else if (!mat("output", V, E, reads, file, head_, err, true)) {
+        return fail(err);
+    }
     const TensorRef* down0 = pack_.find("blk.0.ffn_down.weight");
     mlp_nvfp4_ = down0 && (down0->type == kTypeNvfp4Planes || down0->type == 40);
     if (!(output_norm_ = small("output_norm.weight", (uint64_t) E, reads, file, err))) return fail(err);
