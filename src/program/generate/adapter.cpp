@@ -395,10 +395,21 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
     basalt::core::ModelFile model_file;
     {
         std::string merr;
-        if (!model_file.open(o.model, merr) || !model_file.load_meta(merr) || !model_file.register_gguf_view(merr))
+        if (!model_file.open(o.model, merr) || !model_file.load_meta(merr))
             return fatal_start_error("--model: " + merr);
+        if (const auto* ref = model_file.meta().get("illama_reference")) {
+            const auto* gguf = ref->get("model");
+            if (!gguf || !gguf->is_string())
+                return fatal_start_error("--model: invalid illama_reference manifest");
+            if (!model_file.register_gguf_view(merr, gguf->s))
+                return fatal_start_error("--model: " + merr);
+            o.native_shards = {gguf->s};
+        } else {
+            if (!model_file.register_gguf_view(merr))
+                return fatal_start_error("--model: " + merr);
+            o.native_shards = {o.model};
+        }
     }
-    o.native_shards = {o.model};
     g_diag_serial_prompt = o.diag_serial_prompt;
     struct DiagLogitsGuard {
         ~DiagLogitsGuard() {

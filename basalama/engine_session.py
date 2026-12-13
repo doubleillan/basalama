@@ -20,7 +20,7 @@ from .catalog import ModelCatalog
 from .config import BasalamaConfig
 from .modules import apply as apply_modules
 from .modules import view as view_modules
-from .reference_loader import open_qwen4exp_reference
+from .reference_loader import open_model_reference
 from .runner import _build_env, default_expert_profile
 
 
@@ -191,6 +191,30 @@ class BasalamaEngineSession:
         self.last_error: str = ""
         # Per-model explicit module overrides selected via Manager UI (model_id -> {engram-module: ...})
         self.module_selections: dict[str, dict[str, str]] = {}
+        # Live runtime controls (zero overhead when paused=False and live_tps_limit=None)
+        self._pause_event = threading.Event()
+        self._pause_event.set()  # set = running, cleared = paused
+        self.live_tps_limit: Optional[float] = None
+        self.pending_live_input: Optional[str] = None
+        self.active_modules: dict[str, str] = {}
+        self.spec_mode: str = "off"
+
+    def set_paused(self, paused: bool) -> dict[str, Any]:
+        if paused:
+            self._pause_event.clear()
+        else:
+            self._pause_event.set()
+        return {"paused": not self._pause_event.is_set()}
+
+    def set_tps_limit(self, tps: Optional[float]) -> dict[str, Any]:
+        self.live_tps_limit = float(tps) if tps and float(tps) > 0 else None
+        return {"tps_limit": self.live_tps_limit}
+
+    def inject_live_input(self, text: str) -> dict[str, Any]:
+        self.pending_live_input = str(text)
+        self._pause_event.set()
+        self.cancel_active()
+        return {"accepted": True, "text": self.pending_live_input}
 
     def reload_config(self, config: BasalamaConfig, catalog: ModelCatalog) -> None:
         with self._lock:
@@ -214,6 +238,10 @@ class BasalamaEngineSession:
                 "kv": self.state.kv if self.state and alive else "",
                 "load_s": round(self.state.load_s, 2) if self.state and alive else 0.0,
                 "engine_exe": self.state.engine_exe if self.state and alive else (str(self.config.default_engine_exe) if self.config.default_engine_exe else ""),
+                "paused": not self._pause_event.is_set(),
+                "tps_limit": self.live_tps_limit,
+                "spec_mode": self.spec_mode,
+                "active_modules": dict(self.active_modules),
                 "error": self.last_error,
             }
 
@@ -233,6 +261,10 @@ class BasalamaEngineSession:
         model_id: str,
         *,
         engram: Optional[str] = None,
+        mmproj: Optional[str] = None,
+        mtp: Optional[str] = None,
+        rank: Optional[str] = None,
+        spec_mode: str = "off",
         context: int = 16384,
         kv: str = "fp16",
     ) -> dict[str, Any]:
@@ -242,18 +274,20 @@ class BasalamaEngineSession:
             if not model:
                 raise ValueError(f"모델을 찾을 수 없습니다: {model_id}")
 
-            engram_sel = engram or self.pick_default_engram(model)
-            if model["arch"] != "qwen4exp":
-                raise ValueError(
-                    f"현재 Basalt 참조 로더는 qwen4exp 아키텍처를 지원합니다 (선택 모델: {model['arch']})."
-                )
-            if not engram_sel:
-                raise ValueError(
-                    f"모델 '{model['id']}'에 호환되는 Engram 모듈을 찾을 수 없습니다. /manager/에서 모듈을 선택하세요."
-                )
+            saved_sel = self.module_selections.get(model["id"], {})
+            engram_sel = engram or (self.pick_default_engram(model) if model["arch"] == "qwen4exp" else None)
+            mmproj_sel = mmproj or saved_sel.get("mmproj-module")
+            mtp_sel = mtp or saved_sel.get("mtp-module")
+            rank_sel = rank or saved_sel.get("rank-module")
 
-            applied = apply_modules(self.catalog, model, {"engram-module": engram_sel}, allow_unchecked=False)
-            engram_path = applied["engram_path"]
+            opts = {
+                "engram-module": engram_sel,
+                "mmproj-module": mmproj_sel,
+                "mtp-module": mtp_sel,
+                "rank-module": rank_sel,
+            }
+            applied = apply_modules(self.catalog, model, opts, allow_unchecked=False)
+            engram_path = applied.get("engram_path") or ""
 
             # Reuse if already loaded with identical config
             if (
@@ -264,6 +298,7 @@ class BasalamaEngineSession:
                 and self.state.engram_path == engram_path
                 and self.state.context == int(context)
                 and self.state.kv == kv
+                and self.spec_mode == spec_mode
             ):
                 return self.status()
 
@@ -277,30 +312,37 @@ class BasalamaEngineSession:
                 self.last_error = "Basalt 실행 파일이 없습니다. build.bat으로 빌드하십시오."
                 raise RuntimeError(self.last_error)
 
-            profile = default_expert_profile(model["arch"], model.get("layers"), model.get("expert_count"))
+            profile = (
+                Path(applied["rank_path"]).resolve()
+                if applied.get("rank_path") and str(applied["rank_path"]).lower().endswith(".prof")
+                else default_expert_profile(model["arch"], model.get("layers"), model.get("expert_count"))
+            )
+            spec_n = 4 if spec_mode in ("mtp", "dflash", "lookup") else 0
+
             stack = ExitStack()
             try:
                 t0 = time.monotonic()
                 tok = _load_basalt_tokenizer(Path(applied["path"]))
-                ref = stack.enter_context(open_qwen4exp_reference(applied["path"], engram_path, self.config.cache_dir))
+                ref = stack.enter_context(open_model_reference(applied, engram_path or None, self.config.cache_dir))
 
                 cmd = [
                     str(engine_exe.resolve()),
                     "--model",
                     str(ref.manifest_path.resolve()),
                     "--spec",
-                    "0",
-                    "--prefill",
-                    "512",
+                    str(spec_n),
                     "--max-context",
                     str(int(context)),
                     "--max-new",
                     "2048",
                     "--kv",
                     kv,
-                    "--stats",
                     "--serve",
                 ]
+                if model["arch"] == "qwen4exp":
+                    cmd.extend(["--prefill", "512", "--stats"])
+                if applied.get("mmproj_path"):
+                    cmd.append("--vision-external")
                 if profile and profile.is_file():
                     cmd.extend(["--expert-profile", str(profile.resolve())])
 
@@ -358,6 +400,8 @@ class BasalamaEngineSession:
                     ready_line=ready,
                     engine_exe=str(engine_exe.resolve()),
                 )
+                self.spec_mode = spec_mode
+                self.active_modules = {k: v["label"] for k, v in applied.get("applied_modules", {}).items()}
                 self.phase = "ready"
                 return self.status()
             except Exception as exc:
@@ -506,6 +550,12 @@ class BasalamaEngineSession:
                             first_t = time.monotonic()
                         gen_count += 1
 
+                        # Honor live pause cleanly without dropping KV state or connection
+                        while not self._pause_event.is_set():
+                            if cancel_event and cancel_event.is_set():
+                                break
+                            time.sleep(0.05)
+
                         piece = utf8_dec.decode(self._tokenizer.token_bytes(tid), final=False)
                         if piece:
                             r_delta, c_delta = splitter.feed(piece)
@@ -518,9 +568,10 @@ class BasalamaEngineSession:
                             if r_delta or c_delta:
                                 yield {"reasoning": r_delta, "content": c_delta}
 
-                        # Optional TPS pacing (only active when user explicitly sets tps_limit)
-                        if tps_limit and tps_limit > 0 and first_t is not None:
-                            target_elapsed = gen_count / float(tps_limit)
+                        # Optional TPS pacing (zero overhead when unset)
+                        eff_tps = self.live_tps_limit if self.live_tps_limit is not None else tps_limit
+                        if eff_tps and eff_tps > 0 and first_t is not None:
+                            target_elapsed = gen_count / float(eff_tps)
                             actual_elapsed = time.monotonic() - first_t
                             if target_elapsed > actual_elapsed:
                                 time.sleep(min(target_elapsed - actual_elapsed, 0.5))

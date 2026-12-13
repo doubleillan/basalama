@@ -180,3 +180,99 @@ def open_qwen4exp_reference(
                 dense_map.close()
             except OSError:
                 pass
+
+
+@contextmanager
+def open_gguf_reference(
+    model_path: str | Path,
+    cache_dir: str | Path,
+) -> Iterator[ReferenceSession]:
+    """Create a lightweight temporary .basalt reference manifest pointing directly at an existing read-only GGUF.
+
+    Used by direct-GGUF Basalt architectures (e.g. qwen35 dense NVFP4) without copying any weights.
+    """
+    _ensure_basalt_tools_on_path()
+    import convert  # type: ignore
+    import gc
+    import model_sections as sections  # type: ignore
+    from model_file import ModelFile, ModelWriter  # type: ignore
+
+    base = Path(model_path).resolve(strict=True)
+    work_dir = Path(cache_dir).resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    g = sections.GGUFFile(base)
+    kv = g.metadata
+    arch = kv.get("general.architecture", "")
+    tensor_refs = {
+        t.name: {
+            "type_id": t.type_id,
+            "shape": list(t.shape),
+            "offset": g.data_start + t.offset,
+            "bytes": t.expected_bytes(),
+        }
+        for t in g.tensors
+    }
+
+    uid = uuid.uuid4().hex
+    manifest = work_dir / f"reference-gguf-{uid}.basalt"
+    try:
+        meta = {
+            "format": "basalt",
+            "version": 2,
+            "arch": arch,
+            "name": f"{kv.get('general.name', base.stem)} basalama reference",
+            "gguf_kv": kv,
+            "tensors": tensor_refs,
+            "illama_reference": {
+                "model": str(base),
+            },
+        }
+        wr = ModelWriter(str(manifest), exclusive=True)
+        with tempfile.TemporaryDirectory(dir=work_dir) as temp:
+            for item in convert.export_tokenizer(base, Path(temp)):
+                wr.add_bytes("tokenizer/" + item.name, item.read_bytes())
+        wr.add_bytes("meta", json.dumps(meta, separators=(",", ":")).encode("utf-8"))
+        wr.close()
+
+        check = ModelFile(str(manifest))
+        if not all(check.verify(section) for section in check.names()):
+            raise RuntimeError("GGUF reference manifest verification failed")
+        msize = manifest.stat().st_size
+        del check, wr, meta, tensor_refs, kv, g
+        gc.collect()
+
+        yield ReferenceSession(
+            manifest_path=manifest,
+            model_path=base,
+            engram_path=base,
+            dense_bytes=0,
+            hc8_bytes=0,
+            manifest_bytes=msize,
+            tag=f"gguf-{uid}",
+        )
+    finally:
+        try:
+            manifest.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+@contextmanager
+def open_model_reference(
+    model_info: dict,
+    engram_path: Optional[str | Path],
+    cache_dir: str | Path,
+) -> Iterator[ReferenceSession]:
+    """Unified architecture-aware reference loader dispatcher (never modifies common decode loops)."""
+    arch = str(model_info.get("arch") or "")
+    if arch == "qwen4exp":
+        if not engram_path:
+            raise ValueError("qwen4exp 모델은 호환되는 Engram 모듈이 필요합니다.")
+        with open_qwen4exp_reference(model_info["path"], engram_path, cache_dir) as ref:
+            yield ref
+    elif arch in ("qwen35", "qwen35moe", "gemma4"):
+        with open_gguf_reference(model_info["path"], cache_dir) as ref:
+            yield ref
+    else:
+        raise ValueError(f"참조 로더가 아직 지원하지 않는 아키텍처입니다: {arch}")

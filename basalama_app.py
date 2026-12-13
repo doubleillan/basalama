@@ -89,10 +89,22 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController):
                         {
                             "paths": controller.paths_info(),
                             "status": controller.session.status(),
+                            "telemetry": controller.telemetry(),
+                            "presets": controller.presets.list_presets(),
+                            "nodes": controller.cluster.poll_nodes(timeout=1.0),
                             "models": models,
                             "warnings": controller.catalog.warnings,
                         }
                     )
+                    return True
+                if sub == "/api/telemetry":
+                    self._send_manager_json(controller.telemetry())
+                    return True
+                if sub == "/api/presets":
+                    self._send_manager_json({"presets": controller.presets.list_presets()})
+                    return True
+                if sub == "/api/nodes":
+                    self._send_manager_json({"nodes": controller.cluster.poll_nodes(timeout=1.5)})
                     return True
                 self._send_manager_json({"error": f"Unknown manager GET route: {sub}"}, 404)
                 return True
@@ -119,6 +131,10 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController):
                         st = controller.session.load(
                             str(body.get("model") or ""),
                             engram=body.get("engram"),
+                            mmproj=body.get("mmproj"),
+                            mtp=body.get("mtp"),
+                            rank=body.get("rank"),
+                            spec_mode=str(body.get("spec_mode") or "off"),
                             context=int(body.get("context") or 16384),
                             kv=str(body.get("kv") or "fp16"),
                         )
@@ -130,6 +146,52 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController):
                     if sub == "/api/cancel":
                         controller.session.cancel_active()
                         self._send_manager_json({"ok": True})
+                        return True
+                    if sub == "/api/pause":
+                        self._send_manager_json(controller.session.set_paused(bool(body.get("paused", True))))
+                        return True
+                    if sub == "/api/tps":
+                        self._send_manager_json(controller.session.set_tps_limit(body.get("tps_limit")))
+                        return True
+                    if sub == "/api/presets/save":
+                        rec = controller.presets.save(body)
+                        self._send_manager_json({"ok": True, "preset": rec})
+                        return True
+                    if sub == "/api/presets/delete":
+                        ok = controller.presets.delete(str(body.get("id") or ""))
+                        self._send_manager_json({"ok": ok})
+                        return True
+                    if sub == "/api/presets/apply":
+                        preset = controller.presets.get(str(body.get("id") or ""))
+                        if not preset:
+                            raise ValueError("프리셋을 찾을 수 없습니다.")
+                        mods = preset.get("modules") or {}
+                        st = controller.session.load(
+                            preset["model_id"],
+                            engram=mods.get("engram-module"),
+                            mmproj=mods.get("mmproj-module"),
+                            mtp=mods.get("mtp-module"),
+                            rank=mods.get("rank-module"),
+                            spec_mode=preset.get("spec_mode", "off"),
+                            context=int(preset.get("context") or 16384),
+                            kv=str(preset.get("kv") or "fp16"),
+                        )
+                        if preset.get("tps_limit") is not None:
+                            controller.session.set_tps_limit(preset.get("tps_limit"))
+                        self._send_manager_json({"ok": True, "preset": preset, "status": st})
+                        return True
+                    if sub == "/api/nodes/add":
+                        row = controller.cluster.register_node(
+                            str(body.get("name") or ""),
+                            str(body.get("url") or ""),
+                            int(body.get("stage_lo") or 0),
+                            int(body.get("stage_hi") or 0),
+                        )
+                        self._send_manager_json({"ok": True, "node": row})
+                        return True
+                    if sub == "/api/nodes/remove":
+                        ok = controller.cluster.remove_node(str(body.get("id") or ""))
+                        self._send_manager_json({"ok": ok})
                         return True
                     self._send_manager_json({"error": f"Unknown manager POST route: {sub}"}, 404)
                     return True

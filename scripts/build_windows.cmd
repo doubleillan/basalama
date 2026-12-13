@@ -51,9 +51,11 @@ echo [ERROR] Unknown option: %~1
 goto :usage
 
 :args_done
-if "%BUILD_DIR%"=="" set "BUILD_DIR=build\%MODELS%-release"
+if "%BUILD_DIR%"=="" set "BUILD_DIR=build\%MODELS:+= -%-release"
+set "MODELS_CMAKE=%MODELS:,=;%"
+set "MODELS_CMAKE=%MODELS_CMAKE:+=;%"
 
-echo [basalama-build] Models=%MODELS%  CUDA_ARCH=%CUDA_ARCH%  Jobs=%JOBS%  BuildDir=%BUILD_DIR%
+echo [basalama-build] Models=%MODELS_CMAKE%  CUDA_ARCH=%CUDA_ARCH%  Jobs=%JOBS%  BuildDir=%BUILD_DIR%
 echo [basalama-build] Targets=%TARGETS%
 
 :: 1. Locate Visual Studio C++ toolchain via vswhere.exe (prefer full VS IDE, fallback to BuildTools)
@@ -118,7 +120,7 @@ if errorlevel 1 (
 
 :run_cmake
 cmake -S . -B "%BUILD_DIR%" -G Ninja ^
-    -DBASALT_MODELS=%MODELS% ^
+    "-DBASALT_MODELS=%MODELS_CMAKE%" ^
     -DBUILD_TESTING=OFF ^
     -DCMAKE_BUILD_TYPE=Release ^
     -DCMAKE_CUDA_ARCHITECTURES=%CUDA_ARCH%

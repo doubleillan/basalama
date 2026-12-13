@@ -13,7 +13,7 @@ from basalama.catalog import ModelCatalog
 from basalama.config import LOCAL_CONFIG_PATH, resolve_config, save_local_config
 from basalama.modules import apply as apply_modules
 from basalama.modules import view as view_modules
-from basalama.reference_loader import open_qwen4exp_reference
+from basalama.reference_loader import open_model_reference
 from basalama.runner import default_expert_profile, run_prompt_oneshot, run_serve_tasks
 
 
@@ -193,10 +193,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         print(f"[ERROR] Module validation failed: {exc}", file=sys.stderr)
         return 1
 
-    if model["arch"] != "qwen4exp":
-        print(f"[ERROR] Phase 1 reference loader currently supports arch=qwen4exp (got {model['arch']}).", file=sys.stderr)
-        return 2
-    if not applied.get("engram_path"):
+    if model["arch"] == "qwen4exp" and not applied.get("engram_path"):
         print("[ERROR] qwen4exp model requires an explicit compatible --engram module.", file=sys.stderr)
         return 2
 
@@ -205,16 +202,18 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         print("[ERROR] No Basalt executable found. Build with build.bat or pass --engine <path>.", file=sys.stderr)
         return 2
 
-    profile: Optional[Path] = Path(args.expert_profile).resolve() if args.expert_profile else default_expert_profile(
-        model["arch"], model.get("layers"), model.get("expert_count")
+    profile: Optional[Path] = (
+        Path(args.expert_profile).resolve()
+        if args.expert_profile
+        else (Path(applied["rank_path"]).resolve() if applied.get("rank_path") and str(applied["rank_path"]).lower().endswith(".prof") else default_expert_profile(model["arch"], model.get("layers"), model.get("expert_count")))
     )
 
     print(f"Engine:  {engine_exe} (source={cfg.default_engine_source})")
-    print(f"Body:    {applied['id']} -> {applied['path']}")
-    print(f"Engram:  {applied['engram_path']}")
+    print(f"Body:    {applied['id']} ({model['arch']}) -> {applied['path']}")
+    print(f"Engram:  {applied.get('engram_path') or 'none'}")
     print(f"Profile: {profile if profile else 'none'}")
 
-    with open_qwen4exp_reference(applied["path"], applied["engram_path"], cfg.cache_dir) as ref:
+    with open_model_reference(applied, applied.get("engram_path"), cfg.cache_dir) as ref:
         print(
             f"Reference manifest: {ref.manifest_bytes} bytes; "
             f"RAM mapping: {ref.dense_bytes + ref.hc8_bytes} bytes (originals read-only)",
@@ -248,10 +247,11 @@ def _cmd_generate(args: argparse.Namespace) -> int:
                 engine_exe,
                 ref.manifest_path,
                 prompt,
+                model_gguf_path=Path(applied["path"]),
                 max_new=args.max_new,
                 kv=args.kv,
                 max_context=args.max_context,
-                prefill=args.prefill,
+                prefill=args.prefill if model["arch"] == "qwen4exp" else None,
                 spec=0,
                 expert_profile=profile,
             )

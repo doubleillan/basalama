@@ -1,6 +1,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   let selectedModelId = null;
+  let isPaused = false;
 
   function showNotice(msg, isError = false) {
     const el = $("notice");
@@ -30,12 +31,28 @@
       $("modules-src").textContent = p.modules_dir_source || "";
 
       const st = data.status;
-      $("chip-engine").textContent = `엔진: ${st.phase || "idle"}`;
+      isPaused = Boolean(st.paused);
+      $("btn-pause").textContent = isPaused ? "재개" : "일시정지";
+      $("input-tps").value = st.tps_limit ? String(st.tps_limit) : "";
+      $("chip-engine").textContent = `엔진: ${st.phase || "idle"}${isPaused ? " (일시정지)" : ""}`;
       $("chip-model").textContent = st.loaded ? `${st.model} (${st.kv}, ctx=${st.context})` : "로드된 모델 없음";
       $("engine-meta").textContent = st.loaded
-        ? `실행 파일: ${st.engine_exe} | Engram: ${st.engram} | 로드 시간: ${st.load_s}s`
+        ? `실행 파일: ${st.engine_exe} | Engram: ${st.engram || "none"} | Spec: ${st.spec_mode || "off"} | 로드: ${st.load_s}s`
         : `실행 파일: ${p.engine_exe || "미빌드 (build.bat 실행 필요)"} (${p.engine_source})`;
 
+      const tel = data.telemetry || {};
+      const g0 = (tel.gpus || [])[0];
+      if (g0) {
+        $("chip-vram").textContent = `VRAM: ${(g0.used_mib / 1024).toFixed(1)}/${(g0.total_mib / 1024).toFixed(1)} GiB (${g0.util_pct}%)`;
+      }
+      if (tel.ram) {
+        $("chip-ram").textContent = `RAM: ${tel.ram.used_gib}/${tel.ram.total_gib} GiB (여유 ${tel.ram.free_gib} GiB)`;
+      }
+      if (tel.ssd) {
+        $("tier-meta").textContent = `SSD 여유 — 모델 드라이브: ${tel.ssd.models.free_gib} GiB | 캐시 드라이브: ${tel.ssd.cache.free_gib} GiB`;
+      }
+
+      // Models
       const models = data.models || [];
       $("model-count").textContent = String(models.length);
       const list = $("models-list");
@@ -50,6 +67,44 @@
         list.appendChild(div);
       }
       if (selectedModelId) await selectModel(selectedModelId);
+
+      // Presets
+      const plist = $("presets-list");
+      plist.innerHTML = "";
+      for (const pr of (data.presets || [])) {
+        const div = document.createElement("div");
+        div.className = "model-item";
+        div.innerHTML = `<div class="title">${pr.name}</div><div class="meta">${pr.model_id} · ${pr.kv} · ctx=${pr.context} · spec=${pr.spec_mode || "off"}</div>
+          <div class="buttons" style="margin-top:8px;"><button type="button" data-apply="${pr.id}">적용</button><button type="button" class="danger" data-del="${pr.id}">삭제</button></div>`;
+        div.querySelector("[data-apply]").onclick = async (e) => {
+          e.stopPropagation();
+          showNotice(`프리셋 '${pr.name}' 적용 중...`);
+          try { await api("/presets/apply", { id: pr.id }); showNotice(`프리셋 '${pr.name}' 적용 완료!`); await refreshState(); }
+          catch (err) { showNotice(err.message, true); }
+        };
+        div.querySelector("[data-del]").onclick = async (e) => {
+          e.stopPropagation();
+          try { await api("/presets/delete", { id: pr.id }); showNotice(`프리셋 '${pr.name}' 삭제됨.`); await refreshState(); }
+          catch (err) { showNotice(err.message, true); }
+        };
+        plist.appendChild(div);
+      }
+
+      // Multi-PC nodes
+      const nlist = $("nodes-list");
+      nlist.innerHTML = "";
+      for (const n of (data.nodes || [])) {
+        const div = document.createElement("div");
+        div.className = "model-item";
+        const badge = n.online ? `<span class="badge compatible">online</span>` : `<span class="badge incompatible">offline</span>`;
+        div.innerHTML = `<div class="title">${n.name} ${badge}</div><div class="meta">${n.url} · layers [${n.stage_lo}, ${n.stage_hi})</div>
+          <div class="buttons" style="margin-top:8px;"><button type="button" class="danger" data-rm="${n.id}">삭제</button></div>`;
+        div.querySelector("[data-rm]").onclick = async () => {
+          try { await api("/nodes/remove", { id: n.id }); await refreshState(); }
+          catch (err) { showNotice(err.message, true); }
+        };
+        nlist.appendChild(div);
+      }
     } catch (err) {
       showNotice(err.message, true);
     }
@@ -57,7 +112,7 @@
 
   async function selectModel(modelId) {
     selectedModelId = modelId;
-    document.querySelectorAll(".model-item").forEach((el) => {
+    document.querySelectorAll("#models-list .model-item").forEach((el) => {
       el.classList.toggle("selected", el.querySelector(".title").textContent === modelId);
     });
     try {
@@ -113,9 +168,7 @@
       await api("/paths", body);
       showNotice("폴더 경로를 저장하고 모델/모듈 목록을 다시 스캔했습니다.");
       await refreshState();
-    } catch (err) {
-      showNotice(err.message, true);
-    }
+    } catch (err) { showNotice(err.message, true); }
   };
 
   $("btn-reset-modules").onclick = async () => {
@@ -123,9 +176,7 @@
       await api("/paths", { reset_modules_dir: true });
       showNotice("모듈 폴더를 기본값(<models_dir>/attachments)으로 복원했습니다.");
       await refreshState();
-    } catch (err) {
-      showNotice(err.message, true);
-    }
+    } catch (err) { showNotice(err.message, true); }
   };
 
   $("btn-save-mods").onclick = async () => {
@@ -133,51 +184,91 @@
     try {
       await api("/model-settings", { model: selectedModelId, settings: gatherModuleSettings() });
       showNotice("모듈 선택이 검증되어 저장되었습니다.");
-    } catch (err) {
-      showNotice(err.message, true);
-    }
+    } catch (err) { showNotice(err.message, true); }
   };
 
   $("btn-load-model").onclick = async () => {
     if (!selectedModelId) return;
     const btn = $("btn-load-model");
     btn.disabled = true;
-    showNotice(`모델 '${selectedModelId}' 로드 중... (약 30초 소요)`);
+    showNotice(`모델 '${selectedModelId}' 로드 중...`);
     try {
       const settings = gatherModuleSettings();
       await api("/model-settings", { model: selectedModelId, settings });
       await api("/load", {
         model: selectedModelId,
         engram: settings["engram-module"] !== "none" ? settings["engram-module"] : null,
+        mmproj: settings["mmproj-module"] !== "none" ? settings["mmproj-module"] : null,
+        mtp: settings["mtp-module"] !== "none" ? settings["mtp-module"] : null,
+        rank: settings["rank-module"] !== "none" ? settings["rank-module"] : null,
+        spec_mode: $("sel-spec").value || "off",
         context: parseInt($("sel-ctx").value || "16384", 10),
         kv: $("sel-kv").value || "fp16",
       });
       showNotice(`모델 '${selectedModelId}' 로드 완료!`);
       await refreshState();
-    } catch (err) {
-      showNotice(err.message, true);
-    } finally {
-      btn.disabled = false;
-    }
+    } catch (err) { showNotice(err.message, true); }
+    finally { btn.disabled = false; }
   };
 
   $("btn-unload").onclick = async () => {
-    try {
-      await api("/unload", {});
-      showNotice("모델을 언로드했습니다.");
-      await refreshState();
-    } catch (err) {
-      showNotice(err.message, true);
-    }
+    try { await api("/unload", {}); showNotice("모델을 언로드했습니다."); await refreshState(); }
+    catch (err) { showNotice(err.message, true); }
   };
 
   $("btn-cancel").onclick = async () => {
+    try { await api("/cancel", {}); showNotice("생성 중단 신호(STOP)를 보냈습니다."); }
+    catch (err) { showNotice(err.message, true); }
+  };
+
+  $("btn-pause").onclick = async () => {
     try {
-      await api("/cancel", {});
-      showNotice("생성 중단 신호(STOP)를 보냈습니다.");
-    } catch (err) {
-      showNotice(err.message, true);
-    }
+      const res = await api("/pause", { paused: !isPaused });
+      isPaused = Boolean(res.paused);
+      $("btn-pause").textContent = isPaused ? "재개" : "일시정지";
+      showNotice(isPaused ? "생성을 일시정지했습니다." : "생성을 재개했습니다.");
+    } catch (err) { showNotice(err.message, true); }
+  };
+
+  $("btn-tps").onclick = async () => {
+    try {
+      const val = parseFloat($("input-tps").value || "0");
+      await api("/tps", { tps_limit: val > 0 ? val : null });
+      showNotice(val > 0 ? `TPS 제한을 ${val} tok/s로 설정했습니다.` : "TPS 제한을 해제했습니다.");
+    } catch (err) { showNotice(err.message, true); }
+  };
+
+  $("btn-save-preset").onclick = async () => {
+    if (!selectedModelId) { showNotice("먼저 모델을 선택하세요.", true); return; }
+    const name = $("input-preset-name").value.trim();
+    if (!name) { showNotice("프리셋 이름을 입력하세요.", true); return; }
+    try {
+      await api("/presets/save", {
+        name,
+        model_id: selectedModelId,
+        modules: gatherModuleSettings(),
+        kv: $("sel-kv").value || "fp16",
+        context: parseInt($("sel-ctx").value || "16384", 10),
+        spec_mode: $("sel-spec").value || "off",
+        tps_limit: parseFloat($("input-tps").value || "0") || null,
+      });
+      $("input-preset-name").value = "";
+      showNotice(`프리셋 '${name}' 저장 완료.`);
+      await refreshState();
+    } catch (err) { showNotice(err.message, true); }
+  };
+
+  $("btn-add-node").onclick = async () => {
+    try {
+      await api("/nodes/add", {
+        name: $("node-name").value.trim(),
+        url: $("node-url").value.trim(),
+        stage_lo: parseInt($("node-lo").value || "0", 10),
+        stage_hi: parseInt($("node-hi").value || "0", 10),
+      });
+      showNotice("원격 스테이지 노드를 등록했습니다.");
+      await refreshState();
+    } catch (err) { showNotice(err.message, true); }
   };
 
   refreshState();

@@ -64,8 +64,9 @@ def run_serve_tasks(
     *,
     kv: str = "fp16",
     max_context: int = 16384,
-    prefill: int = 512,
+    prefill: Optional[int] = None,
     spec: int = 0,
+    ple_io: Optional[str] = None,
     expert_profile: Optional[Path] = None,
     decode_timing: bool = False,
     log_path: Optional[Path] = None,
@@ -83,19 +84,18 @@ def run_serve_tasks(
         str(manifest_path.resolve()),
         "--spec",
         str(spec),
-        "--prefill",
-        str(prefill),
         "--max-context",
         str(max_context),
         "--max-new",
         str(max_new),
         "--kv",
         kv,
-        "--ple-io",
-        "ram",
-        "--stats",
         "--serve",
     ]
+    if prefill:
+        cmd.extend(["--prefill", str(prefill), "--stats"])
+    if ple_io:
+        cmd.extend(["--ple-io", ple_io])
     if decode_timing:
         cmd.append("--decode-timing")
     if expert_profile and expert_profile.is_file():
@@ -137,8 +137,9 @@ def run_serve_tasks(
                 ready = messages.get(timeout=ready_timeout)
                 load_s = time.monotonic() - t_start
                 if not ready.startswith("READY"):
-                    tail = "\n".join(log_lines[-30:])
-                    raise RuntimeError(f"Engine did not reach READY: {ready}\n--- engine output ---\n{tail}")
+                    head = "\n".join(log_lines[:15])
+                    tail = "\n".join(log_lines[-15:])
+                    raise RuntimeError(f"Engine did not reach READY: {ready}\n--- head ---\n{head}\n--- tail ---\n{tail}")
 
                 results: list[ServeTaskResult] = []
                 for label, prompt_ids, n_new in tasks:
@@ -211,55 +212,46 @@ def run_prompt_oneshot(
     manifest_path: Path,
     prompt: str,
     *,
+    model_gguf_path: Optional[Path] = None,
     max_new: int = 32,
     kv: str = "fp16",
     max_context: int = 16384,
-    prefill: int = 512,
+    prefill: Optional[int] = None,
     spec: int = 0,
     expert_profile: Optional[Path] = None,
     timeout: float = 180.0,
 ) -> dict[str, Any]:
-    """Run a single greedy prompt via Basalt CLI (non-serve)."""
-    cmd = [
-        str(engine_exe.resolve()),
-        "--model",
-        str(manifest_path.resolve()),
-        "--prompt",
-        prompt,
-        "--spec",
-        str(spec),
-        "--prefill",
-        str(prefill),
-        "--max-context",
-        str(max_context),
-        "--max-new",
-        str(max_new),
-        "--temperature",
-        "0",
-        "--kv",
-        kv,
-        "--ple-io",
-        "ram",
-        "--stats",
-    ]
-    if expert_profile and expert_profile.is_file():
-        cmd.extend(["--expert-profile", str(expert_profile.resolve())])
+    """Run a single greedy text prompt via Basalt --serve using tools/tokenizer.py."""
+    import sys
 
-    t0 = time.monotonic()
-    proc = subprocess.run(
-        cmd,
-        env=_build_env(),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
+    tools_dir = str(REPO_ROOT / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import tokenizer as basalt_tok  # type: ignore
+
+    tok_src = model_gguf_path or manifest_path
+    tok = basalt_tok.Tokenizer.from_gguf(str(tok_src))
+    chat_prompt = f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    prompt_ids = tok.encode(chat_prompt, parse_special=True)
+    res = run_serve_tasks(
+        engine_exe,
+        manifest_path,
+        [("prompt", prompt_ids, max_new)],
+        kv=kv,
+        max_context=max_context,
+        prefill=prefill,
+        spec=spec,
+        expert_profile=expert_profile,
+        ready_timeout=timeout,
+        gen_timeout=timeout,
     )
-    elapsed = time.monotonic() - t0
+    tr = res.tasks[0]
+    decoded = tok.decode(tr.token_ids)
     return {
-        "returncode": proc.returncode,
-        "elapsed_s": elapsed,
-        "stdout": proc.stdout,
-        "stderr": proc.stderr,
-        "command": cmd,
+        "returncode": 0,
+        "elapsed_s": res.load_s + tr.total_s,
+        "stdout": f"{decoded}\n[prompt={tr.prompt_tokens} out={tr.output_tokens} decode_tok_s={tr.decode_tok_s:.2f} ms_per_token={tr.ms_per_token:.2f}]\n",
+        "stderr": "",
+        "token_ids": tr.token_ids,
+        "decoded": decoded,
     }

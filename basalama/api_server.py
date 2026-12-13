@@ -117,6 +117,18 @@ def make_api_server(
                 self._send_json({"ok": True})
                 return
 
+            if path == "/v1/basalama/pause":
+                self._send_json(session.set_paused(bool(body.get("paused", True))))
+                return
+
+            if path == "/v1/basalama/tps":
+                self._send_json(session.set_tps_limit(body.get("tps_limit")))
+                return
+
+            if path == "/v1/basalama/live-input":
+                self._send_json(session.inject_live_input(str(body.get("text") or "")))
+                return
+
             if path == "/v1/chat/completions":
                 self._handle_chat_completions(body)
                 return

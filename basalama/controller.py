@@ -6,9 +6,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .catalog import ModelCatalog
+from .cluster import ClusterCoordinator
 from .config import LOCAL_CONFIG_PATH, BasalamaConfig, resolve_config, save_local_config
 from .engine_session import BasalamaEngineSession
 from .modules import validate_selection, view as view_modules
+from .monitor import collect_telemetry
+from .presets import PresetStore
 
 
 class BasalamaController:
@@ -24,6 +27,11 @@ class BasalamaController:
         self.config: BasalamaConfig = resolve_config(models_dir_arg, modules_dir_arg, engine_arg)
         self.catalog: ModelCatalog = ModelCatalog(self.config)
         self.session: BasalamaEngineSession = BasalamaEngineSession(self.config, self.catalog)
+        self.presets: PresetStore = PresetStore()
+        self.cluster: ClusterCoordinator = ClusterCoordinator()
+
+    def telemetry(self) -> dict[str, Any]:
+        return collect_telemetry(self.config.models_dir, self.config.cache_dir, self.session.status())
 
     def reload_paths(
         self,
