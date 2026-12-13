@@ -9,61 +9,74 @@
 ## Key Features (Phase 1)
 
 - **Native Basalt Engine + Reference Loader**: Runs unmodified GGUF weights and external Engram (PLE) tables read-only via anonymous Windows RAM mappings (`basalt-ram:`) and temporary `.basalt` manifests in `.local/cache/`.
-- **illama `models/` Layout Preservation**:
+- **illama `models/` & Separate Modules Folder Support**:
   - One visible folder under `models/` = one model ID (even when folder name and `.gguf` filename differ).
   - Follows NTFS junctions safely while preventing duplicate visits and directory cycles.
-  - Excludes `.registry`, `attachments`, `archive`, `source`, `original`, and intermediate conversion files from chat model registration.
-  - Separates body models from optional modules (`attachments/engram`, `mmproj`, `mtp`, `dflash`, `dspark`, `rank`) and validates compatibility from GGUF headers / explicit bindings (never auto-binding by filename alone).
-- **Safe Windows Git Batch Scripts**: `git-push.bat` and `git-update.bat` with preview mode, forbidden-file blocking, fast-forward-only updates, and zero-destruction guarantees.
+  - Supports configuring a **custom modules (attachments) directory** independently of `models/` (`--modules-dir`, `BASALAMA_MODULES_DIR`, or `basalama.bat config set --modules-dir ...`).
+  - Separates body models from optional modules (`engram`, `mmproj`, `mtp`, `dflash`, `dspark`, `rank`) and validates compatibility from GGUF headers / explicit bindings (never auto-binding by filename alone).
+- **Portable One-Click Build & Safe Git Scripts**: `build.bat`, `basalama.bat`, `git-push.bat`, and `git-update.bat` work on any Windows PC after cloning from Git.
 
 ---
 
-## Requirements & Build (Windows x64)
+## Quick Start on Another PC (Git Clone -> Build -> Configure)
 
-- NVIDIA Blackwell GPU (`sm_120`, e.g., RTX 5090) with CUDA Toolkit 13.0+ (tested with CUDA 13.2)
-- Visual Studio 2022 (MSVC 19.41+, Ninja included)
-- CMake 3.24+
-- Python 3.11+ (`pip install -r requirements.txt` if using Basalt's Python server/tools)
+### Prerequisites (Windows x64)
+- NVIDIA Blackwell GPU (`sm_120`, e.g., RTX 5090; or `sm_121` for Arm64/Spark)
+- **CUDA Toolkit 13.0+** (`CUDA_PATH` set; tested with CUDA 13.2)
+- **Visual Studio 2022** (Community / Professional / Enterprise / Build Tools with *"Desktop development with C++"* — `vswhere.exe` auto-detects any edition/drive)
+- **CMake 3.24+** & **Ninja** (bundled with Visual Studio CMake tools or installed on `PATH`)
+- **Python 3.11+** (`pip install -r requirements.txt` if using Basalt's Python server/tools)
 
-### Reproducible Build
+### 1. Clone from Git
+```cmd
+git clone https://github.com/doubleillan/basalama.git
+cd basalama
+```
 
-From the repository root:
+### 2. Build Executables (`bin\`)
+```cmd
+:: Default: builds qwen4exp + basalt-probe, basalt-bench, basalt-vision into bin\
+build.bat
+
+:: Build all built-in Basalt models + tools
+build.bat all
+
+:: Build only bin\basalt.exe or specify CUDA arch / parallel jobs
+build.bat --models qwen4exp --arch 120 --jobs 8 --target basalt
+```
+Linux / Arm64:
+```bash
+bash scripts/build_linux.sh        # default qwen4exp
+bash scripts/build_linux.sh all    # all built-in models
+```
+
+Generated executables (Git-ignored, built locally in `bin\`):
+- `bin\basalt.exe` — main inference engine
+- `bin\basalt-probe.exe` — hardware/environment probe
+- `bin\basalt-bench.exe` — kernel & model benchmark tool
+- `bin\basalt-vision.exe` — vision encoder helper
+
+### 3. Configure Models & Modules Folder Paths (Per-PC, Git-Excluded)
+
+Use `basalama.bat config` to save your local paths into `.local/local_config.json` (excluded from Git):
 
 ```cmd
-scripts\build_windows.cmd
+:: Set both models folder and a separate modules (attachments) folder
+basalama.bat config set --models-dir "D:\AI\models" --modules-dir "D:\AI\modules"
+
+:: Or set only models folder (modules folder defaults to <models_dir>\attachments)
+basalama.bat config set --models-dir "D:\AI\models"
+
+:: Reset modules folder back to default (<models_dir>\attachments)
+basalama.bat config set --reset-modules-dir
+
+:: Check resolved paths and sources
+basalama.bat config show
 ```
 
-This runs:
-```cmd
-cmake -S . -B build\qwen4exp-release -G Ninja -DBASALT_MODELS=qwen4exp -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
-cmake --build build\qwen4exp-release --target basalt -j 8
-```
-
-Output executable: `bin\basalt.exe` (Git-ignored). To build all built-in Basalt models instead of `qwen4exp` only:
-
-```cmd
-scripts\build_windows.cmd build\all-release all 120
-```
-
----
-
-## Model Root Configuration
-
-Model root resolution order:
-1. CLI argument: `--models-dir <path>`
-2. Environment variable: `BASALAMA_MODELS_DIR`
-3. Git-excluded local config: `.local/local_config.json` (`"models_dir": "..."`)
-4. Project default: `./models`
-
-Example `.local/local_config.json` (never committed to Git):
-
-```json
-{
-  "models_dir": "<path-to-existing-models-directory>",
-  "readonly_mmproj_bindings": "<optional-path-to-mmproj-bindings.json>",
-  "cache_dir": ".local/cache"
-}
-```
+**Resolution priority**:
+- **Models dir**: `--models-dir` CLI arg → `BASALAMA_MODELS_DIR` env → `.local/local_config.json` (`models_dir`) → `./models`
+- **Modules dir**: `--modules-dir` CLI arg → `BASALAMA_MODULES_DIR` env → `.local/local_config.json` (`modules_dir`) → `<models_dir>/attachments`
 
 Original weight files are treated strictly **read-only**. All temporary manifests and header caches are written under `.local/cache/`.
 
@@ -73,19 +86,22 @@ Original weight files are treated strictly **read-only**. All temporary manifest
 
 ```cmd
 :: List discovered models (including NTFS junctions and mismatched folder/file names)
-python basalama.py list
+basalama.bat list
+
+:: Override modules directory for a single run
+basalama.bat --modules-dir "E:\shared_modules" inspect qwen4_35b_nvfp4
 
 :: Inspect a model's metadata and module compatibility (engram, mmproj, mtp, rank)
-python basalama.py inspect qwen4_35b_nvfp4
+basalama.bat inspect qwen4_35b_nvfp4
 
 :: Validate a model + module selection without GPU
-python basalama.py validate --model qwen4_35b_nvfp4 --engram Qwen4-35B-A3B-engram-Q8_0.gguf
+basalama.bat validate --model qwen4_35b_nvfp4 --engram Qwen4-35B-A3B-engram-Q8_0.gguf
 
 :: Run generation with explicit model ID and engram module
-python basalama.py generate --model qwen4_35b_nvfp4 --engram Qwen4-35B-A3B-engram-Q8_0.gguf --prompt "Hello!" --max-new 32
+basalama.bat generate --model qwen4_35b_nvfp4 --engram Qwen4-35B-A3B-engram-Q8_0.gguf --prompt "Hello!" --max-new 32
 
 :: Run token-ID generation via --serve (READY -> GEN -> T -> DONE -> QUIT)
-python basalama.py generate --model qwen4_35b_nvfp4 --engram Qwen4-35B-A3B-engram-Q8_0.gguf --tokens-file <tokens-file> --max-new 32 --kv fp16 --max-context 16384
+basalama.bat generate --model qwen4_35b_nvfp4 --engram Qwen4-35B-A3B-engram-Q8_0.gguf --tokens-file <tokens-file> --max-new 32 --kv fp16 --max-context 16384
 ```
 
 ---
@@ -120,7 +136,7 @@ git-update.bat
 ## Running Tests
 
 ```cmd
-:: CPU-only catalog, NTFS junction/cycle safety, and module validation tests
+:: CPU-only catalog, modules_dir, NTFS junction/cycle safety, and module validation tests
 python -m unittest discover -s tests -p "test_basalama_*.py" -v
 
 :: Two-clone local bare remote tests for git-push.bat and git-update.bat

@@ -130,8 +130,8 @@ def _walk_attachments(folder: Path, extensions: tuple[str, ...]) -> list[Path]:
 
 
 def library(catalog: ModelCatalog) -> dict[str, list[dict[str, Any]]]:
-    """Return the shared attachment library under `<models_dir>/attachments/`."""
-    attachments = catalog.models_dir / "attachments"
+    """Return the shared attachment library under configured `modules_dir` (default: `<models_dir>/attachments/`)."""
+    attachments = catalog.config.modules_dir
     groups: dict[str, dict[str, dict[str, Any]]] = {k: {} for k in MODULE_KINDS}
 
     def add(kind: str, path: Path, method: str, extra: Optional[dict[str, Any]] = None) -> None:
@@ -142,7 +142,7 @@ def library(catalog: ModelCatalog) -> dict[str, list[dict[str, Any]]]:
             "id": _asset_id("asset" if kind != "rank" else "rank", path),
             "label": path.name,
             "path": str(path),
-            "relpath": _safe_rel(path, catalog.models_dir),
+            "relpath": _safe_rel(path, attachments),
             "method": method,
         }
         if extra:

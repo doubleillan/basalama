@@ -99,11 +99,68 @@ class BasalamaCatalogAndModulesTest(unittest.TestCase):
                 c3 = resolve_config(local_config_path=local_cfg)
                 self.assertEqual(c3.models_dir, root / "from_local")
                 self.assertEqual(c3.models_dir_source, "local_config")
+                self.assertEqual(c3.modules_dir, root / "from_local" / "attachments")
+                self.assertEqual(c3.modules_dir_source, "models_dir/attachments")
             finally:
                 if old_env is None:
                     os.environ.pop("BASALAMA_MODELS_DIR", None)
                 else:
                     os.environ["BASALAMA_MODELS_DIR"] = old_env
+
+    def test_modules_dir_resolution_and_separate_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            models_dir = root / "models"
+            custom_mods = root / "custom_modules"
+            local_cfg = root / "local_config.json"
+            local_cfg.write_text(
+                json.dumps({"models_dir": str(models_dir), "modules_dir": str(custom_mods)}),
+                encoding="utf-8",
+            )
+            _write_minimal_gguf(
+                models_dir / "qwen4_35b_q4" / "qwen4.gguf",
+                arch="qwen4exp",
+                name="Qwen4",
+                layers=40,
+                experts=256,
+                ple_width=128,
+            )
+            _write_minimal_gguf(
+                custom_mods / "engram" / "ext-engram.gguf",
+                arch="qwen4exp",
+                name="engram",
+                ple_width=128,
+                ple_rows=1024,
+                ple_tensor_only=True,
+            )
+
+            old_env = os.environ.get("BASALAMA_MODULES_DIR")
+            try:
+                os.environ["BASALAMA_MODULES_DIR"] = str(root / "env_mods")
+                c1 = resolve_config(modules_dir_arg=root / "cli_mods", local_config_path=local_cfg)
+                self.assertEqual(c1.modules_dir, root / "cli_mods")
+                self.assertEqual(c1.modules_dir_source, "cli")
+
+                c2 = resolve_config(local_config_path=local_cfg)
+                self.assertEqual(c2.modules_dir, root / "env_mods")
+                self.assertEqual(c2.modules_dir_source, "env:BASALAMA_MODULES_DIR")
+
+                del os.environ["BASALAMA_MODULES_DIR"]
+                c3 = resolve_config(local_config_path=local_cfg)
+                self.assertEqual(c3.modules_dir, custom_mods)
+                self.assertEqual(c3.modules_dir_source, "local_config")
+
+                cat = ModelCatalog(c3)
+                models = cat.refresh()
+                mv = view_modules(cat, models["qwen4_35b_q4"])
+                self.assertEqual(len(mv["engram"]), 1)
+                self.assertEqual(mv["engram"][0]["label"], "ext-engram.gguf")
+                self.assertEqual(mv["engram"][0]["compatibility"], "compatible")
+            finally:
+                if old_env is None:
+                    os.environ.pop("BASALAMA_MODULES_DIR", None)
+                else:
+                    os.environ["BASALAMA_MODULES_DIR"] = old_env
 
     def test_mismatched_filename_excludes_attachments_and_archives(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -149,6 +206,8 @@ class BasalamaCatalogAndModulesTest(unittest.TestCase):
                 repo_root=root,
                 models_dir=models_dir,
                 models_dir_source="test",
+                modules_dir=models_dir / "attachments",
+                modules_dir_source="models_dir/attachments",
                 cache_dir=cache_dir,
                 readonly_mmproj_bindings=None,
                 default_engine_exe=None,
@@ -197,6 +256,8 @@ class BasalamaCatalogAndModulesTest(unittest.TestCase):
                 repo_root=root,
                 models_dir=models_dir,
                 models_dir_source="test",
+                modules_dir=models_dir / "attachments",
+                modules_dir_source="models_dir/attachments",
                 cache_dir=root / "cache",
                 readonly_mmproj_bindings=None,
                 default_engine_exe=None,

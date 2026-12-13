@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""basalama CLI: model discovery, module inspection/validation, and Basalt reference generation."""
+"""basalama CLI: config, model discovery, module inspection/validation, and Basalt reference generation."""
 
 from __future__ import annotations
 
@@ -10,15 +10,74 @@ from pathlib import Path
 from typing import Optional
 
 from basalama.catalog import ModelCatalog
-from basalama.config import resolve_config
+from basalama.config import LOCAL_CONFIG_PATH, resolve_config, save_local_config
 from basalama.modules import apply as apply_modules
 from basalama.modules import view as view_modules
 from basalama.reference_loader import open_qwen4exp_reference
 from basalama.runner import default_expert_profile, run_prompt_oneshot, run_serve_tasks
 
 
+def _cmd_config(args: argparse.Namespace) -> int:
+    if args.config_action == "set":
+        updates: dict[str, Optional[str]] = {}
+        if args.set_models_dir:
+            p = Path(args.set_models_dir).expanduser().resolve()
+            if not p.is_dir():
+                print(f"[ERROR] models_dir does not exist or is not a directory: {p}", file=sys.stderr)
+                return 1
+            updates["models_dir"] = p.as_posix()
+        if args.reset_models_dir:
+            updates["models_dir"] = None
+        if args.set_modules_dir:
+            p = Path(args.set_modules_dir).expanduser().resolve()
+            if not p.is_dir():
+                print(f"[ERROR] modules_dir does not exist or is not a directory: {p}", file=sys.stderr)
+                return 1
+            updates["modules_dir"] = p.as_posix()
+        if args.reset_modules_dir:
+            updates["modules_dir"] = None
+        if args.set_bindings:
+            p = Path(args.set_bindings).expanduser().resolve()
+            if not p.is_file():
+                print(f"[ERROR] mmproj bindings file does not exist: {p}", file=sys.stderr)
+                return 1
+            updates["readonly_mmproj_bindings"] = p.as_posix()
+        if args.reset_bindings:
+            updates["readonly_mmproj_bindings"] = None
+        if not updates:
+            print("[ERROR] No settings specified. Use --models-dir, --modules-dir, or --reset-*.", file=sys.stderr)
+            return 1
+        save_local_config(updates, LOCAL_CONFIG_PATH)
+        print(f"[OK] Saved local config to {LOCAL_CONFIG_PATH}")
+
+    cfg = resolve_config(models_dir_arg=args.models_dir, modules_dir_arg=args.modules_dir)
+    info = {
+        "local_config_path": str(LOCAL_CONFIG_PATH),
+        "models_dir": str(cfg.models_dir),
+        "models_dir_source": cfg.models_dir_source,
+        "models_dir_exists": cfg.models_dir.is_dir(),
+        "modules_dir": str(cfg.modules_dir),
+        "modules_dir_source": cfg.modules_dir_source,
+        "modules_dir_exists": cfg.modules_dir.is_dir(),
+        "cache_dir": str(cfg.cache_dir),
+        "readonly_mmproj_bindings": str(cfg.readonly_mmproj_bindings) if cfg.readonly_mmproj_bindings else None,
+        "engine_exe": str(cfg.default_engine_exe) if cfg.default_engine_exe else None,
+        "engine_source": cfg.default_engine_source,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+    else:
+        print(f"Config file: {info['local_config_path']}")
+        print(f"Models dir:  {info['models_dir']} (source={info['models_dir_source']}, exists={info['models_dir_exists']})")
+        print(f"Modules dir: {info['modules_dir']} (source={info['modules_dir_source']}, exists={info['modules_dir_exists']})")
+        print(f"Cache dir:   {info['cache_dir']}")
+        print(f"Bindings:    {info['readonly_mmproj_bindings'] or 'none'}")
+        print(f"Engine exe:  {info['engine_exe'] or 'not built'} (source={info['engine_source']})")
+    return 0
+
+
 def _cmd_list(args: argparse.Namespace) -> int:
-    cfg = resolve_config(models_dir_arg=args.models_dir)
+    cfg = resolve_config(models_dir_arg=args.models_dir, modules_dir_arg=args.modules_dir)
     catalog = ModelCatalog(cfg)
     models = catalog.refresh()
 
@@ -28,6 +87,8 @@ def _cmd_list(args: argparse.Namespace) -> int:
                 {
                     "models_dir": str(cfg.models_dir),
                     "models_dir_source": cfg.models_dir_source,
+                    "modules_dir": str(cfg.modules_dir),
+                    "modules_dir_source": cfg.modules_dir_source,
                     "models": list(models.values()),
                     "warnings": catalog.warnings,
                 },
@@ -37,7 +98,8 @@ def _cmd_list(args: argparse.Namespace) -> int:
         )
         return 0
 
-    print(f"Models root: {cfg.models_dir} (source: {cfg.models_dir_source})")
+    print(f"Models root:  {cfg.models_dir} (source: {cfg.models_dir_source})")
+    print(f"Modules root: {cfg.modules_dir} (source: {cfg.modules_dir_source})")
     print(f"Discovered models: {len(models)}")
     for mid, m in sorted(models.items(), key=lambda kv: kv[0].casefold()):
         jtag = " [junction]" if m.get("is_junction") else ""
@@ -53,7 +115,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
-    cfg = resolve_config(models_dir_arg=args.models_dir)
+    cfg = resolve_config(models_dir_arg=args.models_dir, modules_dir_arg=args.modules_dir)
     catalog = ModelCatalog(cfg)
     catalog.refresh()
     model = catalog.get(args.model)
@@ -63,10 +125,11 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
     mv = view_modules(catalog, model)
     if args.json:
-        print(json.dumps({"model": model, "modules": mv}, ensure_ascii=False, indent=2))
+        print(json.dumps({"model": model, "modules_dir": str(cfg.modules_dir), "modules": mv}, ensure_ascii=False, indent=2))
         return 0
 
-    print(f"Model: {model['id']}")
+    print(f"Model:        {model['id']}")
+    print(f"Modules root: {cfg.modules_dir} (source: {cfg.modules_dir_source})")
     print(f"  Arch:        {model['arch']} ({model.get('structure')})")
     print(f"  Path:        {model['path']}")
     if model.get("is_junction"):
@@ -85,7 +148,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
-    cfg = resolve_config(models_dir_arg=args.models_dir)
+    cfg = resolve_config(models_dir_arg=args.models_dir, modules_dir_arg=args.modules_dir)
     catalog = ModelCatalog(cfg)
     catalog.refresh()
     model = catalog.get(args.model)
@@ -110,7 +173,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
 
 def _cmd_generate(args: argparse.Namespace) -> int:
-    cfg = resolve_config(models_dir_arg=args.models_dir, engine_arg=args.engine)
+    cfg = resolve_config(models_dir_arg=args.models_dir, modules_dir_arg=args.modules_dir, engine_arg=args.engine)
     catalog = ModelCatalog(cfg)
     catalog.refresh()
     model = catalog.get(args.model)
@@ -139,7 +202,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
 
     engine_exe = cfg.default_engine_exe
     if not engine_exe or not engine_exe.is_file():
-        print("[ERROR] No Basalt executable found. Build with scripts/build_windows.cmd or pass --engine <path>.", file=sys.stderr)
+        print("[ERROR] No Basalt executable found. Build with build.bat or pass --engine <path>.", file=sys.stderr)
         return 2
 
     profile: Optional[Path] = Path(args.expert_profile).resolve() if args.expert_profile else default_expert_profile(
@@ -200,8 +263,26 @@ def _cmd_generate(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="basalama", description="Basalt-based local inference manager with illama layout")
-    p.add_argument("--models-dir", default=None, help="Override models directory")
+    p.add_argument("--models-dir", default=None, help="Override models directory for this run")
+    p.add_argument("--modules-dir", "--attachments-dir", dest="modules_dir", default=None, help="Override modules (attachments) directory for this run")
     sub = p.add_subparsers(dest="command", required=True)
+
+    sp_cfg = sub.add_parser("config", help="Show or configure local models/modules directories (.local/local_config.json)")
+    cfg_sub = sp_cfg.add_subparsers(dest="config_action", required=True)
+
+    sp_cfg_show = cfg_sub.add_parser("show", help="Show resolved paths and sources")
+    sp_cfg_show.add_argument("--json", action="store_true")
+    sp_cfg_show.set_defaults(func=_cmd_config)
+
+    sp_cfg_set = cfg_sub.add_parser("set", help="Save local models_dir / modules_dir in .local/local_config.json")
+    sp_cfg_set.add_argument("--models-dir", dest="set_models_dir", default=None, help="Set models root directory")
+    sp_cfg_set.add_argument("--reset-models-dir", action="store_true", help="Reset models_dir to default (./models)")
+    sp_cfg_set.add_argument("--modules-dir", "--attachments-dir", dest="set_modules_dir", default=None, help="Set modules (attachments) root directory")
+    sp_cfg_set.add_argument("--reset-modules-dir", action="store_true", help="Reset modules_dir to default (<models_dir>/attachments)")
+    sp_cfg_set.add_argument("--mmproj-bindings", dest="set_bindings", default=None, help="Set optional read-only mmproj-bindings.json path")
+    sp_cfg_set.add_argument("--reset-mmproj-bindings", dest="reset_bindings", action="store_true", help="Remove readonly_mmproj_bindings")
+    sp_cfg_set.add_argument("--json", action="store_true")
+    sp_cfg_set.set_defaults(func=_cmd_config)
 
     sp_list = sub.add_parser("list", help="List discovered models")
     sp_list.add_argument("--json", action="store_true")
