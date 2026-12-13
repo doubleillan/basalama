@@ -173,9 +173,30 @@ class Tokenizer:
         special = {k: int(md[k]) for k in md
                    if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
         pre = "gemma4" if model == "gemma4" else md.get("tokenizer.ggml.pre", "qwen35")
-        return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
-                   list(md.get("tokenizer.ggml.token_type") or []) or None,
-                   pre, special)
+        tokens = list(md["tokenizer.ggml.tokens"])
+        merges = list(md["tokenizer.ggml.merges"])
+        types = list(md.get("tokenizer.ggml.token_type") or []) or None
+        if model == "gemma4":
+            # Raw Gemma 4 GGUFs store SentencePiece spelling (`▁` for space, literal `\n`/`\t`),
+            # whereas Basalt's Tokenizer expects GPT-2 byte-alphabet spelling (matching checkpoint_gemma4.py).
+            def _respell(s: str) -> str:
+                return "".join(BYTE_TO_UNICODE[b] for b in s.replace("\u2581", " ").encode("utf-8"))
+
+            new_tokens = []
+            for idx, tok in enumerate(tokens):
+                tt = types[idx] if types and idx < len(types) else 1
+                if tt in (3, 4, 6) or (len(tok) == 6 and tok.startswith("<0x") and tok.endswith(">")):
+                    new_tokens.append(tok)
+                else:
+                    new_tokens.append(_respell(tok))
+            tokens = new_tokens
+            new_merges = []
+            for m in merges:
+                parts = m.split(" ")
+                if len(parts) == 2:
+                    new_merges.append(_respell(parts[0]) + " " + _respell(parts[1]))
+            merges = new_merges
+        return cls(tokens, merges, types, pre, special)
 
     # -------------------------------------------------------------- the algorithm
     def _bpe(self, word: str) -> list[str]:

@@ -53,6 +53,7 @@ struct TensorRef {
     std::vector<uint64_t> shape;     ///< GGUF order, innermost first
     uint64_t offset = 0;             ///< absolute file offset
     uint64_t bytes = 0;
+    std::string file_path;           ///< optional override path (e.g. basalt-ram: section)
 };
 
 struct ExpertLayer {

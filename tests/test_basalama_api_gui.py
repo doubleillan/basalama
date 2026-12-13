@@ -69,5 +69,18 @@ class BasalamaApiAndPromptTest(unittest.TestCase):
                 ctrl.close()
 
 
+    def test_kv_k_v_separation(self):
+        from basalama.engine_session import resolve_basalt_kv
+        self.assertEqual(resolve_basalt_kv("qwen4exp", "fp16", None), "fp16")
+        self.assertEqual(resolve_basalt_kv("qwen4exp", "int8", "q4_0"), "k8v4")
+        self.assertEqual(resolve_basalt_kv("qwen4exp", "int8", "q5_1"), "k8v5")
+        self.assertEqual(resolve_basalt_kv("qwen35", "int8", "q5_1"), "k8v5")
+        self.assertEqual(resolve_basalt_kv("gemma4", "fp8", "fp8"), "fp8")
+        with self.assertRaises(ValueError):
+            resolve_basalt_kv("gemma4", "int8", "q4_0")
+        with self.assertRaises(ValueError):
+            resolve_basalt_kv("qwen35", "int8", "q4_0")
+
+
 if __name__ == "__main__":
     unittest.main()

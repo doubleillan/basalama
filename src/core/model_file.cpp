@@ -355,8 +355,16 @@ const ModelFile::Section* ModelFile::find(const std::string& name) const {
 FileRange ModelFile::range(const std::string& name) const {
     const Section* s = find(name);
     // an empty section reads as absent (a zero size would mean "to the end of the file")
-    if (s == nullptr || s->bytes == 0) return {};
-    return FileRange(path_, s->offset, s->bytes);
+    if (s != nullptr && s->bytes != 0) return FileRange(path_, s->offset, s->bytes);
+    if (meta_loaded_) {
+        if (const Json* ref = meta_.get("illama_reference")) {
+            if (const Json* v = ref->get(name); v != nullptr && v->is_string() && !v->s.empty()) {
+                uint64_t sz = 0;
+                if (platform::file_size(v->s, sz) && sz != 0) return FileRange(v->s, 0, sz);
+            }
+        }
+    }
+    return {};
 }
 
 bool ModelFile::read(const std::string& name, std::vector<uint8_t>& out, std::string& err) const {
@@ -440,9 +448,19 @@ bool ModelFile::register_gguf_view(std::string& err, const std::string& external
         }
         ti.type = (uint32_t) type_id->u64();
         // a tensor may name another section (the Engram table); its offset is relative to that section
+        Section ref_sec;
         const Section* sec = gg;
         if (const Json* sn = t.get("section"); sn != nullptr && sn->is_string()) {
             sec = find(sn->s);
+            if (sec == nullptr) {
+                const FileRange sr = range(sn->s);
+                if (!sr.empty()) {
+                    ref_sec.name = sn->s;
+                    ref_sec.offset = sr.offset;
+                    ref_sec.bytes = sr.bytes;
+                    sec = &ref_sec;
+                }
+            }
             if (sec == nullptr) {
                 err = path_ + ": tensor " + name + " names a missing section " + sn->s;
                 return false;

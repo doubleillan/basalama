@@ -126,13 +126,15 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         if (const Json* s = t.get("section"); s && s->is_string()) section = s->s;
         if (!p.external_gguf.empty() && section == "gguf") {
             r.offset = t.get("offset")->u64();
+            r.file_path = p.external_gguf;
         } else {
-            const core::ModelFile::Section* sec = p.file.find(section);
-            if (!sec) {
+            const core::FileRange sr = p.file.range(section);
+            if (sr.empty()) {
                 err = path + ": tensor " + name + " names a missing section " + section;
                 return false;
             }
-            r.offset = sec->offset + t.get("offset")->u64();
+            r.offset = sr.offset + t.get("offset")->u64();
+            if (sr.path != path) r.file_path = sr.path;
         }
         p.tensors.emplace(name, std::move(r));
     }

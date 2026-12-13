@@ -199,7 +199,9 @@ float* Gemma4Model::small(const std::string& name, uint64_t floats, core::LoadPl
         return nullptr;
     }
     core::LoadItem it;
-    it.file = file;
+    it.file = (!t->file_path.empty() && t->file_path != (pack_.external_gguf.empty() ? pack_.file.path() : pack_.external_gguf))
+                  ? reads.file(t->file_path)
+                  : file;
     it.off = t->offset;
     it.bytes = t->bytes;
     it.dev = p;
@@ -228,7 +230,9 @@ bool Gemma4Model::mat(const std::string& name, int64_t rows, int64_t K, core::Lo
         return false;
     }
     core::LoadItem it;
-    it.file = file;
+    it.file = (!t->file_path.empty() && t->file_path != (pack_.external_gguf.empty() ? pack_.file.path() : pack_.external_gguf))
+                  ? reads.file(t->file_path)
+                  : file;
     it.off = t->offset;
     it.bytes = t->bytes;
     it.dev = p;

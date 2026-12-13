@@ -41,9 +41,34 @@ def format_chatml_prompt(
     think: Optional[Any] = None,
     continue_final: Optional[str] = None,
     add_generation_prompt: bool = True,
+    arch: str = "",
 ) -> str:
-    """Format OpenAI-style messages into Qwen/ChatML prompt with optional thinking and Continue support."""
-    parts: list[str] = []
+    """Format OpenAI-style messages into ChatML (Qwen) or Gemma 4 turn format."""
+    if arch == "gemma4":
+        parts = ["<bos>"]
+        for msg in messages:
+            role = str(msg.get("role") or "user")
+            if role == "assistant":
+                role = "model"
+            raw_content = msg.get("content", "")
+            if isinstance(raw_content, list):
+                content = "\n".join(
+                    str(item.get("text", ""))
+                    for item in raw_content
+                    if isinstance(item, dict) and item.get("type") == "text"
+                )
+            else:
+                content = str(raw_content or "")
+            parts.append(f"<|turn>{role}\n{content}<turn|>\n")
+        if continue_final is not None:
+            if parts and parts[-1].endswith("<turn|>\n"):
+                parts[-1] = parts[-1][: -len("<turn|>\n")]
+            return "".join(parts)
+        if add_generation_prompt:
+            parts.append("<|turn>model\n")
+        return "".join(parts)
+
+    parts = []
     for msg in messages:
         role = str(msg.get("role") or "user")
         raw_content = msg.get("content", "")
@@ -90,8 +115,42 @@ def format_chatml_prompt(
 _T_RE = re.compile(r"^T\s+(-?\d+)")
 
 
+def resolve_basalt_kv(arch: str, kv_k: str, kv_v: Optional[str] = None) -> str:
+    """Resolve separate K and V KV-cache selections into Basalt's `--kv` mode."""
+    k = (kv_k or "fp16").strip().lower()
+    v_raw = (kv_v or "").strip().lower()
+    if not v_raw and k in ("k8v4", "k8v5"):
+        mode = k
+    else:
+        v = v_raw or k
+        if k == v:
+            mode = k
+        elif k == "int8" and v == "q4_0":
+            mode = "k8v4"
+        elif k == "int8" and v == "q5_1":
+            mode = "k8v5"
+        else:
+            raise ValueError(
+                f"{arch} 모델은 K={k}, V={v} 비대칭 KV 조합을 지원하지 않습니다 "
+                "(지원 비대칭 조합: K=int8+V=q4_0, K=int8+V=q5_1)"
+            )
+    allowed_by_arch = {
+        "gemma4": {"fp16", "fp8"},
+        "qwen35": {"fp16", "int8", "nvfp4", "k8v5"},
+        "qwen35moe": {"fp16", "int8", "nvfp4", "k8v5"},
+        "qwen4exp": {"fp16", "int8", "q4_0", "nvfp4", "k8v4", "k8v5"},
+    }
+    allowed = allowed_by_arch.get(arch)
+    if allowed is not None and mode not in allowed:
+        raise ValueError(f"{arch} 모델은 KV 형식 '{mode}'(K={k}, V={v_raw or k})을 지원하지 않습니다. 지원: {sorted(allowed)}")
+    return mode
+
+
 class _ThinkStreamSplitter:
-    """Incrementally splits `<think>...</think>` blocks into (reasoning_delta, content_delta)."""
+    """Incrementally splits `<think>...</think>` and Gemma 4 `<|channel>thought\\n...<channel|>` blocks."""
+
+    _OPEN_TAGS = ("<think>", "<|channel>thought\n", "<|channel>thought")
+    _CLOSE_TAGS = ("</think>", "<channel|>")
 
     def __init__(self, starts_in_think: bool = False):
         self.in_think = starts_in_think
@@ -107,15 +166,20 @@ class _ThinkStreamSplitter:
 
         while self.buf:
             if not self.in_think:
-                idx = self.buf.find("<think>")
-                if idx != -1:
-                    if idx > 0:
-                        c_out.append(self.buf[:idx])
-                    self.buf = self.buf[idx + len("<think>") :]
+                best_idx = -1
+                best_tag = ""
+                for tag in self._OPEN_TAGS:
+                    idx = self.buf.find(tag)
+                    if idx != -1 and (best_idx == -1 or idx < best_idx or (idx == best_idx and len(tag) > len(best_tag))):
+                        best_idx = idx
+                        best_tag = tag
+                if best_idx != -1:
+                    if best_idx > 0:
+                        c_out.append(self.buf[:best_idx])
+                    self.buf = self.buf[best_idx + len(best_tag) :]
                     self.in_think = True
                     continue
-                # Hold back possible partial "<think>" prefix at end of buffer
-                keep = self._partial_suffix(self.buf, "<think>")
+                keep = max(self._partial_suffix(self.buf, tag) for tag in self._OPEN_TAGS)
                 if keep:
                     if len(self.buf) > keep:
                         c_out.append(self.buf[:-keep])
@@ -124,15 +188,21 @@ class _ThinkStreamSplitter:
                 c_out.append(self.buf)
                 self.buf = ""
             else:
-                idx = self.buf.find("</think>")
-                if idx != -1:
-                    if idx > 0:
-                        r_out.append(self.buf[:idx])
-                    self.buf = self.buf[idx + len("</think>") :]
+                best_idx = -1
+                best_tag = ""
+                for tag in self._CLOSE_TAGS:
+                    idx = self.buf.find(tag)
+                    if idx != -1 and (best_idx == -1 or idx < best_idx):
+                        best_idx = idx
+                        best_tag = tag
+                if best_idx != -1:
+                    if best_idx > 0:
+                        r_out.append(self.buf[:best_idx])
+                    self.buf = self.buf[best_idx + len(best_tag) :]
                     self.in_think = False
                     self.saw_think_close = True
                     continue
-                keep = self._partial_suffix(self.buf, "</think>")
+                keep = max(self._partial_suffix(self.buf, tag) for tag in self._CLOSE_TAGS)
                 if keep:
                     if len(self.buf) > keep:
                         r_out.append(self.buf[:-keep])
@@ -282,7 +352,11 @@ class BasalamaEngineSession:
             mtp_sel = mtp or saved_sel.get("mtp-module")
             rank_sel = rank or saved_sel.get("rank-module")
 
-            eff_kv = str(kv or saved_all.get("kv-cache") or "fp16")
+            eff_kv = resolve_basalt_kv(
+                model["arch"],
+                str(kv or saved_all.get("kv-cache") or "fp16"),
+                None if kv else (str(saved_all.get("kv-cache-v") or "") or None),
+            )
             eff_ctx = int(context or saved_all.get("context") or 16384)
             if spec_mode is None:
                 eff_spec = "lookup" if saved_all.get("draft") is True else "off"
@@ -391,7 +465,7 @@ class BasalamaEngineSession:
 
                 load_s = time.monotonic() - t0
                 eos_ids: set[int] = set()
-                for special in ("<|im_end|>", "<|endoftext|>", "<|eot_id|>"):
+                for special in ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<turn|>", "<eos>"):
                     if special in tok.special_tokens:
                         eos_ids.add(tok.special_tokens[special])
                     elif special in tok.ids:
@@ -494,6 +568,7 @@ class BasalamaEngineSession:
                     think=think,
                     continue_final=continue_final,
                     add_generation_prompt=(continue_final is None),
+                    arch=self.state.arch,
                 )
                 prompt_ids = self._tokenizer.encode(prompt_text, parse_special=True)
                 if not prompt_ids:

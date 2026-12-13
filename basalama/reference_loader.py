@@ -4,6 +4,16 @@ Reuses Basalt's `tools/convert` and `tools/model_file.py` to serve original GGUF
 weights and external engram (PLE) tables read-only without copying or modifying
 any source weight files.
 
+On-the-fly RAM bridges (zero modification to source GGUFs):
+- qwen4exp: when GDN/QSA/shared-expert projections or output.weight are BF16
+  instead of Q6_K/Q8_0, synthesizes Basalt's native `dense_i8` / `head_i8`
+  (W8A8 int8 rows + FP32 row scales) in anonymous `basalt-ram:` mappings.
+- gemma4: normalizes KV metadata, aliases `layer_scalar`, synthesizes tied
+  `output.weight`/`output.scale` (F8_E4M3), adapts `attn_*` (F8_E4M3_RAW or
+  BF16 -> per-tensor F8_E4M3), adapts non-256-aligned shared MLP (NVFP4 ->
+  128-padded F8_E4M3), folds MoE router scales, and packs MoE NVFP4 experts
+  into `basalt-ram:` + `experts.layout`.
+
 Lifetime contract:
 - The process holding this context manager MUST stay alive while `basalt.exe`
   uses the `basalt-ram:` mappings.
@@ -13,7 +23,9 @@ Lifetime contract:
 
 from __future__ import annotations
 
+import gc
 import json
+import math
 import mmap
 import sys
 import tempfile
@@ -23,7 +35,33 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Optional
 
+import numpy as np
+
 from .config import REPO_ROOT
+
+I8_ALIGN = 256
+SYNTH_ALIGN = 256
+
+_QWEN4EXP_PROJ_SUFFIXES = (
+    ".attn_qkv.weight",
+    ".attn_gate.weight",
+    ".ssm_out.weight",
+    ".attn_q.weight",
+    ".attn_k.weight",
+    ".attn_v.weight",
+    ".attn_output.weight",
+    ".ffn_gate_shexp.weight",
+    ".ffn_up_shexp.weight",
+    ".ffn_down_shexp.weight",
+    ".ffn_gate.weight",
+    ".ffn_up.weight",
+    ".ffn_down.weight",
+)
+
+_E2M1_LUT = np.array(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+    dtype=np.float32,
+)
 
 
 def _ensure_basalt_tools_on_path() -> None:
@@ -32,6 +70,95 @@ def _ensure_basalt_tools_on_path() -> None:
     for p in (str(convert_dir), str(tools_dir)):
         if p not in sys.path:
             sys.path.insert(0, p)
+
+
+def _align_up(n: int, align: int = 256) -> int:
+    return (n + align - 1) // align * align
+
+
+def _bf16_to_f32(u16: np.ndarray) -> np.ndarray:
+    return (u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+
+
+def _build_e4m3_lut() -> np.ndarray:
+    """Standard FP8 E4M3FN lookup table (256 entries, float32)."""
+    lut = np.zeros(256, dtype=np.float32)
+    for b in range(256):
+        sign = -1.0 if (b & 0x80) else 1.0
+        exp = (b >> 3) & 0x0F
+        man = b & 0x07
+        if exp == 15 and man == 7:
+            lut[b] = 0.0
+        elif exp == 0:
+            lut[b] = sign * (man / 8.0) * (2.0 ** -6)
+        else:
+            lut[b] = sign * (1.0 + man / 8.0) * (2.0 ** (exp - 7))
+    return lut
+
+
+_E4M3_LUT = _build_e4m3_lut()
+_UE4M3_LUT = np.abs(_E4M3_LUT)
+
+
+def _f32_to_e4m3fn(x: np.ndarray) -> np.ndarray:
+    """Fast vectorized IEEE-754 float32 -> FP8 E4M3FN (round-to-nearest-even, saturate +-448)."""
+    x = np.clip(x.astype(np.float32, copy=False), -448.0, 448.0)
+    u = x.view(np.uint32)
+    sign = ((u >> np.uint32(24)) & np.uint32(0x80)).astype(np.uint8)
+    abs_u = u & np.uint32(0x7FFFFFFF)
+    sub_mask = abs_u < np.uint32(0x3C800000)
+    lsb = (abs_u >> np.uint32(20)) & np.uint32(1)
+    rounded = abs_u + np.uint32(0x0007FFFF) + lsb
+    exp = (rounded >> np.uint32(23)) - np.uint32(120)
+    man = (rounded >> np.uint32(20)) & np.uint32(7)
+    code = ((exp << np.uint32(3)) | man).astype(np.uint8)
+    if np.any(sub_mask):
+        code[sub_mask] = np.rint(np.abs(x[sub_mask]) * np.float32(512.0)).astype(np.uint8)
+    code = np.minimum(code, np.uint8(0x7E))
+    return np.where(code == 0, np.uint8(0), code | sign)
+
+
+def _dequant_nvfp4_blocks(raw_u8: np.ndarray, rows: int, cols: int, tensor_scale: float) -> np.ndarray:
+    """Dequantize GGML NVFP4 (type 40) blocks [rows, cols] -> float32."""
+    nb = cols // 64
+    blk = raw_u8.reshape(rows, nb, 36)
+    sc = _UE4M3_LUT[blk[..., :4] & np.uint8(0x7F)]  # [rows, nb, 4]
+    q = blk[..., 4:].reshape(rows, nb, 4, 8)
+    lo = _E2M1_LUT[q & np.uint8(0x0F)]
+    hi = _E2M1_LUT[(q >> np.uint8(4)) & np.uint8(0x0F)]
+    vals = np.concatenate([lo, hi], axis=-1)  # [rows, nb, 4, 16]
+    out = vals * (sc[..., None] * np.float32(tensor_scale))
+    return out.reshape(rows, cols)
+
+
+def _quantize_bf16_to_i8_into(
+    path: Path,
+    file_offset: int,
+    k: int,
+    n: int,
+    dst_map: mmap.mmap,
+    dst_offset: int,
+    scales_offset: int,
+    chunk_rows: int = 4096,
+) -> None:
+    """Stream BF16 [n, k] from disk -> int8 [n, k] + fp32 scales [n] into dst_map."""
+    scales = np.empty(n, dtype=np.float32)
+    out_pos = dst_offset
+    for r0 in range(0, n, chunk_rows):
+        rows = min(chunk_rows, n - r0)
+        mm = np.memmap(path, dtype="<u2", mode="r", offset=file_offset + r0 * k * 2, shape=(rows, k))
+        x = _bf16_to_f32(np.ascontiguousarray(mm))
+        del mm
+        amax = np.max(np.abs(x), axis=1)
+        sc = (amax / np.float32(127.0)).astype(np.float32)
+        scales[r0 : r0 + rows] = sc
+        inv = np.where(sc > 0.0, np.float32(1.0) / sc, np.float32(0.0))
+        q = np.clip(np.rint(x * inv[:, None]), -127.0, 127.0).astype(np.int8)
+        b = q.tobytes()
+        dst_map[out_pos : out_pos + len(b)] = b
+        out_pos += len(b)
+    sb = scales.astype("<f4").tobytes()
+    dst_map[scales_offset : scales_offset + len(sb)] = sb
 
 
 @dataclass(frozen=True)
@@ -81,11 +208,37 @@ def open_qwen4exp_reference(
             f"detected non-NVFP4 expert types in {base.name}"
         )
 
+    # Detect BF16 projections / output.weight that need on-the-fly dense_i8 / head_i8 synthesis.
+    bf16_projs: list[tuple[str, int, int, int]] = []  # (name, k, n, file_off)
+    has_native_proj = False
+    for name, (g, t, _) in source_model.where.items():
+        if name.startswith("blk.") and name.endswith(_QWEN4EXP_PROJ_SUFFIXES):
+            if t.type_id in (8, 13, 14):  # Q8_0 / Q5_K / Q6_K
+                has_native_proj = True
+            elif t.type_id == 30 and len(t.shape) == 2 and t.shape[0] % 128 == 0 and t.shape[1] % 128 == 0:
+                bf16_projs.append((name, int(t.shape[0]), int(t.shape[1]), g.data_start + t.offset))
+    need_dense_i8 = (not has_native_proj) and bool(bf16_projs)
+    if need_dense_i8:
+        # Also include QSA indexer projections if present in BF16 (128-aligned)
+        for name, (g, t, _) in source_model.where.items():
+            if name.startswith("blk.") and name.endswith(("indexer.q_proj.weight", "indexer.k_proj.weight")):
+                if t.type_id == 30 and len(t.shape) == 2 and t.shape[0] % 128 == 0 and t.shape[1] % 128 == 0:
+                    bf16_projs.append((name, int(t.shape[0]), int(t.shape[1]), g.data_start + t.offset))
+        bf16_projs.sort(key=lambda x: x[0])
+
+    head_info: Optional[tuple[int, int, int]] = None  # (k, n, file_off)
+    if "output.weight" in source_model.where:
+        g_h, t_h, _ = source_model.where["output.weight"]
+        if t_h.type_id == 30 and len(t_h.shape) == 2 and t_h.shape[0] % 128 == 0 and t_h.shape[1] % 128 == 0:
+            head_info = (int(t_h.shape[0]), int(t_h.shape[1]), g_h.data_start + t_h.offset)
+
     uid = uuid.uuid4().hex
     tag = f"Local\\BasaltIllama-{uid}"
     manifest = work_dir / f"reference-{uid}.basalt"
     dense_map: Optional[mmap.mmap] = None
     hc_map: Optional[mmap.mmap] = None
+    di8_map: Optional[mmap.mmap] = None
+    hi8_map: Optional[mmap.mmap] = None
 
     try:
         dense_chunks = list(dense.chunks())
@@ -106,6 +259,54 @@ def open_qwen4exp_reference(
         hc_map.write(hc_bytes)
         del hc_bytes
 
+        illama_ref: dict[str, str] = {
+            "model": str(base),
+            "engram": str(engram),
+            "dense": f"basalt-ram:{dense_len}:{tag}-dense",
+            "hc8": f"basalt-ram:{hc_len}:{tag}-hc",
+        }
+        extra_meta: dict[str, dict] = {}
+
+        if need_dense_i8:
+            di8_tensors: dict[str, dict] = {}
+            at = 0
+            for name, k, n, _ in bf16_projs:
+                scales_off = _align_up(at + k * n, I8_ALIGN)
+                di8_tensors[name] = {"offset": at, "in": k, "out": n, "scales_offset": scales_off}
+                at = _align_up(scales_off + 4 * n, I8_ALIGN)
+            di8_len = at
+            di8_map = mmap.mmap(-1, max(di8_len, 1), tagname=tag + "-di8", access=mmap.ACCESS_WRITE)
+            for name, k, n, file_off in bf16_projs:
+                rec = di8_tensors[name]
+                _quantize_bf16_to_i8_into(base, file_off, k, n, di8_map, rec["offset"], rec["scales_offset"])
+            illama_ref["dense_i8"] = f"basalt-ram:{di8_len}:{tag}-di8"
+            extra_meta["dense_i8"] = {
+                "section": "dense_i8",
+                "bytes": di8_len,
+                "block": "row",
+                "scale": "fp32",
+                "align": I8_ALIGN,
+                "only_copy": False,
+                "tensors": di8_tensors,
+            }
+
+        if head_info is not None:
+            hk, hn, h_off = head_info
+            h_scales_off = _align_up(hk * hn, I8_ALIGN)
+            hi8_len = _align_up(h_scales_off + 4 * hn, I8_ALIGN)
+            hi8_map = mmap.mmap(-1, max(hi8_len, 1), tagname=tag + "-hi8", access=mmap.ACCESS_WRITE)
+            _quantize_bf16_to_i8_into(base, h_off, hk, hn, hi8_map, 0, h_scales_off)
+            illama_ref["head_i8"] = f"basalt-ram:{hi8_len}:{tag}-hi8"
+            extra_meta["head_i8"] = {
+                "section": "head_i8",
+                "bytes": hi8_len,
+                "in": hk,
+                "out": hn,
+                "align": I8_ALIGN,
+                "scales_offset": h_scales_off,
+                "scale": "fp32",
+            }
+
         tensor_refs: dict[str, dict] = {}
         served = {name for name, _, _, _, _ in convert.source_tensors(source_model, arch.own_sections)[1]}
         expert_names = {name for row in expert.layout for name in row[5]}
@@ -125,13 +326,9 @@ def open_qwen4exp_reference(
             "name": f"{kv.get('general.name', base.stem)} basalama reference",
             "gguf_kv": kv,
             "tensors": tensor_refs,
-            "illama_reference": {
-                "model": str(base),
-                "engram": str(engram),
-                "dense": f"basalt-ram:{dense_len}:{tag}-dense",
-                "hc8": f"basalt-ram:{hc_len}:{tag}-hc",
-            },
+            "illama_reference": illama_ref,
         }
+        meta.update(extra_meta)
 
         wr = ModelWriter(str(manifest), exclusive=True)
         with tempfile.TemporaryDirectory(dir=work_dir) as temp:
@@ -152,10 +349,8 @@ def open_qwen4exp_reference(
             raise RuntimeError("reference manifest verification failed")
 
         manifest_size = manifest.stat().st_size
-        # Release Python-side metadata/builders before yielding so host RAM is available to basalt.exe
-        del check, wr, meta, tensor_refs, served, expert_names, scale_names, kv
-        del layout_rows, dense_index, dense, expert, source_model, table
-        import gc
+        del check, wr, meta, extra_meta, tensor_refs, served, expert_names, scale_names, kv
+        del layout_rows, dense_index, dense, expert, source_model, table, bf16_projs
         gc.collect()
 
         yield ReferenceSession(
@@ -172,16 +367,404 @@ def open_qwen4exp_reference(
             manifest.unlink(missing_ok=True)
         except OSError:
             pass
-        if hc_map is not None:
-            try:
-                hc_map.close()
-            except OSError:
-                pass
-        if dense_map is not None:
-            try:
-                dense_map.close()
-            except OSError:
-                pass
+        for m in (hi8_map, di8_map, hc_map, dense_map):
+            if m is not None:
+                try:
+                    m.close()
+                except OSError:
+                    pass
+
+
+def _normalize_gemma4_kv(kv: dict, tensor_names: set[str]) -> None:
+    swa = kv.get("gemma4.attention.sliding_window_pattern") or []
+    kv_heads = kv.get("gemma4.attention.head_count_kv")
+    if isinstance(kv_heads, list) and swa and len(kv_heads) == len(swa):
+        swa_h = next((int(h) for h, is_swa in zip(kv_heads, swa) if is_swa), int(kv_heads[0]))
+        full_h = next((int(h) for h, is_swa in zip(kv_heads, swa) if not is_swa), int(kv_heads[-1]))
+        kv["gemma4.attention.head_count_kv"] = swa_h
+        kv.setdefault("gemma4.attention.head_count_kv_full", full_h)
+    elif isinstance(kv_heads, int):
+        kv.setdefault("gemma4.attention.head_count_kv_full", kv_heads)
+
+    if "gemma4.attention.key_length_swa" in kv and "gemma4.attention.key_length_full" not in kv:
+        kv["gemma4.attention.key_length_full"] = int(kv["gemma4.attention.key_length"])
+        kv["gemma4.attention.key_length"] = int(kv["gemma4.attention.key_length_swa"])
+
+    full_layer = next((i for i, is_swa in enumerate(swa) if not is_swa), 5)
+    has_full_v = f"blk.{full_layer}.attn_v.weight" in tensor_names
+    kv.setdefault("gemma4.attention.k_eq_v", not has_full_v)
+    kv.setdefault("gemma4.rope.partial_rotary_factor", 0.25)
+    embd = int(kv.get("gemma4.embedding_length") or 0)
+    if embd > 0:
+        kv.setdefault("gemma4.embedding_scale", math.sqrt(float(embd)))
+    kv.setdefault("gemma4.image_token_id", 258880)
+
+
+@contextmanager
+def open_gemma4_reference(
+    model_path: str | Path,
+    cache_dir: str | Path,
+) -> Iterator[ReferenceSession]:
+    """On-the-fly RAM bridge for Gemma 4 NVFP4 GGUFs (12B dense & 26B MoE) without modifying source weights."""
+    _ensure_basalt_tools_on_path()
+    import checkpoint_qwen35 as Q  # type: ignore
+    import convert  # type: ignore
+    import model_sections as sections  # type: ignore
+    from model_file import ModelFile, ModelWriter  # type: ignore
+
+    base = Path(model_path).resolve(strict=True)
+    work_dir = Path(cache_dir).resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    g = sections.GGUFFile(base)
+    kv = {k: v for k, v in g.metadata.items() if not k.startswith("illama.")}
+    tmap = {t.name: t for t in g.tensors}
+    _normalize_gemma4_kv(kv, set(tmap))
+
+    n_layers = int(kv.get("gemma4.block_count") or 0)
+    E = int(kv.get("gemma4.embedding_length") or 0)
+    n_ff = int(kv.get("gemma4.feed_forward_length") or 0)
+    n_expert = int(kv.get("gemma4.expert_count") or 0)
+    n_ff_exp = int(kv.get("gemma4.expert_feed_forward_length") or 0)
+    n_vocab = len(kv.get("tokenizer.ggml.tokens") or [])
+
+    tensor_refs: dict[str, dict] = {
+        t.name: {
+            "type_id": t.type_id,
+            "shape": list(t.shape),
+            "offset": g.data_start + t.offset,
+            "bytes": t.expected_bytes(),
+        }
+        for t in g.tensors
+    }
+
+    # Alias blk.L.layer_scalar -> blk.L.layer_output_scale.weight (zero copy)
+    for l in range(n_layers):
+        ls = f"blk.{l}.layer_scalar"
+        src = f"blk.{l}.layer_output_scale.weight"
+        if ls not in tensor_refs and src in tensor_refs:
+            tensor_refs[ls] = dict(tensor_refs[src])
+
+    # Plan synthesized tensors in `basalt-ram:...:synth`
+    # Each job: (kind, name, args, shape, type_id, byte_len)
+    synth_jobs: list[tuple] = []
+    synth_pos = 0
+
+    def add_synth(name: str, type_id: int, shape: list[int], nbytes: int, job: tuple) -> int:
+        nonlocal synth_pos
+        off = _align_up(synth_pos, SYNTH_ALIGN)
+        synth_pos = off + nbytes
+        tensor_refs[name] = {
+            "type_id": type_id,
+            "shape": shape,
+            "offset": off,
+            "bytes": nbytes,
+            "section": "synth",
+        }
+        synth_jobs.append((off, nbytes, job))
+        return off
+
+    # 1. Tied output.weight (BF16 token_embd.weight -> F8_E4M3 per-row + F32 output.scale)
+    if "output.weight" not in tmap and "token_embd.weight" in tmap and tmap["token_embd.weight"].type_id == 30:
+        te = tmap["token_embd.weight"]
+        out_off = _align_up(synth_pos, SYNTH_ALIGN)
+        out_bytes = E * n_vocab
+        synth_pos = out_off + out_bytes
+        sc_off = _align_up(synth_pos, SYNTH_ALIGN)
+        sc_bytes = n_vocab * 4
+        synth_pos = sc_off + sc_bytes
+        tensor_refs["output.weight"] = {
+            "type_id": 44,
+            "shape": [E, n_vocab],
+            "offset": out_off,
+            "bytes": out_bytes,
+            "section": "synth",
+        }
+        tensor_refs["output.scale"] = {
+            "type_id": 0,
+            "shape": [n_vocab],
+            "offset": sc_off,
+            "bytes": sc_bytes,
+            "section": "synth",
+        }
+        synth_jobs.append((out_off, out_bytes, ("tied_head", g.data_start + te.offset, E, n_vocab, sc_off)))
+
+    # 2. Per-layer attention, non-256-aligned MLP, and MoE router folding
+    mlp_needs_f8_pad = False
+    if n_layers > 0 and "blk.0.ffn_down.weight" in tmap:
+        d0 = tmap["blk.0.ffn_down.weight"]
+        if d0.type_id == 40 and (n_ff % 256 != 0 or E % 256 != 0):
+            mlp_needs_f8_pad = True
+    n_ff_pad = _align_up(n_ff, 128) if n_ff > 0 else 0
+
+    for l in range(n_layers):
+        b = f"blk.{l}."
+        # Attention projections: F8_E4M3_RAW (43, per-row scale) or BF16 (30) -> per-tensor F8_E4M3 (44)
+        for p in ("attn_q", "attn_k", "attn_v", "attn_output"):
+            wname = b + p + ".weight"
+            sname = b + p + ".scale"
+            t = tmap.get(wname)
+            if t is None:
+                continue
+            if t.type_id in (43, 30):
+                K, rows = int(t.shape[0]), int(t.shape[1])
+                w_off = _align_up(synth_pos, SYNTH_ALIGN)
+                w_bytes = K * rows
+                synth_pos = w_off + w_bytes
+                s_off = _align_up(synth_pos, SYNTH_ALIGN)
+                s_bytes = 4
+                synth_pos = s_off + s_bytes
+                tensor_refs[wname] = {
+                    "type_id": 44,
+                    "shape": [K, rows],
+                    "offset": w_off,
+                    "bytes": w_bytes,
+                    "section": "synth",
+                }
+                tensor_refs[sname] = {
+                    "type_id": 0,
+                    "shape": [1],
+                    "offset": s_off,
+                    "bytes": s_bytes,
+                    "section": "synth",
+                }
+                src_scale_off = (g.data_start + tmap[sname].offset) if (t.type_id == 43 and sname in tmap) else -1
+                synth_jobs.append(
+                    (w_off, w_bytes, ("attn_f8", t.type_id, g.data_start + t.offset, src_scale_off, K, rows, s_off))
+                )
+
+        # Shared dense MLP: if NVFP4 with non-256-aligned n_ff (e.g. Gemma 4 26B n_ff=2112), convert to 128-padded F8_E4M3
+        if mlp_needs_f8_pad:
+            for p, pad_mode in (("ffn_gate", "rows"), ("ffn_up", "rows"), ("ffn_down", "cols")):
+                wname = b + p + ".weight"
+                sname = b + p + ".scale"
+                t = tmap.get(wname)
+                ts = tmap.get(sname)
+                if t is None or ts is None or t.type_id != 40:
+                    continue
+                src_K, src_rows = int(t.shape[0]), int(t.shape[1])
+                dst_K = n_ff_pad if pad_mode == "cols" else src_K
+                dst_rows = n_ff_pad if pad_mode == "rows" else src_rows
+                w_off = _align_up(synth_pos, SYNTH_ALIGN)
+                w_bytes = dst_K * dst_rows
+                synth_pos = w_off + w_bytes
+                s_off = _align_up(synth_pos, SYNTH_ALIGN)
+                s_bytes = 4
+                synth_pos = s_off + s_bytes
+                tensor_refs[wname] = {
+                    "type_id": 44,
+                    "shape": [dst_K, dst_rows],
+                    "offset": w_off,
+                    "bytes": w_bytes,
+                    "section": "synth",
+                }
+                tensor_refs[sname] = {
+                    "type_id": 0,
+                    "shape": [1],
+                    "offset": s_off,
+                    "bytes": s_bytes,
+                    "section": "synth",
+                }
+                synth_jobs.append(
+                    (
+                        w_off,
+                        w_bytes,
+                        ("nvfp4_to_f8_pad", g.data_start + t.offset, g.data_start + ts.offset, src_K, src_rows, dst_K, dst_rows, s_off),
+                    )
+                )
+
+        # MoE router: fold ffn_gate_inp.scale and 1/sqrt(E) into ffn_gate_inp.weight
+        rname = b + "ffn_gate_inp.weight"
+        rsname = b + "ffn_gate_inp.scale"
+        if rname in tmap and rsname in tmap:
+            rt = tmap[rname]
+            rst = tmap[rsname]
+            add_synth(
+                rname,
+                0,
+                list(rt.shape),
+                rt.expected_bytes(),
+                ("router_fold", g.data_start + rt.offset, g.data_start + rst.offset, E, n_expert),
+            )
+
+    # 3. MoE NVFP4 experts packing -> `basalt-ram:...:experts` + `experts.layout`
+    has_moe_experts = n_expert > 0 and "blk.0.ffn_gate_exps.weight" in tmap
+    exp_blob_bytes = 0
+    exp_total_bytes = 0
+    exp_layout_bytes = b""
+    if has_moe_experts:
+        gate_e_bytes = n_ff_exp * sections.nvfp4_row_bytes(E)
+        up_e_bytes = n_ff_exp * sections.nvfp4_row_bytes(E)
+        down_e_bytes = E * sections.nvfp4_row_bytes(n_ff_exp)
+        exp_blob_bytes = gate_e_bytes + up_e_bytes + down_e_bytes + sections.NVFP4_TAIL
+        exp_total_bytes = n_layers * n_expert * exp_blob_bytes
+        lines = [
+            f"# experts v6: layer gu_type d_type offset blob_bytes (n_expert {n_expert}, total {exp_total_bytes}); "
+            "an NVFP4 blob ends in FP32 {s_gate, s_up, s_down, 0}\n"
+        ]
+        for l in range(n_layers):
+            lines.append(f"{l} 40 40 {l * n_expert * exp_blob_bytes} {exp_blob_bytes}\n")
+        exp_layout_bytes = "".join(lines).encode("utf-8")
+
+    uid = uuid.uuid4().hex
+    tag = f"Local\\BasaltGemma4-{uid}"
+    manifest = work_dir / f"reference-gemma4-{uid}.basalt"
+    synth_map: Optional[mmap.mmap] = None
+    exp_map: Optional[mmap.mmap] = None
+
+    try:
+        synth_len = _align_up(synth_pos, SYNTH_ALIGN) if synth_pos > 0 else 0
+        if synth_len > 0:
+            synth_map = mmap.mmap(-1, synth_len, tagname=tag + "-synth", access=mmap.ACCESS_WRITE)
+            for off, nbytes, job in synth_jobs:
+                kind = job[0]
+                if kind == "tied_head":
+                    _, src_off, k, n, sc_off = job
+                    scales = np.empty(n, dtype=np.float32)
+                    pos = off
+                    chunk = 4096
+                    for r0 in range(0, n, chunk):
+                        rows = min(chunk, n - r0)
+                        mm = np.memmap(base, dtype="<u2", mode="r", offset=src_off + r0 * k * 2, shape=(rows, k))
+                        x = _bf16_to_f32(np.ascontiguousarray(mm))
+                        del mm
+                        amax = np.max(np.abs(x), axis=1)
+                        sc = np.where(amax > 0.0, amax / np.float32(448.0), np.float32(1.0)).astype(np.float32)
+                        scales[r0 : r0 + rows] = sc
+                        q = _f32_to_e4m3fn(x / sc[:, None]).tobytes()
+                        synth_map[pos : pos + len(q)] = q
+                        pos += len(q)
+                    sb = scales.astype("<f4").tobytes()
+                    synth_map[sc_off : sc_off + len(sb)] = sb
+                elif kind == "attn_f8":
+                    _, src_tid, src_off, src_sc_off, k, rows, sc_off = job
+                    if src_tid == 43:
+                        raw = np.memmap(base, dtype=np.uint8, mode="r", offset=src_off, shape=(rows, k))
+                        rsc = np.memmap(base, dtype="<f4", mode="r", offset=src_sc_off, shape=(rows,))
+                        x = _E4M3_LUT[np.ascontiguousarray(raw)] * np.ascontiguousarray(rsc)[:, None]
+                        del raw, rsc
+                    else:  # BF16 (30)
+                        mm = np.memmap(base, dtype="<u2", mode="r", offset=src_off, shape=(rows, k))
+                        x = _bf16_to_f32(np.ascontiguousarray(mm))
+                        del mm
+                    amax = float(np.max(np.abs(x)))
+                    sc = float(np.float32(amax) / np.float32(448.0)) if amax > 0.0 else 1.0
+                    q = _f32_to_e4m3fn(x / np.float32(sc)).tobytes()
+                    synth_map[off : off + len(q)] = q
+                    synth_map[sc_off : sc_off + 4] = np.array([sc], dtype="<f4").tobytes()
+                elif kind == "nvfp4_to_f8_pad":
+                    _, src_off, src_sc_off, src_k, src_rows, dst_k, dst_rows, sc_off = job
+                    t_sc = float(np.memmap(base, dtype="<f4", mode="r", offset=src_sc_off, shape=(1,))[0])
+                    raw_n = src_rows * (src_k // 64) * 36
+                    raw = np.ascontiguousarray(np.memmap(base, dtype=np.uint8, mode="r", offset=src_off, shape=(raw_n,)))
+                    x_src = _dequant_nvfp4_blocks(raw, src_rows, src_k, t_sc)
+                    del raw
+                    x = np.zeros((dst_rows, dst_k), dtype=np.float32)
+                    x[:src_rows, :src_k] = x_src
+                    del x_src
+                    amax = float(np.max(np.abs(x)))
+                    sc = float(np.float32(amax) / np.float32(448.0)) if amax > 0.0 else 1.0
+                    q = _f32_to_e4m3fn(x / np.float32(sc)).tobytes()
+                    synth_map[off : off + len(q)] = q
+                    synth_map[sc_off : sc_off + 4] = np.array([sc], dtype="<f4").tobytes()
+                elif kind == "router_fold":
+                    _, w_off, s_off, embd_dim, n_exp = job
+                    w = np.ascontiguousarray(np.memmap(base, dtype="<f4", mode="r", offset=w_off, shape=(n_exp, embd_dim)))
+                    s = np.ascontiguousarray(np.memmap(base, dtype="<f4", mode="r", offset=s_off, shape=(embd_dim,)))
+                    folded = (w.astype(np.float64) * s.astype(np.float64)[None, :] / math.sqrt(float(embd_dim))).astype("<f4")
+                    fb = folded.tobytes()
+                    synth_map[off : off + len(fb)] = fb
+
+        if has_moe_experts:
+            exp_map = mmap.mmap(-1, exp_total_bytes, tagname=tag + "-exp", access=mmap.ACCESS_WRITE)
+            gate_e_bytes = n_ff_exp * sections.nvfp4_row_bytes(E)
+            up_e_bytes = n_ff_exp * sections.nvfp4_row_bytes(E)
+            down_e_bytes = E * sections.nvfp4_row_bytes(n_ff_exp)
+            with open(base, "rb") as f:
+                pos = 0
+                for l in range(n_layers):
+                    b = f"blk.{l}."
+                    tg = tmap[b + "ffn_gate_exps.weight"]
+                    tu = tmap[b + "ffn_up_exps.weight"]
+                    td = tmap[b + "ffn_down_exps.weight"]
+                    sg = np.ascontiguousarray(np.memmap(base, dtype="<f4", mode="r", offset=g.data_start + tmap[b + "ffn_gate_exps.scale"].offset, shape=(n_expert,)))
+                    su = np.ascontiguousarray(np.memmap(base, dtype="<f4", mode="r", offset=g.data_start + tmap[b + "ffn_up_exps.scale"].offset, shape=(n_expert,)))
+                    sd = np.ascontiguousarray(np.memmap(base, dtype="<f4", mode="r", offset=g.data_start + tmap[b + "ffn_down_exps.scale"].offset, shape=(n_expert,)))
+                    g_base = g.data_start + tg.offset
+                    u_base = g.data_start + tu.offset
+                    d_base = g.data_start + td.offset
+                    f.seek(g_base)
+                    g_all = f.read(gate_e_bytes * n_expert)
+                    f.seek(u_base)
+                    u_all = f.read(up_e_bytes * n_expert)
+                    f.seek(d_base)
+                    d_all = f.read(down_e_bytes * n_expert)
+                    for e in range(n_expert):
+                        g_slice = g_all[e * gate_e_bytes : (e + 1) * gate_e_bytes]
+                        u_slice = u_all[e * up_e_bytes : (e + 1) * up_e_bytes]
+                        d_slice = d_all[e * down_e_bytes : (e + 1) * down_e_bytes]
+                        tail = np.array([sg[e], su[e], sd[e], 0.0], dtype="<f4").tobytes()
+                        exp_map[pos : pos + gate_e_bytes] = g_slice
+                        pos += gate_e_bytes
+                        exp_map[pos : pos + up_e_bytes] = u_slice
+                        pos += up_e_bytes
+                        exp_map[pos : pos + down_e_bytes] = d_slice
+                        pos += down_e_bytes
+                        exp_map[pos : pos + 16] = tail
+                        pos += 16
+                    del g_all, u_all, d_all
+
+        illama_ref: dict[str, str] = {"model": str(base)}
+        if synth_len > 0:
+            illama_ref["synth"] = f"basalt-ram:{synth_len}:{tag}-synth"
+        if has_moe_experts:
+            illama_ref["experts"] = f"basalt-ram:{exp_total_bytes}:{tag}-exp"
+
+        meta = {
+            "format": "basalt",
+            "version": 2,
+            "arch": "gemma4",
+            "name": f"{kv.get('general.name', base.stem)} basalama reference",
+            "gguf_kv": kv,
+            "tensors": tensor_refs,
+            "illama_reference": illama_ref,
+        }
+        wr = ModelWriter(str(manifest), exclusive=True)
+        with tempfile.TemporaryDirectory(dir=work_dir) as temp:
+            for item in convert.export_tokenizer(base, Path(temp)):
+                wr.add_bytes("tokenizer/" + item.name, item.read_bytes())
+        if has_moe_experts:
+            wr.add_bytes("experts.layout", exp_layout_bytes)
+        wr.add_bytes("meta", json.dumps(meta, separators=(",", ":")).encode("utf-8"))
+        wr.close()
+
+        check = ModelFile(str(manifest))
+        if not all(check.verify(section) for section in check.names()):
+            raise RuntimeError("Gemma 4 reference manifest verification failed")
+        msize = manifest.stat().st_size
+        del check, wr, meta, tensor_refs, kv, g, tmap, synth_jobs
+        gc.collect()
+
+        yield ReferenceSession(
+            manifest_path=manifest,
+            model_path=base,
+            engram_path=base,
+            dense_bytes=synth_len,
+            hc8_bytes=exp_total_bytes,
+            manifest_bytes=msize,
+            tag=tag,
+        )
+    finally:
+        try:
+            manifest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        for m in (exp_map, synth_map):
+            if m is not None:
+                try:
+                    m.close()
+                except OSError:
+                    pass
 
 
 @contextmanager
@@ -195,7 +778,6 @@ def open_gguf_reference(
     """
     _ensure_basalt_tools_on_path()
     import convert  # type: ignore
-    import gc
     import model_sections as sections  # type: ignore
     from model_file import ModelFile, ModelWriter  # type: ignore
 
@@ -204,34 +786,8 @@ def open_gguf_reference(
     work_dir.mkdir(parents=True, exist_ok=True)
 
     g = sections.GGUFFile(base)
-    kv = dict(g.metadata)
+    kv = {k: v for k, v in g.metadata.items() if not k.startswith("illama.")}
     arch = kv.get("general.architecture", "")
-    tensor_names = {t.name for t in g.tensors}
-    if arch == "gemma4":
-        import math
-
-        swa = kv.get("gemma4.attention.sliding_window_pattern") or []
-        kv_heads = kv.get("gemma4.attention.head_count_kv")
-        if isinstance(kv_heads, list) and swa and len(kv_heads) == len(swa):
-            swa_h = next((int(h) for h, is_swa in zip(kv_heads, swa) if is_swa), int(kv_heads[0]))
-            full_h = next((int(h) for h, is_swa in zip(kv_heads, swa) if not is_swa), int(kv_heads[-1]))
-            kv["gemma4.attention.head_count_kv"] = swa_h
-            kv.setdefault("gemma4.attention.head_count_kv_full", full_h)
-        elif isinstance(kv_heads, int):
-            kv.setdefault("gemma4.attention.head_count_kv_full", kv_heads)
-
-        if "gemma4.attention.key_length_swa" in kv and "gemma4.attention.key_length_full" not in kv:
-            kv["gemma4.attention.key_length_full"] = int(kv["gemma4.attention.key_length"])
-            kv["gemma4.attention.key_length"] = int(kv["gemma4.attention.key_length_swa"])
-
-        full_layer = next((i for i, is_swa in enumerate(swa) if not is_swa), 5)
-        has_full_v = f"blk.{full_layer}.attn_v.weight" in tensor_names
-        kv.setdefault("gemma4.attention.k_eq_v", not has_full_v)
-        kv.setdefault("gemma4.rope.partial_rotary_factor", 0.25)
-        embd = int(kv.get("gemma4.embedding_length") or 0)
-        if embd > 0:
-            kv.setdefault("gemma4.embedding_scale", math.sqrt(float(embd)))
-        kv.setdefault("gemma4.image_token_id", 258880)
 
     tensor_refs = {
         t.name: {
@@ -300,7 +856,10 @@ def open_model_reference(
             raise ValueError("qwen4exp 모델은 호환되는 Engram 모듈이 필요합니다.")
         with open_qwen4exp_reference(model_info["path"], engram_path, cache_dir) as ref:
             yield ref
-    elif arch in ("qwen35", "qwen35moe", "gemma4"):
+    elif arch == "gemma4":
+        with open_gemma4_reference(model_info["path"], cache_dir) as ref:
+            yield ref
+    elif arch in ("qwen35", "qwen35moe"):
         with open_gguf_reference(model_info["path"], cache_dir) as ref:
             yield ref
     else:

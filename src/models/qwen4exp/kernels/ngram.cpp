@@ -163,7 +163,7 @@ void exl3_ring_dequant_row(const uint8_t* row, int k, const float* bias160, floa
 }
 
 // ---------------------------------------------------------------------------------------------------
-enum class PleFormat { IQ4_NL, Q5_0, Q5_1, Q8_0, BF16, EXL3 };
+enum class PleFormat { IQ4_NL, Q5_0, Q5_1, Q8_0, BF16, EXL3, FP8 };
 
 struct PleTable::Impl {
     GgufFile* file = nullptr;
@@ -204,6 +204,8 @@ struct PleTable::Impl {
     int hd = PLE_HEAD_DIM;            // values per row: the table's own (n_embd / 16)
     // EXL3 rows: bits per value and each head's bias
     int exl3_k = 0;
+    float fp8_scale = 1.0f;
+    float fp8_lut[256] = {};
     PleConsts consts{};
     std::vector<float> head_bias;
     const float* bias_of(uint32_t row) const {
@@ -236,6 +238,9 @@ struct PleTable::Impl {
                 std::memcpy(&f, &w, 4);
                 out160[j] = f;
             }
+            break;
+        case PleFormat::FP8:
+            for (int j = 0; j < hd; ++j) out160[j] = fp8_lut[row[j]];
             break;
         default: iq4nl_dequant_row(row, out160, hd); break;
         }
@@ -279,6 +284,22 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     else if (std::strcmp(t->type_name(), "Q5_1") == 0) impl_->fmt = PleFormat::Q5_1;
     else if (std::strcmp(t->type_name(), "Q8_0") == 0) impl_->fmt = PleFormat::Q8_0;
     else if (std::strcmp(t->type_name(), "BF16") == 0) impl_->fmt = PleFormat::BF16;
+    else if (std::strcmp(t->type_name(), "I8") == 0) {
+        impl_->fmt = PleFormat::FP8;
+        float scale = 1.0f;
+        if (const auto* sc = impl_->file->get("illama.ple.scale")) scale = (float) sc->f;
+        impl_->fp8_scale = scale;
+        for (int b = 0; b < 256; ++b) {
+            const float sign = (b & 0x80) ? -1.0f : 1.0f;
+            const int exp = (b >> 3) & 0x0F;
+            const int man = b & 0x07;
+            float v = 0.0f;
+            if (exp == 15 && man == 7) v = 0.0f;
+            else if (exp == 0) v = sign * (man / 8.0f) * (1.0f / 64.0f);
+            else v = sign * (1.0f + man / 8.0f) * std::ldexp(1.0f, exp - 7);
+            impl_->fp8_lut[b] = v * scale;
+        }
+    }
     else if (t->type > (uint32_t) PLE_EXL3_TYPE_BASE && t->type <= (uint32_t) PLE_EXL3_TYPE_BASE + 8) {
         // each head's bias is its own small tensor beside the table
         const TensorInfo* b = impl_->file->find("per_layer_token_embd.head_bias");
@@ -313,7 +334,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
               : impl_->fmt == PleFormat::Q8_0 ? (uint32_t) (hd / 32) * 34
               : impl_->fmt == PleFormat::Q5_0 ? (uint32_t) (hd / 32) * 22
               : impl_->fmt == PleFormat::Q5_1 ? (uint32_t) (hd / 32) * 24
-              : impl_->fmt == PleFormat::BF16 ? (uint32_t) hd * 2 : (uint32_t) (hd / 32) * 18;
+              : impl_->fmt == PleFormat::BF16 ? (uint32_t) hd * 2
+              : impl_->fmt == PleFormat::FP8 ? (uint32_t) hd : (uint32_t) (hd / 32) * 18;
     // PleReader's row_bytes is a runtime parameter: every format's rows go through the same generic path
     // (ple_reader_test --selftest covers straddling, caching, in-flight tickets, keep-alive).
     impl_->n_rows = t->shape[1];

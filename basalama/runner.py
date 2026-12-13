@@ -231,7 +231,10 @@ def run_prompt_oneshot(
 
     tok_src = model_gguf_path or manifest_path
     tok = basalt_tok.Tokenizer.from_gguf(str(tok_src))
-    chat_prompt = f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    if "<|turn>" in (tok.special_tokens or {}):
+        chat_prompt = f"<bos><|turn>user\n{prompt}<turn|>\n<|turn>model\n"
+    else:
+        chat_prompt = f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
     prompt_ids = tok.encode(chat_prompt, parse_special=True)
     res = run_serve_tasks(
         engine_exe,

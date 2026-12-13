@@ -764,7 +764,9 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     }
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
-    const int experts_file = plan.file_fd(s_.fd);
+    const int experts_file = (s_.range.path.rfind("basalt-ram:", 0) == 0)
+                                 ? plan.file(s_.range.path)
+                                 : plan.file_fd(s_.fd);
     int main_device = 0;
     if (cudaGetDevice(&main_device) != cudaSuccess) main_device = 0;
     for (int l = 0; l < n_layers_; ++l) {
@@ -975,7 +977,8 @@ bool ExpertTier::land_ram(std::string& err) {
         }
     }
     // what the load left in the page cache goes
-    platform::advise_dontneed(s_.fd, s_.range.offset, s_.range.size());
+    if (s_.range.path.rfind("basalt-ram:", 0) != 0)
+        platform::advise_dontneed(s_.fd, s_.range.offset, s_.range.size());
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ram_t0_).count();
     uint64_t loaded_bytes = 0;
     for (int l = 0; l < n_layers_; ++l)

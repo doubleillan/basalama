@@ -67,8 +67,14 @@ class UnifiedNodes(InferenceNodes):
         if name not in before["models"]:
             raise self.Error(f"설치된 basalama 모델을 선택하십시오: {name}")
         saved = controller().get_saved_model_settings(name)
+        model_info = controller().catalog.get(name) or {}
+        from basalama.engine_session import resolve_basalt_kv
         context = chat_context(options) or int(saved.get("context") or 16384)
-        kv = str(saved.get("kv-cache") or "fp16")
+        kv = resolve_basalt_kv(
+            str(model_info.get("arch") or ""),
+            str(saved.get("kv-cache") or "fp16"),
+            str(saved.get("kv-cache-v") or "") or None,
+        )
         st = controller().session.status()
         if st.get("loaded") and st.get("model") == name and st.get("context") == context and st.get("kv") == kv:
             return {"reused": True}

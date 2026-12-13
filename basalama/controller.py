@@ -15,13 +15,19 @@ from typing import Any, Optional
 from .catalog import ModelCatalog
 from .cluster import ClusterCoordinator
 from .config import LOCAL_CONFIG_PATH, LOCAL_DIR, BasalamaConfig, resolve_config, save_local_config
-from .engine_session import BasalamaEngineSession
+from .engine_session import BasalamaEngineSession, resolve_basalt_kv
 from .modules import validate_selection, view as view_modules
 from .monitor import collect_telemetry
 from .presets import PresetStore
 
 MODEL_SETTINGS_PATH = LOCAL_DIR / "model_settings.json"
-BASALT_KV_TYPES = ["fp16", "int8", "nvfp4", "q4_0", "k8v4", "k8v5", "fp8"]
+BASALT_KV_TYPES = ["fp16", "int8", "q5_1", "q4_0", "nvfp4", "fp8"]
+BASALT_KV_TYPES_BY_ARCH = {
+    "gemma4": ["fp16", "fp8"],
+    "qwen35": ["fp16", "int8", "q5_1", "nvfp4"],
+    "qwen35moe": ["fp16", "int8", "q5_1", "nvfp4"],
+    "qwen4exp": ["fp16", "int8", "q5_1", "q4_0", "nvfp4"],
+}
 
 
 class BasalamaController:
@@ -160,12 +166,14 @@ class BasalamaController:
         }
 
         eff_kv = str(own.get("kv-cache") or "fp16")
+        eff_kv_v = str(own.get("kv-cache-v") or "")
         eff_ctx = int(own.get("context") or 16384)
         eff_batch = int(own.get("batch") or 512)
         eff_ubatch = int(own.get("ubatch") or eff_batch)
         eff_settings = {
             "context": eff_ctx,
             "kv-cache": eff_kv,
+            "kv-cache-v": eff_kv_v,
             "batch": eff_batch,
             "ubatch": eff_ubatch,
             "parallel-slots": 1,
@@ -179,13 +187,14 @@ class BasalamaController:
             **own,
         }
 
+        arch_kv_types = list(BASALT_KV_TYPES_BY_ARCH.get(str(model.get("arch") or ""), BASALT_KV_TYPES))
         st = self.session.status()
         return {
             "engine_kind": "llama",
             "controls": {
                 "context": True,
                 "kv_cache": True,
-                "kv_cache_v": False,
+                "kv_cache_v": True,
                 "draft": True,
                 "draft_max": True,
                 "batch": True,
@@ -210,9 +219,9 @@ class BasalamaController:
             "mtp": bool(model.get("mtp")),
             "dspark": False,
             "draft_max": 16,
-            "kv_v": False,
+            "kv_v": True,
             "context_length": model.get("context_length"),
-            "kv_types": list(BASALT_KV_TYPES),
+            "kv_types": arch_kv_types,
             "loaded": bool(st.get("loaded") and st.get("model") == model["id"]),
             "status": st,
         }
@@ -242,8 +251,12 @@ class BasalamaController:
                 merged.pop(k, None)
             else:
                 merged[k] = v
-        if merged.get("kv-cache") and merged["kv-cache"] not in BASALT_KV_TYPES:
-            raise ValueError(f"지원하지 않는 KV 캐시 형식입니다: {merged['kv-cache']}")
+        if merged.get("kv-cache") or merged.get("kv-cache-v"):
+            resolve_basalt_kv(
+                str(model.get("arch") or ""),
+                str(merged.get("kv-cache") or "fp16"),
+                str(merged.get("kv-cache-v") or "") or None,
+            )
         self._model_settings[model["id"]] = merged
         self._save_model_settings()
 
