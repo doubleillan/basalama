@@ -62,6 +62,7 @@ struct ExpertLayer {
 
 struct Pack {
     core::ModelFile file;
+    std::string external_gguf;             ///< set when opened via illama_reference manifest
     Geometry geo;
     std::map<std::string, TensorRef> tensors;
     std::vector<ExpertLayer> experts;      ///< per layer (empty for a dense model)

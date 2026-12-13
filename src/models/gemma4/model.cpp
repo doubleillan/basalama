@@ -212,9 +212,10 @@ bool Gemma4Model::mat(const std::string& name, int64_t rows, int64_t K, core::Lo
                       std::string& err, bool per_row, bool nvfp4) {
     namespace nvfp4p = basalt::kernels::nvfp4p;
     const TensorRef* t = pack_.find(name + ".weight");
+    const bool is_ggml_nvfp4 = nvfp4 && t && t->type == 40;
     const int type = nvfp4 ? kTypeNvfp4Planes : kTypeF8;
     const uint64_t want = nvfp4 ? (uint64_t) nvfp4p::bytes(rows, K) : (uint64_t) rows * K;
-    if (!t || t->type != type || t->bytes != want || t->shape.size() != 2 || (int64_t) t->shape[0] != K ||
+    if (!t || (t->type != type && !is_ggml_nvfp4) || t->bytes != want || t->shape.size() != 2 || (int64_t) t->shape[0] != K ||
         (nvfp4 && !nvfp4p::fits(rows, K))) {
         err = name + ".weight" + (t ? std::string(" is not ") + (nvfp4 ? "NVFP4_PLANES" : "F8_E4M3") + " [" + std::to_string(rows) +
                                           "][" + std::to_string(K) + "]"
@@ -233,6 +234,7 @@ bool Gemma4Model::mat(const std::string& name, int64_t rows, int64_t K, core::Lo
     it.dev = p;
     it.device = device_;
     reads.add(it);
+    if (is_ggml_nvfp4) nvfp4_fixups_.push_back({p, rows, K});
     m.w = static_cast<uint8_t*>(p);
     m.rows = rows;
     m.K = K;
@@ -264,8 +266,9 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         desc_.expert_gate_up_type.push_back(e.gu_type);
         desc_.expert_down_type.push_back(e.d_type);
     }
-    fd_ = platform::open_fd_utf8(path);
-    if (fd_ < 0) return {model::Status::Error, "gemma4: cannot open " + path};
+    const std::string& data_path = pack_.external_gguf.empty() ? path : pack_.external_gguf;
+    fd_ = platform::open_fd_utf8(data_path);
+    if (fd_ < 0) return {model::Status::Error, "gemma4: cannot open " + data_path};
     const int file = reads.file_fd(fd_);
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "gemma4: " + e}; };
     const int64_t E = g.n_embd, V = g.n_vocab;
@@ -289,7 +292,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     }
     if (!mat("output", V, E, reads, file, head_, err, true)) return fail(err);
     const TensorRef* down0 = pack_.find("blk.0.ffn_down.weight");
-    mlp_nvfp4_ = down0 && down0->type == kTypeNvfp4Planes;
+    mlp_nvfp4_ = down0 && (down0->type == kTypeNvfp4Planes || down0->type == 40);
     if (!(output_norm_ = small("output_norm.weight", (uint64_t) E, reads, file, err))) return fail(err);
     {   // the router input's unweighted norm
         std::vector<float> one((size_t) E, 1.f);
@@ -481,6 +484,25 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
 }
 
 model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+    if (!nvfp4_fixups_.empty()) {
+        size_t max_bytes = 0;
+        for (const auto& f : nvfp4_fixups_) {
+            const size_t nb = basalt::kernels::nvfp4p::bytes(f.rows, f.cols);
+            if (nb > max_bytes) max_bytes = nb;
+        }
+        void* tmp = nullptr;
+        if (cudaMalloc(&tmp, max_bytes) != cudaSuccess)
+            return {model::Status::Error, "gemma4: out of VRAM converting GGML NVFP4 blocks to NVFP4_PLANES"};
+        for (const auto& f : nvfp4_fixups_) {
+            const size_t nb = basalt::kernels::nvfp4p::bytes(f.rows, f.cols);
+            basalt::kernels::nvfp4p::from_blocks(f.w, f.rows, f.cols, tmp, nullptr);
+            cudaMemcpy(f.w, tmp, nb, cudaMemcpyDeviceToDevice);
+        }
+        cudaDeviceSynchronize();
+        cudaFree(tmp);
+        basalt::log::info("basalt gemma4", "converted %zu GGML NVFP4 tensors to NVFP4_PLANES on GPU", nvfp4_fixups_.size());
+        nvfp4_fixups_.clear();
+    }
     if (tier_) {
         std::string err;
         if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))

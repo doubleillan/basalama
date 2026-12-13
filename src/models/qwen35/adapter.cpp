@@ -183,6 +183,32 @@ public:
     }
 
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override {
+        if (!nvfp4_fixups_.empty()) {
+            size_t max_bytes = 0;
+            for (const auto& f : nvfp4_fixups_) {
+                const size_t nb = kernels::nvfp4p::bytes(f.rows, f.cols);
+                if (nb > max_bytes) max_bytes = nb;
+            }
+            std::map<int, void*> scratch;
+            for (const auto& f : nvfp4_fixups_) {
+                const core::OnDevice on(f.device);
+                void*& tmp = scratch[f.device];
+                if (!tmp && cudaMalloc(&tmp, max_bytes) != cudaSuccess) {
+                    for (auto& [dev, ptr] : scratch) { const core::OnDevice o2(dev); if (ptr) cudaFree(ptr); }
+                    return {model::Status::Error, "qwen35: out of VRAM converting GGML NVFP4 blocks to NVFP4_PLANES"};
+                }
+                const size_t nb = kernels::nvfp4p::bytes(f.rows, f.cols);
+                kernels::nvfp4p::from_blocks(f.w, f.rows, f.cols, tmp, nullptr);
+                cudaMemcpy(f.w, tmp, nb, cudaMemcpyDeviceToDevice);
+            }
+            for (auto& [dev, ptr] : scratch) {
+                const core::OnDevice on(dev);
+                cudaDeviceSynchronize();
+                if (ptr) cudaFree(ptr);
+            }
+            basalt::log::info("basalt qwen35", "converted %zu GGML NVFP4 tensors to NVFP4_PLANES on GPU", nvfp4_fixups_.size());
+            nvfp4_fixups_.clear();
+        }
         if (std::string err; !dense::attach_drafter(*model_, err)) return {model::Status::Error, err};
         if (stage_.device >= 0) {
             std::string err;
@@ -824,12 +850,17 @@ private:
             if (err.empty()) err = "qwen35: " + base + ".weight has the wrong shape";
             return false;
         }
-        l.type = type;
+        l.type = (type == kTypeNvfp4) ? kTypeNvfp4Planes : type;
         l.rows = rows;
         l.cols = cols;
         l.w = upload(gg, *t, err);
         if (!l.w) return false;
-        if (type == kTypeNvfp4Planes || type == kTypeF8) {
+        if (type == kTypeNvfp4) {
+            int dev = 0;
+            cudaGetDevice(&dev);
+            nvfp4_fixups_.push_back({const_cast<void*>(l.w), rows, cols, dev});
+        }
+        if (type == kTypeNvfp4Planes || type == kTypeNvfp4 || type == kTypeF8) {
             auto sc = tensors_.find(base + ".scale");
             if (type == kTypeF8 && base == "output" && sc != tensors_.end() && (int64_t) sc->second.elements() == rows && rows > 1) {
                 l.row_scales = floats(gg, base + ".scale", rows, err);
@@ -841,6 +872,8 @@ private:
         return true;
     }
 
+    struct Nvfp4Fixup { void* w; int64_t rows; int64_t cols; int device; };
+    std::vector<Nvfp4Fixup> nvfp4_fixups_;
     model::ModelDesc desc_;
     dense::ModelPtr model_;
     std::map<std::string, TensorInfo> tensors_;

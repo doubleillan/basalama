@@ -69,7 +69,7 @@ def open_qwen4exp_reference(
         raise ValueError(f"engram GGUF must contain single per_layer_token_embd.weight tensor: {engram}")
 
     arch = sections.QWEN
-    kv = source_model.files[0].metadata
+    kv = {k: v for k, v in source_model.files[0].metadata.items() if not k.startswith("illama.")}
     arch.split_source(source_model, kv)
     dense = sections.Dense(source_model, True, arch)
     expert = sections.Experts(source_model)
@@ -88,10 +88,12 @@ def open_qwen4exp_reference(
     hc_map: Optional[mmap.mmap] = None
 
     try:
-        dense_map = mmap.mmap(-1, 1 << 30, tagname=tag + "-dense", access=mmap.ACCESS_WRITE)
-        for chunk in dense.chunks():
+        dense_chunks = list(dense.chunks())
+        dense_len = sum(len(c) for c in dense_chunks)
+        dense_map = mmap.mmap(-1, max(dense_len, 1), tagname=tag + "-dense", access=mmap.ACCESS_WRITE)
+        for chunk in dense_chunks:
             dense_map.write(chunk)
-        dense_len = dense_map.tell()
+        del dense_chunks
         dense_index = dense.index_text()
 
         hc_bytes = hc8.section(
@@ -202,8 +204,35 @@ def open_gguf_reference(
     work_dir.mkdir(parents=True, exist_ok=True)
 
     g = sections.GGUFFile(base)
-    kv = g.metadata
+    kv = dict(g.metadata)
     arch = kv.get("general.architecture", "")
+    tensor_names = {t.name for t in g.tensors}
+    if arch == "gemma4":
+        import math
+
+        swa = kv.get("gemma4.attention.sliding_window_pattern") or []
+        kv_heads = kv.get("gemma4.attention.head_count_kv")
+        if isinstance(kv_heads, list) and swa and len(kv_heads) == len(swa):
+            swa_h = next((int(h) for h, is_swa in zip(kv_heads, swa) if is_swa), int(kv_heads[0]))
+            full_h = next((int(h) for h, is_swa in zip(kv_heads, swa) if not is_swa), int(kv_heads[-1]))
+            kv["gemma4.attention.head_count_kv"] = swa_h
+            kv.setdefault("gemma4.attention.head_count_kv_full", full_h)
+        elif isinstance(kv_heads, int):
+            kv.setdefault("gemma4.attention.head_count_kv_full", kv_heads)
+
+        if "gemma4.attention.key_length_swa" in kv and "gemma4.attention.key_length_full" not in kv:
+            kv["gemma4.attention.key_length_full"] = int(kv["gemma4.attention.key_length"])
+            kv["gemma4.attention.key_length"] = int(kv["gemma4.attention.key_length_swa"])
+
+        full_layer = next((i for i, is_swa in enumerate(swa) if not is_swa), 5)
+        has_full_v = f"blk.{full_layer}.attn_v.weight" in tensor_names
+        kv.setdefault("gemma4.attention.k_eq_v", not has_full_v)
+        kv.setdefault("gemma4.rope.partial_rotary_factor", 0.25)
+        embd = int(kv.get("gemma4.embedding_length") or 0)
+        if embd > 0:
+            kv.setdefault("gemma4.embedding_scale", math.sqrt(float(embd)))
+        kv.setdefault("gemma4.image_token_id", 258880)
+
     tensor_refs = {
         t.name: {
             "type_id": t.type_id,

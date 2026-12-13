@@ -126,7 +126,7 @@ class SourceModel:
         check_split(self.files)
         arch_name = self.files[0].metadata.get("general.architecture")
         resolved_arch = for_architecture(arch_name).name
-        allowed_prefixes = STANDARD_META_PREFIXES | {resolved_arch} | ({arch_name} if isinstance(arch_name, str) and arch_name else set())
+        allowed_prefixes = STANDARD_META_PREFIXES | {"illama", resolved_arch} | ({arch_name} if isinstance(arch_name, str) and arch_name else set())
         for p, g in zip(self.paths, self.files):
             unknown_keys = sorted(k for k in g.metadata if k.split(".", 1)[0] not in allowed_prefixes)
             if unknown_keys:

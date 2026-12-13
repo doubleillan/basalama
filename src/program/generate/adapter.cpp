@@ -403,7 +403,9 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
                 return fatal_start_error("--model: invalid illama_reference manifest");
             if (!model_file.register_gguf_view(merr, gguf->s))
                 return fatal_start_error("--model: " + merr);
-            o.native_shards = {gguf->s};
+            const auto* arch = model_file.meta().get("arch");
+            o.native_shards = (arch && arch->is_string() && arch->s == "gemma4") ? std::vector<std::string>{o.model}
+                                                                                  : std::vector<std::string>{gguf->s};
         } else {
             if (!model_file.register_gguf_view(merr))
                 return fatal_start_error("--model: " + merr);

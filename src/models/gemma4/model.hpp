@@ -138,6 +138,8 @@ public:
     uint64_t rings_bytes() const;
 
 private:
+    struct Nvfp4Fixup { void* w; int64_t rows; int64_t cols; };
+    std::vector<Nvfp4Fixup> nvfp4_fixups_;
     bool mxfp8_experts_ = false;
     // [vision] the image encoder's lender: the prompt path's buffers go back to the driver while pictures are read
     bool lend_room(uint64_t bytes, std::string& err);

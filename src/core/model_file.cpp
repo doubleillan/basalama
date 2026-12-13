@@ -461,7 +461,7 @@ bool ModelFile::register_gguf_view(std::string& err, const std::string& external
         ti.offset = sec->offset + off->u64();
         view->tensors.push_back(std::move(ti));
     }
-    gguf_register_virtual(external.empty() ? path_ : external, std::move(view));
+    if (!external.empty()) { gguf_register_virtual(path_, view); gguf_register_virtual(external, std::move(view)); } else { gguf_register_virtual(path_, std::move(view)); }
     return true;
 }
 
