@@ -10,10 +10,12 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
 #include "models/gemma4/pack.hpp"
+#include "models/gemma4/stage_layout.hpp"
 #include "models/gemma4/vision_encoder.hpp"   // [vision]
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -75,18 +77,30 @@ struct DrafterWeights {
 class PromptPath;
 class TierExperts;
 
+/// One dense stage's token-by-token owner. The handoff holds raw FP32 residuals: output on the front, input on the rear.
+/// No ModelSession batching/vision/parking/drafter routes are available on a layer subset.
+class DenseStageSession {
+public:
+    virtual ~DenseStageSession() = default;
+    virtual bool reset_stage(std::string& err) = 0;
+    virtual bool step_stage(int64_t pos, int32_t token, std::span<float> handoff, int32_t& picked, std::string& err) = 0;
+};
+
 class Gemma4Model final : public model::LoadedModel {
 public:
-    Gemma4Model();
+    explicit Gemma4Model(StageRole role = StageRole::Solo, int cut = 0);
     ~Gemma4Model() override;
     model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads,
                        std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
+    /// Used only after loading this model's private stage plan, not by the ordinary server's attach path.
+    model::Result attach_stage(std::unique_ptr<DenseStageSession>& stage);
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return ctx_; }
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
+    const StageLayout& stage_layout() const { return stage_layout_; }
     bool mxfp8_experts() const { return mxfp8_experts_; }   ///< some layer's experts are MXFP8
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
     const uint16_t* embedding() const { return embd_dev_; }   ///< [n_vocab][n_embd], BF16 or GGML quantized
@@ -144,6 +158,7 @@ public:
 private:
     struct Nvfp4Fixup { void* w; int64_t rows; int64_t cols; };
     std::vector<Nvfp4Fixup> nvfp4_fixups_;
+    model::Result finish_weights();
     int embd_type_ = 30;
     size_t embd_row_bytes_ = 0;
     float* embed_scale_dev_ = nullptr;
@@ -175,6 +190,9 @@ private:
     Pack pack_;
     model::ModelDesc desc_;
     model::LoadRequest flags_;
+    StageRole stage_role_;
+    int stage_cut_;
+    StageLayout stage_layout_;
     std::vector<LayerWeights> layers_;
     std::vector<void*> dev_;                 ///< every device allocation, freed with the model
     uint16_t* embd_host_ = nullptr;          ///< pinned, mapped
@@ -197,6 +215,7 @@ private:
 
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Gemma4Model& model, std::string& err);
+std::unique_ptr<DenseStageSession> make_stage_session(Gemma4Model& model, std::string& err);
 
 /// The device bytes a session takes for `context` positions: its caches (a window layer's ring of the window and a
 /// chunk's rows, a full layer's cells), its logits and graphs.

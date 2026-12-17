@@ -11,21 +11,28 @@ import re
 import sys
 from pathlib import Path
 
+if __package__:
+    from .deepseek_stage_pins import source_signature
+else:  # Preserve direct execution of this inspection CLI.
+    from deepseek_stage_pins import source_signature
+
 _LAYER = re.compile(r"^blk\.(\d+)\.")
 _ROLES = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
 
 
-def inspect_deepseek_reference(path: str | Path) -> dict:
+def inspect_deepseek_reference(path: str | Path, *, runtime_header: bool = False) -> dict:
     """Resolve automatic GGUF split shards, or inspect one explicit layer slice."""
     root = Path(__file__).resolve().parents[1] / "tools"
     for directory in (root, root / "convert"):
         if str(directory) not in sys.path:
             sys.path.insert(0, str(directory))
-    from arch.deepseek41 import ENGRAM_TENSOR, DeepSeek41, engram_row_bytes
+    from arch.deepseek41 import ENGRAM_KEYS, ENGRAM_TENSOR, GEOMETRY_KEYS, DeepSeek41, engram_row_bytes
     from model_sections import ConvertError, GGUFFile, check_split, expand_shards
 
     first = Path(path).resolve(strict=True)
-    files = [GGUFFile(p) for p in expand_shards(first)]
+    shards = expand_shards(first)
+    signatures = tuple(source_signature(p) for p in shards) if runtime_header else ()
+    files = [GGUFFile(p) for p in shards]
     check_split(files)
     metadata = files[0].metadata
     if metadata.get("general.architecture") != "deepseek41":
@@ -33,12 +40,21 @@ def inspect_deepseek_reference(path: str | Path) -> dict:
     count = int(metadata.get("deepseek41.block_count", 0))
     if not 1 <= count <= 65536:
         raise ValueError("DeepSeek41 GGUF has no valid block count")
+    stage_keys = ("basalama.stage.first_layer", "basalama.stage.last_layer")
+    stage_bounds = None
+    if any(key in metadata for key in stage_keys):
+        first_layer, last_layer = (metadata.get(key) for key in stage_keys)
+        if type(first_layer) is not int or type(last_layer) is not int or not 0 <= first_layer <= last_layer < count:
+            raise ValueError("DeepSeek41 GGUF has invalid declared stage bounds")
+        stage_bounds = [first_layer, last_layer + 1]
     tensors = {}
     layer_set = set()
     roles = {}
     unsupported_matrices = []
+    source_sizes = []
     for gguf in files:
         end = gguf.path.stat().st_size
+        source_sizes.append(end)
         ranges = []
         for t in gguf.tensors:
             if t.name in tensors:
@@ -81,12 +97,18 @@ def inspect_deepseek_reference(path: str | Path) -> dict:
     # Layer fragments cannot boot as whole models. Do not conflate layer coverage
     # or a recognized weight type with native backend or distributed support.
     coverage = sorted(layer_set)
-    return {
+    report = {
         "format": "basalama.deepseek41.gguf-reference",
         "version": 1,
         "arch": "deepseek41",
         "sources": [str(g.path) for g in files],
         "declared_layers": count,
+        "declared_stage_bounds": stage_bounds,
+        "routed_geometry": {
+            key: metadata.get("deepseek41." + key)
+            for key in ("embedding_length", "expert_feed_forward_length", "expert_count")
+        },
+        "native_geometry": {key: metadata["deepseek41." + key] for key in GEOMETRY_KEYS if "deepseek41." + key in metadata},
         "present_layers": coverage,
         "missing_layers": sorted(set(range(count)) - layer_set),
         "layers_missing_expert_roles": {
@@ -96,13 +118,24 @@ def inspect_deepseek_reference(path: str | Path) -> dict:
         },
         "tensor_count": len(tensors),
         "embedded_engram": ENGRAM_TENSOR in tensors,
+        "engram_layers": metadata.get("deepseek41.ple.layers", []),
         "expert_type_ids": sorted({t["type_id"] for layer in roles.values() for t in layer.values()}),
         "pack_tensor_constraint_errors": unsupported_matrices,
         "native_ready": False,
-        "native_blocker": "Basalt requires an interleaved experts section; this descriptor contains separate GGUF role ranges.",
+        "native_blocker": "The raw GGUF alone is not a native model; it needs the DeepSeek pack or an implemented stage loader.",
         "tensors": tensors,
         "expert_layers": roles,
     }
+    if runtime_header:
+        if signatures != tuple(source_signature(p) for p in shards):
+            raise ValueError("DeepSeek stage source changed while reading its header")
+        report["source_sizes"] = source_sizes
+        report["source_signatures"] = signatures
+        token_pieces = metadata.get("tokenizer.ggml.tokens", [])
+        report["vocab_size"] = len(token_pieces) if isinstance(token_pieces, list) else 0
+        report["engram_hash"] = {key: metadata.get("deepseek41." + key)
+                                 for key in (*ENGRAM_KEYS, "engram.token_map")}
+    return report
 
 
 def main() -> None:

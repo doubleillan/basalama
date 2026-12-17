@@ -60,6 +60,7 @@ def _write_minimal_gguf(
     ple_width: int | None = None,
     ple_rows: int | None = None,
     ple_tensor_only: bool = False,
+    deepseek_bounds: tuple[int, int] | None = None,  # inclusive GGUF fields
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     kvs: list[tuple[str, int, bytes]] = []
@@ -69,6 +70,10 @@ def _write_minimal_gguf(
         kvs.append((f"{arch}.block_count", 4, struct.pack("<I", layers)))
         kvs.append((f"{arch}.embedding_length", 4, struct.pack("<I", embd)))
         kvs.append((f"{arch}.context_length", 4, struct.pack("<I", 16384)))
+        if deepseek_bounds is not None:
+            first, last = deepseek_bounds
+            kvs.append(("basalama.stage.first_layer", 4, struct.pack("<I", first)))
+            kvs.append(("basalama.stage.last_layer", 4, struct.pack("<I", last)))
         if experts > 0:
             kvs.append((f"{arch}.expert_count", 4, struct.pack("<I", experts)))
         if ple_width is not None:
@@ -101,6 +106,40 @@ def _write_minimal_gguf(
 
 
 class BasalamaCatalogAndModulesTest(unittest.TestCase):
+    def test_deepseek_overlapping_physical_members_and_v1_cache_refresh(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            models = root / "models"
+            folder = models / "deepseek1214"
+            front = folder / "layers-00-30.gguf"
+            rear = folder / "layers-20-39.gguf"
+            for path, bounds in ((front, (0,30)), (rear, (20,39))):
+                _write_minimal_gguf(path, arch="deepseek41", name="fixture", layers=40, experts=384,
+                                    embd=5120, deepseek_bounds=bounds)
+            cfg = resolve_config(models_dir_arg=models, local_config_path=root / "absent.json")
+            from dataclasses import replace
+            cfg = replace(cfg, cache_dir=root / "cache")
+            cat = ModelCatalog(cfg)
+            for path in (front, rear):
+                st = path.stat()
+                cat.heads[str(path)] = [[st.st_size, st.st_mtime_ns], {"arch":"deepseek41", "schema":1, "stage":None}]
+            found = cat.refresh()
+            self.assertEqual(found["deepseek1214"]["stage_members"], [
+                {"path":str(front), "stage":[0,31]}, {"path":str(rear), "stage":[20,40]}])
+            self.assertEqual(cat.heads[str(front)][1]["schema"], 2)
+
+    def test_invalid_deepseek_bounds_are_not_cataloged_as_a_full_model(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            model_path = root / "models" / "invalid" / "layers-20-40.gguf"
+            _write_minimal_gguf(model_path, arch="deepseek41", name="fixture", layers=40,
+                                experts=384, embd=5120, deepseek_bounds=(20,40))
+            from dataclasses import replace
+            cfg = resolve_config(models_dir_arg=root / "models", local_config_path=root / "absent.json")
+            cat = ModelCatalog(replace(cfg, cache_dir=root / "cache"))
+            self.assertEqual(cat.refresh(), {})
+            self.assertIn("invalid declared DeepSeek stage bounds", cat.warnings[0]["reason"])
+
     def test_models_dir_resolution_priority(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

@@ -6,7 +6,7 @@ import json
 import sys
 import threading
 import urllib.request
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 from api_providers import is_api_model
 from inference_nodes import InferenceNodes, request_json
@@ -163,7 +163,6 @@ class UnifiedTransport:
 
     def wire(self, payload, stream=False):
         from inference_nodes import openai_payload
-        from thinking_controls import reasoning_effort
 
         body = openai_payload(payload)
         body["model"] = payload["model"].removeprefix("illama/").removeprefix("basalama/")
@@ -177,7 +176,8 @@ class UnifiedTransport:
         if "illama_continue_reasoning" in payload:
             body.update(continue_final_message="reasoning_content", add_generation_prompt=False)
         body.pop("reasoning_effort", None)
-        body.update(reasoning_effort(payload.get("think")))
+        if payload.get("think") is not None:
+            body["think"] = payload["think"]
         if stream:
             body["stream_options"] = {"include_usage": True}
         return body
@@ -306,6 +306,50 @@ class UnifiedLocalInference:
                 self.nodes.report(progress, "inferencing", engine="basalama", model_reused=prepared["reused"])
                 yield from self.provider.stream(payload, timeout, progress=progress)
 
+    def private_native_chat(self, model, payload, cancel_event, *, resume=None, max_tokens=1024, progress=None,
+                            literal_observer=None):
+        """In-process GUI path. Private native handles never cross the OpenAI API."""
+        from basalama.native_thinking import local_thinking_wire
+
+        if not model.startswith("illama/"):
+            raise LocalInferenceError("정확한 이어쓰기는 이 PC의 단독 실행만 지원합니다.")
+        name = model.removeprefix("illama/")
+        session = controller().session
+        with self.active_job(), reservation(self.nodes):
+            if cancel_event.is_set():
+                return
+            if resume is None:
+                prepared = self.nodes.ensure_model("local", model, progress, payload.get("options"))
+                self.nodes.report(progress, "inferencing", engine="basalama", model_reused=prepared["reused"])
+                if cancel_event.is_set():
+                    return
+                if not session.exact_capture_supported(name):
+                    yield from self.provider.stream(payload, 600, progress=progress)
+                    return
+                body = self.provider.wire(payload, stream=True)
+                think = local_thinking_wire(body, arch=session.state.arch)
+                native = session.stream_chat(body["messages"], model_id=name, max_tokens=body["max_tokens"],
+                                             temperature=0, think=think, tps_limit=body.get("illama_tps_limit"),
+                                             cancel_event=cancel_event, _capture_exact=True,
+                                             _literal_live_input=literal_observer is not None)
+            else:
+                # No ensure_model, prompt, template, sampling, or fallback for a continuation.
+                native = session.stream_chat([], model_id=name, max_tokens=max_tokens, temperature=0,
+                                             tps_limit=payload.get("illama_tps_limit"), cancel_event=cancel_event,
+                                             _exact_continue=resume)
+            with closing(native):
+                for ev in native:
+                    if literal_observer is not None and resume is None:
+                        # This iterator still owns the EngineSession generation lock. The snapshot
+                        # cannot belong to a different Chat, OpenAI consumer or reloaded model.
+                        literal_observer(session.literal_live_input_state(), bind=True, closed=bool(ev.get("done")))
+                    yield {"model": model, "backend": "illama", "done": bool(ev.get("done")),
+                           "message": {"role": "assistant", "content": ev.get("content", ""),
+                                       "thinking": ev.get("reasoning", "")},
+                           "_native_exact": True, **openai_metrics(ev),
+                           **({"_native_cancelled": True} if ev.get("finish_reason") == "cancelled" else {}),
+                           **({"_exact_stop": ev["exact_continue"]} if ev.get("exact_continue") else {})}
+
     def dispatch(self, method, path, data=None):
         data = data or {}
         parts = path.strip("/").split("/")
@@ -340,14 +384,24 @@ class UnifiedLocalInference:
 
 class UnifiedThinkingRegistry(IllamaThinkingRegistry):
     def _discover(self, model):
-        from thinking_controls import from_metadata, gguf_template
-
+        from basalama.native_thinking import DEEPSEEK_ARCH, DEEPSEEK_EFFORT_RANGE, QWEN_PROMPT_ARCHES
+        from thinking_controls import controls
         if not is_api_model(model):
             route = self.local().nodes.resolve_model("local", model)
             entry = controller().catalog.get(route.removeprefix("illama/"))
             if entry:
-                try:
-                    return from_metadata({"template": gguf_template(entry["path"])}, "basalama")
-                except Exception:
-                    return from_metadata({}, "basalama")
+                arch = entry.get("arch")
+                if arch == DEEPSEEK_ARCH:
+                    if entry.get("format") != "basalt-pack":
+                        return dict(controls(source="basalama-native-prompt"),
+                                    note="이 파일은 단독 채팅 경로에서 지원되지 않습니다.")
+                    return dict(controls([False, "low", "high", "max"], default="high",
+                                         source="basalama-deepseek-prompt",
+                                         numeric_range=DEEPSEEK_EFFORT_RANGE),
+                                note="사고 강도를 프롬프트에 반영합니다. 사고 토큰 수는 제한하지 않습니다.")
+                qwen_prompt = arch in QWEN_PROMPT_ARCHES
+                return dict(controls([False] if qwen_prompt else [], source="basalama-native-prompt"),
+                            note=("이 실행 경로는 모델 기본값과 사고 생략 프롬프트만 지원합니다." if qwen_prompt
+                                  else "이 실행 경로는 사고 강도 설정을 지원하지 않습니다."))
+            return controls()
         return super()._discover(model)

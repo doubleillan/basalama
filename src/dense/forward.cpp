@@ -765,6 +765,10 @@ template <class LayerFn>
 void window_layers(Model& m, int rows, float* dacc, LayerFn layer, cudaStream_t s) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
+    if (m.o.network_stage) {
+        for (int il = m.lb; il < m.le; ++il) layer(il);
+        return;
+    }
     const SplitHand* h = m.hand;
     const int64_t half = (int64_t) rows * g.n_embd / 2;   // the rows' BF16 values, as floats for the mapped copies
     const size_t slot = (size_t) m.rows * g.n_embd;
@@ -826,7 +830,7 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
         }
         win_ffn(m, L, T, s);
     }, s);
-    if (m.lb > 0) return;   // the second card of a split has no head
+    if (m.o.network_stage ? m.lb == 0 : m.lb > 0) return;
     const bool need_xn = st.hid != nullptr || !on_wg(w.head.type);
     prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, T, g.eps, s), st.logits, T, s);
     if (st.hid) cudaMemcpyAsync(st.hid, b.xn, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);   // the drafter's

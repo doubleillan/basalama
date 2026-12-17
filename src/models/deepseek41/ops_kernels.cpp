@@ -18,6 +18,7 @@
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
+#include "models/deepseek41/stage_cache.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
@@ -99,20 +100,9 @@ inline bool layer_is_exl3(const ExpertLayer& el) {
     return false;
 }
 
-// Layer roles: the kv source whose compressed rows a layer reads (derived from ctxp::kSplitCuts so split cuts and
-// kv_source cannot drift), and the latest index source at or below it.
-int kv_source(int il) {
-    int s = -1;
-    for (int b : ctxp::kSplitCuts)
-        if (b <= il) s = b;
-    return s;
-}
-int index_source(int il) {
-    int s = -1;
-    for (int c : {2, 8, 14, 20, 24, 28, 32, 36})
-        if (c <= il) s = c;
-    return s;
-}
+// The plan that admits a network stage uses these same layer roles.
+using ctxp::kv_source;
+using ctxp::index_source;
 IndexMode index_mode(int il) { return il == 20 ? IndexMode::Level1 : il > 20 ? IndexMode::Level2 : IndexMode::Full; }
 
 // What every session's ops share on one card (DsModel::ops_scratch): a window's attention rows, the experts' staging and
@@ -196,7 +186,7 @@ public:
         const auto aligned = [](uint64_t b) { return (b + 255) & ~(uint64_t) 255; };
         uint64_t fixed_b = aligned((uint64_t) nl * kPosStride * 4) + aligned(extra_fixed);
         for (int il = 0; il < nl; ++il) {
-            if (m_.card_of(il) != card_) continue;
+            if (!m_.owns_layer_on(il, card_)) continue;
             fixed_b += aligned((uint64_t) kWindowSlots * win_row_bytes(fmt_));
             if (g_.compress_ratio[(size_t) il] && kv_source(il) == il)
                 fixed_b += 2 * aligned((uint64_t) g_.compress_ratio[(size_t) il] * kLatent * 4) + aligned(compress_workspace_bytes());
@@ -218,10 +208,10 @@ public:
         st_sc_.assign((size_t) nl, nullptr);
         cws_l_.assign((size_t) nl, nullptr);
         for (int il = 0; il < nl; ++il) {
-            if (m_.card_of(il) != card_) continue;   // a card allocates only the layers it runs (and its streams above)
-            // the ring and the compressor's state live with the conversation (fixed regions of the pool)
-            ring_[il] = carve((uint64_t) kWindowSlots * win_row_bytes(fmt_));
-            if (g_.compress_ratio[(size_t) il] && kv_source(il) == il) {
+            const bool own = m_.owns_layer_on(il, card_);
+            if (own) ring_[il] = carve((uint64_t) kWindowSlots * win_row_bytes(fmt_));
+            const bool producer = own && g_.compress_ratio[(size_t) il] && kv_source(il) == il;
+            if (producer || il == m_.cache_replica()) {
                 const int ratio = g_.compress_ratio[(size_t) il];
                 // the caches reserve the address range of the whole context and are backed from the model's KV pool as
                 // positions arrive, a row at a time (a layer's PooledKv counts its rows)
@@ -229,9 +219,13 @@ public:
                 comp_kv_[il] = static_cast<uint8_t*>(pk_[il].add(lat_b_, cap, err));
                 comp_ik_[il] = comp_kv_[il] ? static_cast<uint8_t*>(pk_[il].add(idx_b_, cap, err)) : nullptr;
                 if (!comp_ik_[il]) return false;
-                st_kv_[il] = (float*) carve((uint64_t) ratio * kLatent * 4);
-                st_sc_[il] = (float*) carve((uint64_t) ratio * kLatent * 4);
-                cws_l_[il] = carve(compress_workspace_bytes());
+                // The rear's replica has only the finalized rows; it has no local
+                // compressor weights, partial groups, ring, or compressor workspace.
+                if (producer) {
+                    st_kv_[il] = (float*) carve((uint64_t) ratio * kLatent * 4);
+                    st_sc_[il] = (float*) carve((uint64_t) ratio * kLatent * 4);
+                    cws_l_[il] = carve(compress_workspace_bytes());
+                }
             }
         }
         float tab[kRopePairs];
@@ -399,6 +393,7 @@ public:
 
     void reset() override {
         win_n_ = 0;
+        replica_cursor_.reset();
         if (fixed_.backed() < 1) return;   // unmapped: its first position maps it zeroed
         core::OnDevice here(dev_);   // the memsets name no device: they stand where the card's state lives
         for (size_t il = 0; il < st_kv_.size(); ++il) {
@@ -476,12 +471,69 @@ public:
         return stage_positions(pos, T, stream);
     }
 
+    bool export_stage_cache(int64_t pos, std::span<uint8_t> tail, void* stream, std::string& err) override {
+        using Wire = stage_cache::Tail;
+        const int src = ctxp::kReplicaKvSource;
+        if (!m_.network_stage() || tier_lo_ != 0 || m_.tier_layers(card_) != ctxp::kReplicaCut ||
+            fmt_ != CacheFormat::Fp16 || tail.size() != Wire::kBytes || !staged_replica_position(pos)) {
+            err = "deepseek41: invalid front cache export";
+            return false;
+        }
+        auto* dst = tail.data();
+        auto s = (cudaStream_t) stream;
+        const core::OnDevice here(dev_);
+        const auto down = [&](size_t off, const void* from, size_t bytes) {
+            return cudaMemcpyAsync(dst + off, from, bytes, cudaMemcpyDeviceToHost, s) == cudaSuccess;
+        };
+        // All layer event joins are already on s. The next native command cannot reuse the scratch until this ACK.
+        if (!down(Wire::kLatentOffset, comp_kv_[(size_t) src] + lat_b_ * pos, lat_b_) ||
+            !down(Wire::kIndexKeyOffset, comp_ik_[(size_t) src] + idx_b_ * pos, idx_b_) ||
+            !down(Wire::kSelectedOffset, ids_, Wire::kSelectedCount * sizeof(int32_t)) ||
+            !down(Wire::kCandidateCountOffset, cand_n_, sizeof(int32_t)) ||
+            !down(Wire::kCandidateIdsOffset, cand_, Wire::kCandidateCount * sizeof(int32_t)) ||
+            cudaStreamSynchronize(s) != cudaSuccess) {
+            err = "deepseek41: cache export CUDA copy failed";
+            return false;
+        }
+        if (!stage_cache::valid(tail, pos)) {
+            err = "deepseek41: cache export contains invalid indices";
+            return false;
+        }
+        return true;
+    }
+
+    bool import_stage_cache(int64_t pos, std::span<const uint8_t> tail, void* stream, std::string& err) override {
+        using Wire = stage_cache::Tail;
+        const int src = ctxp::kReplicaKvSource;
+        if (m_.cache_replica() != src || fmt_ != CacheFormat::Fp16 ||
+            !replica_cursor_.ready(pos) || !staged_replica_position(pos) || !stage_cache::valid(tail, pos)) {
+            err = "deepseek41: invalid rear cache delta";
+            return false;
+        }
+        auto s = (cudaStream_t) stream;
+        const core::OnDevice here(dev_);
+        const auto up = [&](void* to, size_t off, size_t bytes) {
+            return cudaMemcpyAsync(to, tail.data() + off, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess;
+        };
+        // Put the new row at its absolute position; earlier rows stay on the rear. The normal attention
+        // stream dependency also orders this upload before layer 31 or either rear Level2 indexer reads it.
+        if (!up(comp_kv_[(size_t) src] + lat_b_ * pos, Wire::kLatentOffset, lat_b_) ||
+            !up(comp_ik_[(size_t) src] + idx_b_ * pos, Wire::kIndexKeyOffset, idx_b_) ||
+            !up(ids_, Wire::kSelectedOffset, Wire::kSelectedCount * sizeof(int32_t)) ||
+            !up(cand_n_, Wire::kCandidateCountOffset, sizeof(int32_t)) ||
+            !up(cand_, Wire::kCandidateIdsOffset, Wire::kCandidateCount * sizeof(int32_t))) {
+            err = "deepseek41: cache import CUDA copy failed";
+            return false;
+        }
+        return replica_cursor_.commit(pos);
+    }
+
     void commit_window(int64_t next_pos, void* stream) override {
         if (!win_n_) return;
         const int q = (int) std::clamp<int64_t>(next_pos - win_pos0_, 0, win_n_);
         win_n_ = 0;
         for (int il = 0; il < g_.n_layers; ++il)
-            if (m_.card_of(il) == card_ && g_.compress_ratio[(size_t) il] && kv_source(il) == il)
+            if (st_kv_[(size_t) il])  // a read-only replica has no local partial state to commit
                 compress_window_commit(compress_args(il), dpos_ + il * kPosStride, q, cws_l_[il], stream);
     }
 
@@ -1635,7 +1687,13 @@ private:
     float *h_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *d_x_host_ = nullptr;
     int32_t *h_ids_ = nullptr, *h_pos_ = nullptr, *d_ids_host_ = nullptr;
     uint32_t *h_join_ = nullptr, *d_join_ = nullptr;   // the word a layer's weighted sum waits for (mapped)
+    bool staged_replica_position(int64_t pos) const {
+        const int src = ctxp::kReplicaKvSource;
+        return pos >= 0 && pos < backed_positions_ && pos == staged_pos_ && staged_T_ == 1 &&
+               comp_kv_[(size_t) src] && comp_ik_[(size_t) src];
+    }
     int64_t staged_pos_ = -1;
+    stage_cache::ReplicaCursor replica_cursor_;
     std::shared_ptr<core::ExpertTier> tier_;
     static constexpr int kMaxK = 8;                 // routed experts of a token
     float *sh_g_ = nullptr, *sh_u_ = nullptr, *sh_h_ = nullptr;

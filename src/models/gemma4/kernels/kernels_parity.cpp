@@ -7,6 +7,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "../stage_layout.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -23,6 +24,14 @@
 using namespace basalt::models::gemma4;
 
 namespace {
+
+constexpr auto dense_solo = StageLayout::make(StageRole::Solo, 48, 0);
+constexpr auto dense_front = StageLayout::make(StageRole::Front, 48, 24);
+constexpr auto dense_rear = StageLayout::make(StageRole::Rear, 48, 24);
+static_assert(dense_solo && dense_solo->lo == 0 && dense_solo->hi == 48 && dense_solo->embedding() && dense_solo->head());
+static_assert(dense_front && dense_front->lo == 0 && dense_front->hi == 24 && dense_front->embedding() && !dense_front->head());
+static_assert(dense_rear && dense_rear->lo == 24 && dense_rear->hi == 48 && !dense_rear->embedding() && dense_rear->head());
+static_assert(!StageLayout::make(StageRole::Front, 48, 0) && !StageLayout::make(StageRole::Rear, 48, 48));
 
 int failures = 0;
 
@@ -684,6 +693,13 @@ void fused_checks(std::mt19937& rng) {
         }
     }
     expect(std::memcmp(ra.data(), rb.data(), ra.size() * 4) == 0 && en < 1e-4, "ffn_end with the next input (residual bitwise the same)", en);
+    stage_attn_input(xa, dw2, fe.eps, R, E, act, xn, nullptr);
+    const auto stage_f32 = host(xn, x.size());
+    const auto stage_bf16 = host(act, (size_t) R * E);
+    const auto stage_raw = host(xa, x.size());
+    expect(std::memcmp(stage_raw.data(), ra.data(), ra.size() * sizeof(float)) == 0 &&
+               std::memcmp(stage_f32.data(), rn.data(), rn.size() * sizeof(float)) == 0 && stage_bf16 == ga,
+           "staged attention input preserves residual and fused norm bits", 0);
     // microbench: one row each
     const auto time = [&](auto&& f) {
         for (int i = 0; i < 20; ++i) f();

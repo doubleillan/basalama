@@ -39,7 +39,12 @@ using namespace basalt::kernels;
 
 namespace {
 
-constexpr int N = 2560, HK = 16, HV = 48, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S;
+#ifdef BASALT_TEST_GDN_4096
+constexpr int N = 4096, HK = 16, HV = 32;
+#else
+constexpr int N = 2560, HK = 16, HV = 48;
+#endif
+constexpr int S = 128, C = 2 * HK * S + HV * S, ZV = HV * S;
 constexpr float EPS = 1e-6f;
 
 #define CK(x)                                                                                    \
@@ -1011,6 +1016,9 @@ int main(int argc, char** argv) {
     CK(cudaStreamCreateWithFlags(&g_side, cudaStreamNonBlocking));
     CK(cudaEventCreateWithFlags(&g_fork, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&g_join, cudaEventDisableTiming));
+#ifdef BASALT_TEST_GDN_4096
+    return parity_wide(s, false) ? 0 : 1;
+#endif
     const bool ok = mode == "--bench-only" || (parity_gdnf(s) && parity_seg(s) && parity_wide(s, mode == "--bench") && parity_ple_hist(s));
     if (mode != "--bench-only") std::printf("dec_gdn_parity: %s\n", ok ? "PASS (bitwise, columns independent of T)" : "FAIL");
     if (ok && (mode == "--bench" || mode == "--bench-only")) { bench_seg(s); bench(s); }

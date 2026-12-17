@@ -1,5 +1,6 @@
 #pragma once
 
+#include "basalt/core/expert_layer_range.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/model/stage_tuner.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -28,6 +29,7 @@ struct Context {
     const basalt::core::ExpertFiles* expert_files = nullptr;
     std::string external_ple;
     bool omit_ple_for_rear_stage = false;
+    basalt::core::ExpertLayerRange expert_layers;  ///< network stages own only their global layer IDs
     bool* split_want = nullptr;
     std::vector<int64_t>* split_at = nullptr;
     std::vector<int>* split_devs = nullptr;

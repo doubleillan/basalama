@@ -61,6 +61,8 @@ protected:
     int req_score_top{};
     int req_clip{};
     int req_logprobs{};   // logprobs=K: a P line ahead of every sent pick, with the K likeliest tokens (-1: off)
+    bool req_capture_exact{};
+    bool req_live_input{};
     std::vector<float> req_bias{};
     std::string emb_path{};
     std::vector<int64_t> ids{};
@@ -91,6 +93,7 @@ protected:
     int64_t own_partial_chunk{};
     int64_t resume{};
     bool from_live{};
+    bool respelled{};
     int slot_source{};
     int64_t slot_tokens{};
     bool resumed_partial{};
@@ -127,6 +130,8 @@ protected:
     int32_t x{};
     // what the session holds once this request is done: the prompt read so far, then every committed token
     std::vector<int32_t> consumed{};
+    std::vector<int32_t> exact_emitted{};   // only the narrow greedy solo CGEN/CCONT mode
+    bool live_input_mutated{};             // no strict stop checkpoint after a literal context edit
     const char* finish{};
     std::string kv_stop{};   // the next window could not be backed: the request ends on this error
     int64_t produced_n{};

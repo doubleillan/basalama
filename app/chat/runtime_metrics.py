@@ -25,6 +25,59 @@ def nonnegative_number(value):
     return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
 
 
+_DRAFT_FIELDS = ("draft_n", "draft_n_accepted", "draft_verif_steps", "draft_mean_len", "draft_acc_per_pos",
+                 "draft_metric_scope", "draft_decode_windows", "draft_position_counts", "draft_positions_truncated")
+
+
+def _copy_draft_metrics(source, output):
+    offered = token_count(source.get("draft_n"))
+    accepted = token_count(source.get("draft_n_accepted"))
+    if not offered or accepted is not None and accepted > offered:
+        return
+    output["draft_n"] = offered
+    if accepted is not None:
+        output["draft_n_accepted"] = accepted
+    if steps := token_count(source.get("draft_verif_steps")):
+        output["draft_verif_steps"] = steps
+    if (mean := nonnegative_number(source.get("draft_mean_len"))) is not None:
+        output["draft_mean_len"] = mean
+    if source.get("draft_metric_scope") != "aggregate":
+        ratios = source.get("draft_acc_per_pos")
+        if isinstance(ratios, list) and 0 < len(ratios) <= 4096:
+            if all(nonnegative_number(v) is not None and v <= 1 for v in ratios):
+                output["draft_acc_per_pos"] = ratios[:]
+        return
+    if accepted is None:
+        return
+    output.update(draft_metric_scope="aggregate", draft_n_rejected=offered - accepted)
+    windows = token_count(source.get("draft_decode_windows"))
+    if windows:
+        output.update(draft_decode_windows=windows, draft_proposed_per_window=offered / windows,
+                      draft_accepted_per_window=accepted / windows)
+    counts = source.get("draft_position_counts")
+    if not isinstance(counts, list) or not 0 < len(counts) <= 16:
+        return
+    verified = []
+    for row in counts:
+        if not isinstance(row, dict):
+            return
+        a, o = token_count(row.get("accepted")), token_count(row.get("offered"))
+        if a is None or not o or a > o or (windows is not None and o > windows):
+            return
+        verified.append({"accepted": a, "offered": o})
+    if any(prev["offered"] < cur["offered"] or prev["accepted"] < cur["accepted"]
+           for prev, cur in zip(verified, verified[1:])):
+        return
+    total_o, total_a = sum(p["offered"] for p in verified), sum(p["accepted"] for p in verified)
+    if (total_o > offered or total_a > accepted or accepted - total_a > offered - total_o
+            or (len(verified) < 16 and (total_o, total_a) != (offered, accepted))):
+        return
+    output["draft_position_counts"] = verified
+    output["draft_acc_per_pos"] = [p["accepted"] / p["offered"] for p in verified]
+    if total_o < offered:
+        output["draft_positions_truncated"] = True
+
+
 def sanitize_generation_metrics(value):
     if not isinstance(value, dict):
         return None
@@ -38,23 +91,7 @@ def sanitize_generation_metrics(value):
             "scope": "continuation" if value.get("scope") == "continuation" else "response"}
     if token_count(value.get('injected_tokens')):
         metrics['injected_tokens'] = value['injected_tokens']
-    draft_n = token_count(value.get('draft_n'))
-    draft_accepted = token_count(value.get('draft_n_accepted'))
-    if draft_n:
-        metrics['draft_n'] = draft_n
-        if draft_accepted is not None:
-            metrics['draft_n_accepted'] = draft_accepted
-        draft_steps = token_count(value.get('draft_verif_steps'))
-        if draft_steps:
-            metrics['draft_verif_steps'] = draft_steps
-        draft_mean = nonnegative_number(value.get('draft_mean_len'))
-        if draft_mean is not None:
-            metrics['draft_mean_len'] = draft_mean
-        per_pos = value.get('draft_acc_per_pos')
-        if isinstance(per_pos, list) and per_pos:
-            cleaned = [nonnegative_number(x) for x in per_pos]
-            if all(x is not None for x in cleaned):
-                metrics['draft_acc_per_pos'] = cleaned
+    _copy_draft_metrics(value, metrics)
     if "total_tokens" in value:
         metrics["total_tokens"] = token_count(value["total_tokens"])
     return metrics
@@ -83,11 +120,7 @@ def generation_metrics(result, *, completed=False):
         "prompt_tokens": result.get("request_prompt_tokens", prompt_count),
         "injected_tokens": result.get("injected_tokens"),
         "output_tokens": result.get("request_output_tokens", count),
-        "draft_n": result.get("draft_n"),
-        "draft_n_accepted": result.get("draft_n_accepted"),
-        "draft_verif_steps": result.get("draft_verif_steps"),
-        "draft_mean_len": result.get("draft_mean_len"),
-        "draft_acc_per_pos": result.get("draft_acc_per_pos")})
+        **{key: result.get(key) for key in _DRAFT_FIELDS}})
     if completed:
         metrics["total_tokens"] = (token_count(result['request_total_tokens']) if 'request_total_tokens' in result
                                    else call_total_tokens(result))
@@ -135,23 +168,7 @@ def openai_metrics(result):
         rate = nonnegative_number(timings.get(source))
         if rate is not None:
             metrics[target] = rate
-    draft_n = token_count(timings.get('draft_n'))
-    draft_accepted = token_count(timings.get('draft_n_accepted'))
-    if draft_n:
-        metrics['draft_n'] = draft_n
-        if draft_accepted is not None:
-            metrics['draft_n_accepted'] = draft_accepted
-        draft_steps = token_count(timings.get('draft_verif_steps'))
-        if draft_steps:
-            metrics['draft_verif_steps'] = draft_steps
-        draft_mean = nonnegative_number(timings.get('draft_mean_len'))
-        if draft_mean is not None:
-            metrics['draft_mean_len'] = draft_mean
-        per_pos = timings.get('draft_acc_per_pos')
-        if isinstance(per_pos, list) and per_pos:
-            cleaned = [nonnegative_number(x) for x in per_pos]
-            if all(x is not None for x in cleaned):
-                metrics['draft_acc_per_pos'] = cleaned
+    _copy_draft_metrics(timings, metrics)
     # illama: the wait for the model to load before this request (0 when it was already loaded)
     ready = nonnegative_number(((result.get('x_illama') or {}).get('measurement') or {}).get('ready_wait_ms'))
     if ready is not None:

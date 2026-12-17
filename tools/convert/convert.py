@@ -38,6 +38,8 @@ Inputs
                      bytes (type, shape and SHA-256) at the place the pack's index and layout name; writes nothing.
                      A pack made with --nvfp4 is checked by repeating its roundings
   --dspark FILE      deepseek41 only: the DSpark drafter GGUF, stored whole as the dspark/gguf section
+  --reference-deepseek-experts  reference the complete DeepSeek41 IQ GGUF beside --out instead of copying its routed
+                     experts; ordinary nonexpert and Engram sections are still written. Not for per-stage slices.
   --mtp-source DIR   the draft layer's BF16 tensors from `mtp_fetch.py fetch --out DIR`; without it there is no drafter
   --mtp-dense FILE   a tuned `mtp/dense` section (raw bytes, same layout as the source; needs --mtp-source); the packs
                      with a self-distilled MTP layer carry one. Its size is checked and its SHA-256 goes to meta.mtp.
@@ -1014,6 +1016,32 @@ def same_tokens(a, b) -> bool:
     return all(x == y or {x, y} == {f"[PAD{i}]", TT.reserved_name(i)} for i, (x, y) in enumerate(zip(a, b)))
 
 
+def deepseek_expert_reference(out: Path, paths: list[Path], kv: dict, experts) -> dict:
+    """Plan a portable explicit routed-expert reference without reading or writing the expert payloads."""
+    if not paths or len(paths) > 64 or experts is None or kv.get("general.architecture") != "deepseek41":
+        raise S.ConvertError("--reference-deepseek-experts needs a complete DeepSeek41 GGUF")
+    want = [p.resolve() for p in S.expand_shards(paths[0])]
+    have = [p.resolve() for p in paths]
+    if want != have or any(p.parent != out.resolve().parent for p in have) or any(p.parent.resolve() != out.resolve().parent for p in paths):
+        raise S.ConvertError("--reference-deepseek-experts needs the original GGUF family beside --out")
+    if any(k in kv for k in ("basalama.stage.first_layer", "basalama.stage.last_layer")):
+        raise S.ConvertError("--reference-deepseek-experts does not support separately sliced inputs")
+    layers, embd, ff, count = (kv.get("deepseek41." + key) for key in (
+        "block_count", "embedding_length", "expert_feed_forward_length", "expert_count"))
+    if (any(type(n) is not int or n <= 0 for n in (layers, embd, ff, count)) or layers > 65536 or
+            embd % 256 or ff % 256 or count != experts.n_expert or experts.layers != list(range(layers))):
+        raise S.ConvertError("--reference-deepseek-experts needs all model layers with whole native IQ blocks")
+    allowed = {16, 19, 22, 29}
+    for layer, gate, down, _, _, names, up in experts.layout:
+        shapes = [list(experts.model.where[name][1].shape) for name in names]
+        if gate != up or gate not in allowed or down not in allowed or shapes != [[embd, ff, count], [embd, ff, count], [ff, embd, count]]:
+            raise S.ConvertError(f"--reference-deepseek-experts: layer {layer} has an incompatible native IQ role layout")
+    shard = paths[0].name
+    if len(shard) <= 5 or not shard.endswith(".gguf") or any(c in "/\\:" or ord(c) < 32 for c in shard):
+        raise S.ConvertError("--reference-deepseek-experts needs a valid colocated .gguf filename")
+    return {"format": "deepseek41-iq-roles-v1", "shard": shard, "shard_sizes": [p.stat().st_size for p in have]}
+
+
 def convert(a) -> None:
     out = Path(a.out)
     if out.exists() and not a.force:
@@ -1025,6 +1053,9 @@ def convert(a) -> None:
     except S.ConvertError as e:
         die(str(e))
     arch = A.for_architecture(source_architecture(paths[0]))
+    ref_experts = getattr(a, "reference_deepseek_experts", False)
+    if ref_experts and (arch.name != "deepseek41" or getattr(a, "nvfp4", False)):
+        die("--reference-deepseek-experts goes with a complete DeepSeek41 IQ GGUF only")
     if not arch.side_sections:
         given = [o for o, v in (("--mmproj", a.mmproj and not arch.mmproj_only), ("--mtp-source", a.mtp_source), ("--mtp-dense", a.mtp_dense),
                                 ("--draft-vocab", a.draft_vocab))
@@ -1093,6 +1124,7 @@ def convert(a) -> None:
             dense = S.Dense(model, a.compat_bf16, arch)
             # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section
             experts = S.Experts(model) if any(n.endswith("_exps.weight") for n in model.where) else None
+        experts_ref = deepseek_expert_reference(out, paths, kv, experts) if ref_experts else None
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
@@ -1127,7 +1159,7 @@ def convert(a) -> None:
                 job.file(f"tokenizer/{p.name}", p)
             job.chunks("dense", dense.chunks())
             job.bytes("dense.index", dense.index_text())
-            if experts is not None:
+            if experts is not None and experts_ref is None:
                 job.chunks("experts", experts.chunks(), experts.total)
                 job.bytes("experts.layout", experts.layout_text())
             t = time.time()
@@ -1243,6 +1275,7 @@ def convert(a) -> None:
                 "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records},
                 "license": arch.license(kv),
                 **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
+                **({"experts_gguf": experts_ref} if experts_ref is not None else {}),
                 "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),
                                                   "expert_format": "q2_0", "draft_vocab": draft_vocab is not None,
                                                   "dense": ({"tuning": "self_distilled", "sha256": mtp.tuned_sha256}
@@ -1911,6 +1944,8 @@ def main():
     ap.add_argument("--undo-dir", metavar="DIR", help="with --into: a new directory for what --roll-back restores")
     ap.add_argument("--roll-back", action="store_true", help="with --into and --undo-dir: restore the pack as it was")
     ap.add_argument("--out", help="the .basalt file to write")
+    ap.add_argument("--reference-deepseek-experts", action="store_true",
+                    help="DeepSeek41 IQ GGUF only: retain routed experts by reference in the colocated source files")
     ap.add_argument("--mtp-source", metavar="DIR", help="the drafter's BF16 tensors written by tools/convert/mtp_fetch.py fetch")
     ap.add_argument("--mtp-dense", metavar="FILE", help="a tuned (self-distilled) mtp/dense section to embed (needs --mtp-source)")
     ap.add_argument("--draft-vocab", metavar="FILE", help="int32 token ids the draft head may propose (needs --mtp-source)")
@@ -1999,6 +2034,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size and write nothing")
     a = ap.parse_args()
+    if a.reference_deepseek_experts and (not a.gguf or not a.out or a.verify or a.into or a.checkpoint or a.exl3 or a.splice or a.nvfp4):
+        ap.error("--reference-deepseek-experts requires --gguf and --out for a complete DeepSeek41 IQ model")
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.dmtp or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k

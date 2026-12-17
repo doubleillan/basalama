@@ -116,6 +116,16 @@ __global__ void __launch_bounds__(kThreads) gelu_mul_kernel(const float* __restr
 
 // One row: the experts' sum (slot order) and the MLP output normed and added, the sum normed, the residual and the scalar.
 // `buf` holds the row's experts' sum while the norms read it.
+__device__ __forceinline__ void ffn_next_input(const float* x, const float* w, float eps, float ss, int width,
+                                               uint16_t* act, float* xn) {
+    const float in = 1.0f / sqrtf(block_sum<kEndThreads>(ss) / (float) width + eps);
+    for (int i = threadIdx.x; i < width; i += kEndThreads) {
+        const float v = x[i] * in * w[i];
+        if (act) act[i] = bk::bf16_from_f32(v);
+        if (xn) xn[i] = v;
+    }
+}
+
 __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int width) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
@@ -149,12 +159,23 @@ __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int widt
         ss += v * v;
     }
     if (!f.next_w) return;
-    const float in = 1.0f / sqrtf(block_sum<kEndThreads>(ss) / (float) width + f.eps);
+    ffn_next_input(b, f.next_w, f.eps, ss, width,
+                   f.act ? static_cast<uint16_t*>(f.act) + (size_t) r * width : nullptr,
+                   f.xn ? f.xn + (size_t) r * width : nullptr);
+}
+
+__global__ void __launch_bounds__(kEndThreads) stage_attn_input_kernel(const float* x, const float* w, float eps,
+                                                                    int width, uint16_t* act, float* xn) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const size_t row = (size_t) blockIdx.x * width;
+    const float* residual = x + row;
+    float ss = 0.f;
     for (int i = threadIdx.x; i < width; i += kEndThreads) {
-        const float v = b[i] * in * f.next_w[i];
-        if (f.act) static_cast<uint16_t*>(f.act)[(size_t) r * width + i] = bk::bf16_from_f32(v);
-        if (f.xn) f.xn[(size_t) r * width + i] = v;
+        const float v = residual[i];
+        ss += v * v;
     }
+    ffn_next_input(residual, w, eps, ss, width, act ? act + row : nullptr, xn ? xn + row : nullptr);
 }
 
 __global__ void softcap_kernel(float* __restrict__ x, int64_t n, float cap) {
@@ -267,6 +288,13 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream) {
     cudaFuncSetAttribute(ffn_end_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     bk::launch_pdl(ffn_end_kernel, dim3((unsigned) rows), dim3(kEndThreads), smem, (cudaStream_t) stream, f, width);
     check("ffn_end");
+}
+
+void stage_attn_input(const float* x, const float* w, float eps, int rows, int width, void* act, float* xn, void* stream) {
+    if (rows <= 0) return;
+    bk::launch_pdl(stage_attn_input_kernel, dim3((unsigned) rows), dim3(kEndThreads), 0, (cudaStream_t) stream,
+                   x, w, eps, width, static_cast<uint16_t*>(act), xn);
+    check("stage_attn_input");
 }
 
 void softcap(float* x, int64_t n, float cap, void* stream) {

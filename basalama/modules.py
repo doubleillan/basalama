@@ -333,6 +333,16 @@ def check_mtp_compatibility(model: dict[str, Any], module_row: dict[str, Any]) -
         return "unchecked", "드래프트/MTP GGUF 헤더를 읽지 못했습니다."
     if not head:
         return "unchecked", "GGUF 헤더 정보 부족"
+    if head.get("arch") == "qwen4exp-mtp":
+        if model.get("arch") != "qwen4exp":
+            return "incompatible", "Qwen Flash Next MTP에는 Qwen4Exp 본체가 필요합니다."
+        from .draft_reference import check_qfn_mtp
+
+        try:
+            check_qfn_mtp(p, Path(model["path"]))
+        except (OSError, KeyError, ValueError, struct.error, SystemExit) as exc:
+            return "incompatible", f"Qwen Flash Next MTP 파일 확인 실패: {exc}"
+        return "compatible", "Qwen Flash Next MTP 단독 실행용: 48레이어·토크나이저·Q2_0 형식 일치"
     dflash = head.get("dflash") or {}
     d_embd = dflash.get("embedding_length")
     b_embd = model.get("embedding_length")

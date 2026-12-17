@@ -69,7 +69,8 @@ class NativeSplitTests(TestCase):
 
     def test_probe_waiting_worker_is_not_generation(self):
         result = self.manager.check()
-        self.assertEqual(result, dict(rear_ready=True, model="Qwen test", front=[0, 2], rear=[2, 4], context=128))
+        self.assertEqual(result, dict(rear_ready=True, model="Qwen test", front=[0, 2], rear=[2, 4], context=128,
+                                      executed_layers=False, capabilities=split.split_capabilities()))
         self.make_peer.assert_called_once_with(("192.168.10.18", 19549), self.settings.key, timeout=5)
         self.peer.call.assert_called_once_with({"op": "describe"})
         self.peer.close.assert_called_once()
@@ -82,6 +83,8 @@ class NativeSplitTests(TestCase):
         result = self.manager.generate("hello", 3)
         self.assertTrue(result["executed_layers"])
         self.assertEqual(result["output_tokens"], 2)
+        self.assertEqual(result["executed_steps"], 4)
+        self.assertEqual(result["capabilities"]["decode"], "greedy")
         self.assertEqual(result["text"], "split answer")
         self.tok.decode.assert_called_once_with([6, 7])
         self.assertEqual(self.tok.encode.call_args_list[0].kwargs["plain"], [(17, 22)])

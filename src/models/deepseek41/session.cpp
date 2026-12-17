@@ -1,3 +1,4 @@
+#include "basalt/model/stage_pipe.hpp"
 // src/models/deepseek41/session.cpp - the DeepSeek-V4.1 layer loop for one token at a time.
 //
 // Per layer: Engram (on its layers), hyper-connection mixes and collapse, attention, expansion, the FFN's mixes and
@@ -23,6 +24,8 @@
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/handoff_layout.hpp"
+#include "models/deepseek41/stage_handoff.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
@@ -152,6 +155,36 @@ public:
             if (e) cudaEventDestroy(e);
         if (row_st_) cudaStreamDestroy(row_st_);
         if (stream_) cudaStreamDestroy(stream_);
+    }
+
+    int serve_network() {
+        const int lo = m_.tier_lo(0), hi = lo + m_.tier_layers(0);
+        const int cut = lo ? lo : hi;
+        const auto shape = stage_handoff::Layout::make(0, 1, m_.context(), cut);
+        if (!m_.network_stage() || split_ || drafter_ || !shape || g_.n_embd != stage_handoff::kWidth ||
+            (lo != 0 && hi != stage_handoff::kStageLayers)) return 2;
+        auto reset = [&] {
+            if (cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+            ops_->reset();
+            hist_.clear();
+            kv_valid_ = whole_from_ = 0;
+            drop_row0();
+            return true;
+        };
+        auto run = [&](int64_t pos, int32_t token, unsigned char* data, int32_t& next) {
+            std::string err;
+            network_row_ = data;
+            // step()'s own stage_token backs each position. Its failure flows to the same diagnostic below.
+            const bool ok = step(&token, 1, pos, lo != 0, lo ? &next : nullptr, nullptr, err);
+            network_row_ = nullptr;
+            if (!ok) {
+                // Drain any partially enqueued host copies before stage_pipe releases its row buffer.
+                cudaStreamSynchronize(stream_);
+                basalt::log::error("basalt deepseek41 stage", "position %lld: %s", (long long) pos, err.c_str());
+            }
+            return ok;
+        };
+        return model::stage_pipe(lo, hi, m_.context(), g_.n_vocab, shape->wire_bytes(), run, reset);
     }
 
     bool init(std::string& err) {
@@ -780,24 +813,49 @@ public:
         return std::clamp((double) (total - on_card) / (double) total, 0.0, 1.0);
     }
 
-    bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
-        std::string e;
-        bool any = false;
-        std::vector<uint8_t> pair_home;
-        std::vector<uint32_t> lookups;
+    int expert_activity_width() const override {
+        // The console's layer indices start at zero. A network-stage child
+        // uses a separate protocol and must not advertise a full model view.
+        return m_.network_stage() ? 0 : g_.n_expert;
+    }
+
+    bool expert_activity(std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
+        const int width = expert_activity_width();
+        if (width <= 0) return false;
+        std::array<core::ExpertTier*, 2> tiers{};
+        std::string err;
+        int layers = 0;
+        // Validate complete layer coverage before draining any counter.
         for (int c = 0; c < nc_; ++c) {
-            core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
-            if (t == nullptr) continue;
-            std::vector<uint8_t> c_home;
-            std::vector<uint32_t> c_look;
-            t->expert_pairs(c_home, c_look);
-            pair_home.insert(pair_home.end(), c_home.begin(), c_home.end());
-            lookups.insert(lookups.end(), c_look.begin(), c_look.end());
-            any = true;
+            const int count = m_.tier_layers(c);
+            if (count <= 0 || m_.tier_lo(c) != layers || count > g_.n_layers - layers) return false;
+            tiers[(size_t) c] = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(err) : nullptr;
+            if (!tiers[(size_t) c]) return false;
+            layers += count;
         }
-        total = (int64_t) pair_home.size();
-        core::expert_map_build(pair_home, lookups, homes, routed);   // one map over the tiers' pairs in layer order
-        return any;
+        if (layers != g_.n_layers) return false;
+        homes.clear();
+        routed.clear();
+        const auto pairs = (size_t) layers * (size_t) width;
+        homes.reserve(pairs);
+        routed.reserve(pairs);
+        std::vector<uint8_t> card_homes;
+        std::vector<uint32_t> card_routed;
+        for (int c = 0; c < nc_; ++c) {
+            tiers[(size_t) c]->expert_pairs(card_homes, card_routed);
+            homes.insert(homes.end(), card_homes.begin(), card_homes.end());
+            routed.insert(routed.end(), card_routed.begin(), card_routed.end());
+        }
+        return homes.size() == pairs && routed.size() == pairs;
+    }
+
+    bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
+        std::vector<uint8_t> pair_homes;
+        std::vector<uint32_t> pair_routes;
+        if (!expert_activity(pair_homes, pair_routes)) return false;
+        total = (int64_t) pair_homes.size();
+        core::expert_map_build(pair_homes, pair_routes, homes, routed);
+        return true;
     }
 
     std::string info_words() const override {
@@ -2193,6 +2251,7 @@ private:
     }
 
     // `T` rows at pos..; with T > 1 every row's pick lands in next[T] and the rows stay until a later call drops those past it.
+    unsigned char* network_row_ = nullptr;
     bool step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out) {
         const size_t n = (size_t) g_.n_embd;
         struct EndOnFirst {   // every entry point is served from the first card: the window ends where it began
@@ -2221,15 +2280,30 @@ private:
             dump_dir_.empty() && op_[(size_t) 0]->graph_capable() && (!split_ || op_[(size_t) head_]->graph_capable());
         fused_ = graphs;
 
-        // embeddings, each repeated into the four streams; row 0's may have been made while the drafter ran
-        const int from = take_row0(tokens[0], pos) ? 1 : 0;
-        for (int t = from; t < T; ++t) {
-            float* row = h_emb4_ + (size_t) t * kHcMult * n;
-            std::string e;
-            if (!m_.embedding_row(tokens[t], row, e)) return fail(e);
-            for (int s = 1; s < kHcMult; ++s) std::copy(row, row + n, row + (size_t) s * n);
+        const int first_layer = network_row_ ? m_.tier_lo(0) : 0;
+        const int end_layer = network_row_ ? first_layer + m_.tier_layers(0) : g_.n_layers;
+        const auto [residual, mix] = hc_handoff_bytes(1, n);
+        int from = 0;
+        if (first_layer) {
+            if (first_layer == stage_handoff::kCacheStageCut) {
+                std::string err;
+                if (!ops_->import_stage_cache(pos, {network_row_ + residual + mix, stage_handoff::Cut31Cache::kBytes},
+                                              stream_, err)) return fail(err);
+            }
+            DS_CUDA(cudaMemcpyAsync(x_, network_row_, residual, cudaMemcpyHostToDevice, stream_));
+            DS_CUDA(cudaMemcpyAsync(coef_f_[hc_handoff_mix_slot(first_layer)], network_row_ + residual,
+                                    mix, cudaMemcpyHostToDevice, stream_));
+        } else {
+            // embeddings, each repeated into the four streams; row 0's may have been made while the drafter ran
+            from = take_row0(tokens[0], pos) ? 1 : 0;
+            for (int t = from; t < T; ++t) {
+                float* row = h_emb4_ + (size_t) t * kHcMult * n;
+                std::string e;
+                if (!m_.embedding_row(tokens[t], row, e)) return fail(e);
+                for (int s = 1; s < kHcMult; ++s) std::copy(row, row + n, row + (size_t) s * n);
+            }
+            DS_CUDA(cudaMemcpyAsync(x_, h_emb4_, n * kHcMult * T * sizeof(float), cudaMemcpyHostToDevice, stream_));
         }
-        DS_CUDA(cudaMemcpyAsync(x_, h_emb4_, n * kHcMult * T * sizeof(float), cudaMemcpyHostToDevice, stream_));
         hist_.resize((size_t) pos);   // a position before the end drops the rejected rows of a window
         hist_.insert(hist_.end(), tokens, tokens + T);
         kv_valid_ = (int64_t) hist_.size();
@@ -2255,7 +2329,7 @@ private:
         const auto engram_rows = [&](size_t k) { return engram_rows_of(k, T, err); };
         const auto engram_project = [&](size_t k, int il, void* s) { return engram_project_of(il, T, s, erow_d_[k], eq8_[k], ekv_[k]); };
 
-        for (int il = 0; il < g_.n_layers; ++il) {
+        for (int il = first_layer; il < end_layer; ++il) {
             const int card_run = m_.card_of(il);   // the card current runs this layer
             if (split_ && il == xcut_) {   // the window crosses to the head card: its last tail, the rows, the taps
                 if (tail_pending) {
@@ -2303,13 +2377,13 @@ private:
             if (!graphs) {
                 if (!enqueue_head(il, pos, token, st, false)) return false;
                 if (il == 0) engram_ask(false);
-                if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
+                if (il == first_layer || (split_ && il == xcut_)) ops_->begin_token(pos, T);
                 if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err_)) return false;
                 if (!enqueue_tail(il, pos, st)) return false;
             } else {
                 if (!run_head(il, pos, token, tail_pending, T)) return false;
                 if (il == 0) engram_ask(false);
-                if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
+                if (il == first_layer || (split_ && il == xcut_)) ops_->begin_token(pos, T);
                 tail_pending = true;
                 if (drafter_ && il == feat_last_) {   // every target row of the window is in the drafter's rows: their latents are made beside it
                     // a drafter on the first card reads no cross there: card 1's taps cross here instead, behind the
@@ -2343,7 +2417,17 @@ private:
                     return false;
             }
         }
-        if (tail_pending && !run_tail(g_.n_layers - 1, pos, T)) return false;
+        if (tail_pending && !run_tail(end_layer - 1, pos, T)) return false;
+        if (network_row_ && first_layer == 0) {
+            DS_CUDA(cudaMemcpyAsync(network_row_, x_, residual, cudaMemcpyDeviceToHost, stream_));
+            DS_CUDA(cudaMemcpyAsync(network_row_ + residual, coef_f_[hc_handoff_mix_slot(end_layer)],
+                                    mix, cudaMemcpyDeviceToHost, stream_));
+            if (end_layer == stage_handoff::kCacheStageCut) {
+                std::string err;
+                if (!ops_->export_stage_cache(pos, {network_row_ + residual + mix, stage_handoff::Cut31Cache::kBytes},
+                                              stream_, err)) return fail(err);
+            }
+        }
         if (!want_out && !next && !logits_out) {
             for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
             for (int c = 0; c < nc_; ++c) DS_CUDA(core::window_sync::host_sync(stream_on(c)));
@@ -2458,9 +2542,8 @@ private:
     // Card-0 half of a split hand-off (called with card 0 current): drains card 0's stream and, when there is no
     // peer link, stages x_ and coef_f_ into pinned host memory before stage 1 reads them on card 1.
     bool hand_off_out(int R) {
-        const size_t n = (size_t) g_.n_embd;
-        const size_t xb = (size_t) R * kHcMult * n * sizeof(float), czb = (size_t) R * kHcCoef * sizeof(float);
-        const int pf = (xcut_ - 1) & 1;
+        const auto [xb, czb] = hc_handoff_bytes((size_t) R, (size_t) g_.n_embd);
+        const int pf = hc_handoff_mix_slot(xcut_);
         const CardState& o = cs_[(size_t) head_];
         if (!peer_ && cs_[0].dev != o.dev) {
             if (cudaMemcpyAsync(h_handoff_, x_, xb, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
@@ -2474,9 +2557,8 @@ private:
     // Card-1 half of a split hand-off (called with card 1 / head_ current): pulls card 0's finished rows over the
     // peer link or from pinned host staging onto card 1's own stream without touching card 0's stream.
     bool hand_off_in(int R) {
-        const size_t n = (size_t) g_.n_embd;
-        const size_t xb = (size_t) R * kHcMult * n * sizeof(float), czb = (size_t) R * kHcCoef * sizeof(float);
-        const int pf = (xcut_ - 1) & 1;
+        const auto [xb, czb] = hc_handoff_bytes((size_t) R, (size_t) g_.n_embd);
+        const int pf = hc_handoff_mix_slot(xcut_);
         const CardState& c0 = cs_[0];
         const int dst_dev = cs_[(size_t) head_].dev;
         if (peer_) {
@@ -2498,9 +2580,8 @@ private:
     bool hand_off_rows(int R) {
         if (!hand_off_out(R)) return false;
         CardState& o = cs_[(size_t) head_];
-        const size_t n = (size_t) g_.n_embd;
-        const size_t xb = (size_t) R * kHcMult * n * sizeof(float), czb = (size_t) R * kHcCoef * sizeof(float);
-        const int pf = (xcut_ - 1) & 1;
+        const auto [xb, czb] = hc_handoff_bytes((size_t) R, (size_t) g_.n_embd);
+        const int pf = hc_handoff_mix_slot(xcut_);
         if (peer_) {
             if (cudaMemcpyPeerAsync(o.x, o.dev, x_, cs_[(size_t) 0].dev, xb, o.stream) != cudaSuccess ||
                 cudaMemcpyPeerAsync(o.coef_f[pf], o.dev, coef_f_[pf], cs_[(size_t) 0].dev, czb, o.stream) != cudaSuccess)
@@ -2687,6 +2768,10 @@ private:
 };
 
 }  // namespace
+
+int serve_network_session(model::ModelSession& session) {
+    return static_cast<Session&>(session).serve_network();
+}
 
 std::unique_ptr<model::ModelSession> make_session_impl(DsModel& model, std::string& err) {
     auto s = std::make_unique<Session>(model);

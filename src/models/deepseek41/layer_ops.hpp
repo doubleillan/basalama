@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 
 namespace basalt::core {
@@ -95,6 +96,15 @@ public:
     virtual bool stage_token(int64_t pos, int n_tokens, void* stream, std::string& err) {
         (void) pos; (void) n_tokens; (void) stream; (void) err;
         return true;
+    }
+    /// Private stage cut-31 cache delta at the currently staged single position.
+    virtual bool export_stage_cache(int64_t, std::span<uint8_t>, void*, std::string& err) {
+        err = "stage cache export unavailable";
+        return false;
+    }
+    virtual bool import_stage_cache(int64_t, std::span<const uint8_t>, void*, std::string& err) {
+        err = "stage cache import unavailable";
+        return false;
     }
     /// The rows of the last window before `next_pos` join the carried state; the rest leave no trace.
     virtual void commit_window(int64_t next_pos, void* stream) { (void) next_pos; (void) stream; }

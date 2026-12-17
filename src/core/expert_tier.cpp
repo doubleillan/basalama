@@ -7,6 +7,7 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/exact_slots.hpp"
+#include "basalt/core/expert_blob_load.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 
 #include "basalt/core/load_progress.hpp"
@@ -29,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <random>
 #include <utility>
 #include <vector>
@@ -325,7 +327,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     }
 
     // the CPU side: the file view, the per-layer formats, the pool
-    if (homes_.file > 0) {
+    if (homes_.file > 0 && !s_.expert_spans) {
         std::optional<platform::MappedFile> mf = platform::MappedFile::open_ro(s_.path, &err);
         if (!mf) return false;
         file_ = std::move(*mf);
@@ -385,8 +387,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
 
     if (!load_ram(reads, err)) return false;
-    if (homes_.file > 0 && cover_ > 0) {
-        if (!reads_.open(s_.path, s_.fd, err)) return false;
+    if (homes_.file > 0 && (cover_ > 0 || s_.expert_spans)) {
+        if (s_.expert_spans ? !reads_.open_spans(err) : !reads_.open(s_.path, s_.fd, err)) return false;
         uses_.assign((size_t) n_layers_ * n_expert_, 0);
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
@@ -764,24 +766,40 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     }
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
-    const int experts_file = (s_.range.path.rfind("basalt-ram:", 0) == 0)
-                                 ? plan.file(s_.range.path)
-                                 : plan.file_fd(s_.fd);
+    const int experts_file = s_.expert_spans ? -1 :
+        (s_.range.path.rfind("basalt-ram:", 0) == 0 ? plan.file(s_.range.path) : plan.file_fd(s_.fd));
     int main_device = 0;
     if (cudaGetDevice(&main_device) != cudaSuccess) main_device = 0;
     for (int l = 0; l < n_layers_; ++l) {
         for (int e = 0; e < n_expert_; ++e) {
             const size_t idx = (size_t) l * n_expert_ + (size_t) e;
+            const bool in_ram = ram_idx_[idx] >= 0, on_device = !device_home.empty() && device_home[idx] >= 0;
+            if (!in_ram && !on_device) continue;
             core::LoadItem it;
             it.file = experts_file;
-            it.off = blob_off_at(l, e);
             it.bytes = blob_bytes_at(l, e);
-            if (ram_idx_[idx] >= 0) {
-                it.host = ram_ptr(l, e);
+            ExpertBlobRead spans;
+            if (s_.expert_spans) {
+                if (!s_.expert_spans(l, e, spans) || !spans.valid(it.bytes)) {
+                    err = s_.name + ": invalid startup expert source at layer " + std::to_string(l) +
+                          ", expert " + std::to_string(e);
+                    return false;
+                }
+            } else it.off = blob_off_at(l, e);
+            const auto add = [&] {
+                if (s_.expert_spans) return core::queue_expert_blob_load(plan, spans, it);
                 plan.add(it);
+                return true;
+            };
+            if (in_ram) {
+                it.host = ram_ptr(l, e);
+                if (!add()) {
+                    err = s_.name + ": invalid startup RAM expert destination";
+                    return false;
+                }
                 it.host = nullptr;
             }
-            if (!device_home.empty() && device_home[idx] >= 0) {
+            if (on_device) {
                 const int32_t home = device_home[idx];
                 if (res_[idx] >= 0) {
                     it.dev = const_cast<uint8_t*>(slot_ptr(home));
@@ -790,7 +808,10 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     it.dev = peer_for(l)->slot_ptr(home);
                     it.device = peer_for(l)->device();
                 }
-                plan.add(it);
+                if (!add()) {
+                    err = s_.name + ": invalid startup GPU expert destination";
+                    return false;
+                }
             }
         }
     }
@@ -977,7 +998,7 @@ bool ExpertTier::land_ram(std::string& err) {
         }
     }
     // what the load left in the page cache goes
-    if (s_.range.path.rfind("basalt-ram:", 0) != 0)
+    if (!s_.expert_spans && s_.range.path.rfind("basalt-ram:", 0) != 0)
         platform::advise_dontneed(s_.fd, s_.range.offset, s_.range.size());
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ram_t0_).count();
     uint64_t loaded_bytes = 0;
@@ -1151,7 +1172,7 @@ void ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
 const uint8_t* ExpertTier::blob_of(int layer, int e) const {
     const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
     if (r >= 0) return ram_ptr(layer, e);
-    return file_.data() + blob_off_at(layer, e);
+    return s_.expert_spans ? nullptr : file_.data() + blob_off_at(layer, e);
 }
 
 const uint8_t* ExpertTier::slot_ptr(int32_t slot) const {
@@ -1254,10 +1275,33 @@ void ExpertTier::begin_token(int n_tokens) {
 void ExpertTier::forget_use() { std::fill(looks_.begin(), looks_.end(), (uint16_t) 0); }
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
+    if (s_.expert_spans) {
+        if (expert_spans_failed_) {
+            err = s_.name + ": fragmented expert source needs a session reload after a short read";
+            return false;
+        }
+        if (layer < 0 || layer >= n_layers_ || k < 0 || k > kMaxK || (k > 0 && !ids)) {
+            err = s_.name + ": invalid fragmented expert lookup bounds";
+            return false;
+        }
+        // Refuse malformed IDs before handing a batch to the worker.
+        for (int i = 0; i < k; ++i) {
+            if ((ids[i] < 0 || ids[i] >= n_expert_) && !(ids[i] == -1 && route_tail_skip_ > 0)) {
+                err = s_.name + ": router returned a bad expert id";
+                return false;
+            }
+        }
+        if (!await_reads(err)) return false;
+    }
     land(layer);
     const uint64_t now = ++tick_;
     lk.k = k;
-    if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    if (s_.expert_spans) {
+        lk.cold_blobs.reset();
+        std::fill_n(lk.reading, k, false);
+        std::fill_n(lk.host, k, nullptr);
+        if (reads_.is_open() && !read_span_misses(layer, ids, k, lk, err)) return false;
+    } else if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, err)) return false;
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
         lk.experts[i] = e;
@@ -1288,7 +1332,11 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             ++peer_hits_;
         } else {
             lk.dev[i] = nullptr;
-            lk.host[i] = blob_of(layer, e);
+            if (!s_.expert_spans || !lk.reading[i]) lk.host[i] = blob_of(layer, e);
+            if (s_.expert_spans && !lk.host[i]) {
+                err = s_.name + ": fragmented expert has no host bytes";
+                return false;
+            }
             lk.again[i] = s_.admit_uses > 0 ? core::policy::count_use(uses_[idx], s_.admit_uses)
                                             : core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
             ++(pinned(layer, e) && !lk.reading[i] ? ram_hits_ : file_hits_);
@@ -2529,7 +2577,91 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     return true;
 }
 
-bool ExpertTier::await_reads(std::string& err) { return reads_.wait(err); }
+bool ExpertTier::read_span_misses(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
+    const size_t base = (size_t) layer * n_expert_;
+    const uint64_t slot_bytes = s_.layers[(size_t) layer].blob_bytes;
+    // Without an evictable RAM place, only this call's CPU rows hold the blob. Avoid allocating a giant cold cache
+    // for a single wide verification window, and fail before publishing any pointer if it would exceed that budget.
+    constexpr uint64_t cold_limit = 256ull << 20;
+    uint64_t cold_bytes = 0;
+    int n_read = 0;
+    try {
+        auto first = ram_idx_.begin() + base;
+        std::vector<int32_t> places(first, first + n_expert_);
+        std::vector<size_t> ram_targets;
+        std::vector<FileReads::Blob> batch;
+        for (int i = 0; i < k; ++i) {
+            const int e = ids[i];
+            if (e < 0 || res_[base + e] >= 0 || pinned(layer, e) ||
+                (!peers_.empty() && peer_for(layer)->slot_ptr(layer, e))) continue;
+            for (int j = 0; j < i; ++j) {
+                if (lk.reading[j] && ids[j] == e) {
+                    lk.host[i] = lk.host[j];
+                    lk.reading[i] = true;
+                    break;
+                }
+            }
+            if (lk.reading[i]) continue;
+            ExpertBlobRead read;
+            const uint64_t bytes = blob_bytes_at(layer, e);
+            if (bytes > SIZE_MAX || bytes > slot_bytes || !s_.expert_spans(layer, e, read) || !read.valid(bytes)) {
+                err = s_.name + ": invalid expert source span at layer " + std::to_string(layer) +
+                      ", expert " + std::to_string(e);
+                return false;
+            }
+            uint8_t* into = nullptr;
+            const int victim = cover_ > 0 ? core::policy::pick_victim(places.data(), &stamp_[base], n_expert_, ids, k) : -1;
+            if (victim >= 0) {
+                places[(size_t) e] = places[(size_t) victim];
+                places[(size_t) victim] = -1;
+                into = ram_[(size_t) layer] + (size_t) places[(size_t) e] * (size_t) slot_bytes;
+                ram_targets.push_back(base + (size_t) e);
+            } else {
+                if (bytes > cold_limit - cold_bytes) {
+                    err = s_.name + ": fragmented expert lookup needs over 256 MiB of cold staging; reduce the decode window";
+                    return false;
+                }
+                if (!lk.cold_blobs) lk.cold_blobs = std::make_shared<ColdBlobStorage>();
+                lk.cold_blobs->push_back(std::make_unique_for_overwrite<uint8_t[]>((size_t) bytes));
+                into = lk.cold_blobs->back().get();
+                cold_bytes += bytes;
+            }
+            if (!FileReads::append_spans(read, into, (size_t) bytes, batch)) {
+                err = s_.name + ": cannot queue an expert source span";
+                return false;
+            }
+            lk.host[i] = into;
+            lk.reading[i] = true;
+            ++n_read;
+        }
+        if (batch.empty()) return true;
+        // The worker sees only owned byte destinations. Keep cold buffers alive even if the caller exits before wait().
+        cold_inflight_ = lk.cold_blobs;
+        reads_.start(batch);
+        std::copy(places.begin(), places.end(), first);  // publish only a fully validated read plan
+        span_inflight_ram_ = std::move(ram_targets);
+    } catch (const std::bad_alloc&) {
+        cold_inflight_.reset();
+        err = s_.name + ": cannot allocate fragmented expert staging";
+        return false;
+    }
+    read_ += n_read;
+    return true;
+}
+
+bool ExpertTier::await_reads(std::string& err) {
+    const bool ok = reads_.wait(err);
+    if (s_.expert_spans) {
+        if (!ok) {
+            // A slot may hold only part of an expert. Nothing may treat it as a resident hit again.
+            for (size_t index : span_inflight_ram_) ram_idx_[index] = -1;
+            expert_spans_failed_ = true;
+        }
+        span_inflight_ram_.clear();
+        cold_inflight_.reset();
+    }
+    return ok;
+}
 
 uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
     uint64_t closed = 0;

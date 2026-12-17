@@ -46,7 +46,54 @@ Flow Request::decode_loop(B& b) {
     bool armed = false;
     basalt::core::WindowParts wp0{}, wp1{};
     WindowRecord rec;
+    const bool pristine_solo =
+        (req_capture_exact || req_live_input) && runtime_.live_control.active() && runtime_.o.batch == 0 &&
+        runtime_.o.spec == 1 && b.max_window() == 1 && !respelled &&
+        !geni && slot_b == -1 && ppl == nullptr && req_grammar_text.empty() && !script_guard.on && !req_bias_present &&
+        runtime_.o.script_filter == basalt::program::CommonOptions::ScriptFilter::off &&
+        req_sp.temperature == 0.0f && req_sp.think_temperature < 0.0f &&
+        req_sp.top_p == 1.0f && req_sp.top_k == 0 && req_sp.min_p == 0.0f &&
+        req_sp.penalty_last_n == 0 && req_sp.tfs_z == 0.0f && req_sp.typical_p == 0.0f &&
+        req_sp.top_a == 0.0f && req_sp.xtc_prob == 0.0f && req_sp.dyna_low == req_sp.dyna_high &&
+        req_sp.smooth_factor == 0.0f;
+    const bool exact_candidate = req_capture_exact && pristine_solo;
+    const bool live_input_candidate = req_live_input && pristine_solo && !runtime_.exact_resume && req_logprobs < 0;
+    struct InputScope {
+        LiveControl& control;
+        uint64_t job;
+        bool opened = false;
+        std::optional<LiveInputTape> tape;
+        ~InputScope() {
+            if (!opened) return;
+            if (tape) emit_live_input(job, tape->id(), "interrupted", tape->tally(), tape->size(), "request_ended");
+            if (const auto queued = control.close_input(job))
+                emit_live_input(job, queued->edit, "rejected", 0, queued->ids.size(), "request_ended");
+            std::printf("CONTROL_INPUT_CLOSED %llu\n", (unsigned long long) job);
+            std::fflush(stdout);
+        }
+    } input{runtime_.live_control, runtime_.live_control.id()};
     while (!cancelled && produced_n < max_new && !batch_first) {   // (a batch slot's first token comes from the batch window)
+        if (live_input_candidate && !input.opened && !first_window && produced_n > 0 &&
+            runtime_.live_control.open_input(input.job)) {
+            input.opened = true;
+            std::printf("CONTROL_INPUT_READY %llu\n", (unsigned long long) input.job);
+            std::fflush(stdout);
+        }
+        // Acknowledge pause only here, between two committed verify windows.
+        // No new decode window starts while waiting, and STOP/EOF still win.
+        if (runtime_.live_control.active() && !runtime_.wait_live_decode(produced_n)) { finish = "cancel"; break; }
+        if (input.opened && !input.tape) {
+            auto edit = runtime_.live_control.take_input(input.job);
+            if (edit) {
+                const int64_t room = runtime_.o.max_context - p - (max_new - produced_n) - 8;
+                if (room < (int64_t) edit->ids.size()) {
+                    runtime_.live_control.finish_input(input.job, edit->edit);
+                    emit_live_input(input.job, edit->edit, "rejected", 0, edit->ids.size(), "context");
+                } else input.tape.emplace(std::move(*edit));
+            }
+        }
+        if (input.tape && !runtime_.live_control.input_boundary(input.job, input.tape->id())) continue;
+        const auto forced_next = input.tape ? input.tape->next_head() : std::nullopt;
         Host::mark(-1);
         rec = WindowRecord{};   // this window's record, filled at its end
         int T = 1;
@@ -60,6 +107,10 @@ Flow Request::decode_loop(B& b) {
         bool from_sfx = false;
         int sfx_match = 0;
         if constexpr (kSpec) b.lookup_window(T, from_sfx, sfx_match);
+        if (input.tape && T != 1) {
+            std::puts("ERR literal input requires a one-row decode window");
+            return Flow::error;
+        }
         const bool timed_round = !first_window;
         const bool first_win = first_window;   // the gap warning's exclusion: the first window of this request (it is cleared below)
         const Clock::time_point round0 = Clock::now();
@@ -129,6 +180,10 @@ Flow Request::decode_loop(B& b) {
             std::printf("ERR %s\n", b.window_error());
             return b.window_refused() ? Flow::next : Flow::error;   // refused: the session holds what it held, the engine serves on
         }
+        // Commit this window's input as normal. Only the *next* head is
+        // replaced by literal user data. There is no resampling, output-token
+        // count, or emission for an inserted ID.
+        if (forced_next) outv.front() = *forced_next;
         int a = 0;
         if (e0 > 0) {
             for (int i = 0; i < e0; ++i) outv[(size_t) i] = window[(size_t) i + 1];
@@ -248,8 +303,12 @@ Flow Request::decode_loop(B& b) {
         // last pick, and that pick is the next token, as at any window's end
         const ReplyRows rr = reply_rows(outv.data(), e0, emit_a, produced_n, max_new, eos_ids, ppl != nullptr);
         const int keep = grammar_dead ? std::max(e0 + 1, rr.keep) : rr.keep;
+        if (input.tape && keep != 1) {
+            std::puts("ERR literal input requires one committed decode row");
+            return Flow::error;
+        }
         // the draft launches first; the commit, the adaptive round and the output go in its shadow
-        const bool will_draft = !grammar_dead && !rr.ends && produced_n + rr.emit < max_new;
+        const bool will_draft = !forced_next && !grammar_dead && !rr.ends && produced_n + rr.emit < max_new;
         if constexpr (kSpec) b.note_draft_probs(from_sfx, n_neural);
         b.stamp_before_commit();
         if (!hold && !b.commit(keep, runtime_.err, 2)) {
@@ -272,9 +331,10 @@ Flow Request::decode_loop(B& b) {
             if (!hold) tier.after_commit();
             Host::mark(-1);
             const basalt::core::trace::Scope es(basalt::core::trace::Site::emit, &emit_ms_w);
-            for (int i = e0; i <= emit_a && produced_n < max_new && !eos; ++i) {
+            for (int i = e0; !forced_next && i <= emit_a && produced_n < max_new && !eos; ++i) {
                 if (req_logprobs >= 0 && ppl == nullptr) std::printf("P%s\n", lp_fields[(size_t) i].c_str());
                 std::printf("T %d\n", (int) outv[(size_t) i]);
+                if (exact_candidate) exact_emitted.push_back(outv[(size_t) i]);
                 basalt::core::progress_beat();
                 ++produced_n;
                 b.on_token(outv[(size_t) i]);
@@ -332,6 +392,23 @@ Flow Request::decode_loop(B& b) {
         if (!drafted) {
             std::printf("ERR %s\n", runtime_.err.c_str());
             return Flow::error;
+        }
+        if (input.tape) {
+            if (!input.tape->committed_head(x)) {
+                std::puts("ERR literal input did not match the committed decode head");
+                return Flow::error;
+            }
+            if (forced_next) {
+                live_input_mutated = true;
+                input.tape->chose_next();
+                b.on_token(*forced_next);
+            }
+            if (input.tape->done()) {
+                const auto edit_id = input.tape->id();
+                runtime_.live_control.finish_input(input.job, edit_id);
+                emit_live_input(input.job, edit_id, "applied", input.tape->tally(), input.tape->size(), "committed");
+                input.tape.reset();
+            }
         }
         Host::mark(-1);
         if constexpr (kSpec) {

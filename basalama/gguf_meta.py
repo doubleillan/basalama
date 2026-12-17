@@ -7,6 +7,8 @@ import struct
 from pathlib import Path
 from typing import Any, Optional
 
+HEADER_SCHEMA = 2  # Explicit DeepSeek stage metadata was absent in schema 1.
+
 # Standard GGML tensor type IDs relevant to model/module inspection
 GGML_TYPES = {
     0: "F32",
@@ -165,13 +167,24 @@ def read_gguf_header(path: str | Path) -> Optional[dict[str, Any]]:
         if n_tensors or experts == 0
         else "unknown"
     )
+    stage = None
+    if "illama.stage.lo" in meta and "illama.stage.hi" in meta:
+        stage = [meta["illama.stage.lo"], meta["illama.stage.hi"]]
+    first_key, last_key = "basalama.stage.first_layer", "basalama.stage.last_layer"
+    if arch == "deepseek41" and (first_key in meta or last_key in meta):
+        first, last = meta.get(first_key), meta.get(last_key)
+        count = meta.get("deepseek41.block_count")
+        if (type(first) is not int or type(last) is not int or not 0 <= first <= last or
+                (type(count) is int and last >= count)):
+            raise struct.error("invalid declared DeepSeek stage bounds")
+        stage = [first, last + 1]  # Basalama GGUF metadata stores the last layer inclusively.
     ple_width = meta.get(f"{arch}.embedding_length_per_layer_input") if arch else None
     ple_layers = meta.get(f"{arch}.ple.layers") if arch else None
     ple_head_sizes = meta.get(f"{arch}.ple.head_vocab_sizes") if arch else None
     ple_head_offsets = meta.get(f"{arch}.ple.head_offsets") if arch else None
 
     return {
-        "schema": 1,
+        "schema": HEADER_SCHEMA,
         "version": version,
         "n_tensors": n_tensors,
         "data_start": data_start,
@@ -186,7 +199,7 @@ def read_gguf_header(path: str | Path) -> Optional[dict[str, Any]]:
         "embedding_length": meta.get(f"{arch}.embedding_length") if arch else None,
         "context_length": meta.get(f"{arch}.context_length") if arch else None,
         "mtp": meta.get(f"{arch}.nextn_predict_layers", 0) if arch else 0,
-        "stage": [meta["illama.stage.lo"], meta["illama.stage.hi"]] if "illama.stage.lo" in meta and "illama.stage.hi" in meta else None,
+        "stage": stage,
         "engram_embedded": engram_embedded,
         "ple_tensor": engram_tensor,
         "ple": {

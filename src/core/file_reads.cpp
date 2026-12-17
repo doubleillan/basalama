@@ -46,6 +46,15 @@ bool FileReads::open(const std::string& path, int fd, std::string& err) {
     } else {
         basalt::log::warn("basalt", "file experts read through the file cache: %s", why.c_str());
     }
+    return start_worker(err);
+}
+
+bool FileReads::open_spans(std::string& err) {
+    multi_file_ = true;
+    return start_worker(err);
+}
+
+bool FileReads::start_worker(std::string& err) {
     try {
         thread_ = std::thread([this] { run(); });
     } catch (const std::exception& e) {
@@ -73,7 +82,7 @@ bool FileReads::wait(std::string& err) {
     started_ = false;
     if (ok_) return true;
     ok_ = true;
-    err = "cannot read an expert from the pack";
+    err = multi_file_ ? "cannot read an expert's source spans" : "cannot read an expert from the pack";
     return false;
 }
 
@@ -94,7 +103,10 @@ void FileReads::run() {
 
 bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
     bool ok = true;
-    for (const Blob& b : blobs) ok = platform::pread_all(fd_, b.dst, b.bytes, b.off) && ok;
+    for (const Blob& b : blobs) {
+        const int fd = multi_file_ ? b.source_fd : fd_;
+        ok = platform::pread_all(fd, b.dst, b.bytes, b.off) && ok;
+    }
     return ok;
 }
 

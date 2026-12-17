@@ -12,6 +12,7 @@
 
 #include "basalt/artifact/dequant.hpp"
 #include "models/deepseek41/engram_rows.hpp"
+#include "models/deepseek41/handoff_layout.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -540,11 +541,10 @@ private:
     // device-to-device copy behind card 0's stream, or through pinned staging when neither works. Card 0's part is
     // whole before the copy starts; the chunk syncs both streams at its end, so the staging is free again next chunk.
     bool hand_off(int T, float*& pre_prev) {
-        const size_t n = (size_t) g_.n_embd;
-        const size_t xb = (size_t) T * kHcMult * n * sizeof(float), czb = (size_t) T * kHcCoef * sizeof(float);
+        const auto [xb, czb] = hc_handoff_bytes((size_t) T, (size_t) g_.n_embd);
         Card& a = cd_[0];
         Card& b = cd_[1];
-        const int pf = (xcut_ - 1) & 1;   // the parity of the layer whose FFN mix card 0 last wrote
+        const int pf = hc_handoff_mix_slot(xcut_);   // the parity of the layer whose FFN mix card 0 last wrote
         float* const ca = a.coef_f[pf];
         float* const cb = b.coef_f[pf];
         if (peer_ || dev_[0] == dev_[1]) {

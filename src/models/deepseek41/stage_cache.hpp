@@ -1,0 +1,63 @@
+// Exact cut-31 per-token replica tail validation, before a byte is uploaded to CUDA.
+#pragma once
+
+#include "models/deepseek41/context_policy.hpp"
+#include "models/deepseek41/stage_handoff.hpp"
+
+namespace basalt::models::deepseek41::stage_cache {
+using Tail = stage_handoff::Cut31Cache;
+static_assert(Tail::kSelectedCount == kTopK && Tail::kCandidateCount == kMaxCandBlocks);
+static_assert(Tail::kIndexKeyOffset - Tail::kLatentOffset == comp_row_bytes(CacheFormat::Fp16));
+static_assert(Tail::kSelectedOffset - Tail::kIndexKeyOffset == idx_row_bytes(CacheFormat::Fp16));
+static_assert(ctxp::kReplicaCut == stage_handoff::kCacheStageCut);
+
+// After reset, no row from the old sequence is logically valid. stage_positions sets
+// each reader's visible limit to pos + 1; each row 0..pos must have been replaced first.
+class ReplicaCursor {
+public:
+    bool ready(int64_t pos) const { return 0 <= pos && pos < stage_handoff::kMaxContext && pos == next_; }
+    bool commit(int64_t pos) {
+        if (!ready(pos)) return false;
+        ++next_;
+        return true;
+    }
+    void reset() { next_ = 0; }
+private:
+    int64_t next_ = 0;
+};
+
+inline int32_t word(std::span<const uint8_t> tail, size_t off) {
+    int32_t v;
+    std::memcpy(&v, tail.data() + off, sizeof(v));
+    return v;
+}
+
+inline bool valid(std::span<const uint8_t> tail, int64_t pos) {
+    if (tail.size() != Tail::kBytes || pos < 0 || pos >= stage_handoff::kMaxContext) return false;
+    constexpr int block = IndexerArgs{}.block_size;
+    const int64_t blocks = (pos + block) / block;   // positions 0..pos, ratio 1
+    const int32_t count = word(tail, Tail::kCandidateCountOffset);
+    if (count < 0 || count > Tail::kCandidateCount || count > blocks) return false;
+
+    // sparse_mqa reads all selected slots (-1 is padding); the level-2 indexer
+    // uses the candidate count as a limit. Both kernel outputs are ascending IDs.
+    int32_t prev = -1;
+    bool padded = false;
+    for (int j = 0; j < Tail::kSelectedCount; ++j) {
+        const auto id = word(tail, Tail::kSelectedOffset + size_t(j) * sizeof(int32_t));
+        if (id == -1) padded = true;
+        else if (padded || id <= prev || id > pos) return false;
+        else prev = id;
+    }
+    prev = -1;
+    for (int j = 0; j < Tail::kCandidateCount; ++j) {
+        const auto id = word(tail, Tail::kCandidateIdsOffset + size_t(j) * sizeof(int32_t));
+        if (j >= count) {
+            if (id != -1) return false;
+        } else if (id <= prev || id >= blocks) return false;
+        else prev = id;
+    }
+    return true;
+}
+
+}  // namespace basalt::models::deepseek41::stage_cache

@@ -4,6 +4,7 @@
 #include "serve.hpp"
 
 #include "basalt_version.h"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
@@ -13,6 +14,7 @@
 #include "basalt/program/grammar/tool_form.hpp"
 #include "basalt/program/model_registry.hpp"
 #include "basalt/program/options.hpp"
+#include "models/deepseek41/stage_metadata.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -152,15 +154,22 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     CommonOptions& o = *out;
     if (adapter != nullptr) {
         if (o.gpu_plan) o.plan_spec = adapter->planned_spec(o);
-        pack_tokens(*adapter, o);
-        // nothing would end a reply
-        if (o.eos_ids.empty() && o.generates && !o.gpu_plan && (o.serve || (o.max_new > 0 && o.stop_eos))) {
-            basalt::log::error("basalt", "this pack names no end-of-text token: give --eos-ids");
-            return 2;
-        }
         basalt::core::ModelFile file;
         std::string ferr;
         const bool file_ok = !o.model.empty() && file.open(o.model, ferr) && file.load_meta(ferr);
+        // The DeepSeek private worker advances one token per command. Its coordinator owns tokenization and EOS,
+        // so its stage-only manifest intentionally has no vocabulary. Keep the normal serving check unchanged.
+        const bool private_stage = o.arch == "deepseek41" && o.serve && file_ok &&
+            models::deepseek41::stage_meta::private_manifest(file, core::exp_flag("network-stage", 0),
+                                                            core::exp_flag("network-cut", 0));
+        if (!private_stage) {
+            pack_tokens(*adapter, o);
+            // nothing would end a reply
+            if (o.eos_ids.empty() && o.generates && !o.gpu_plan && (o.serve || (o.max_new > 0 && o.stop_eos))) {
+                basalt::log::error("basalt", "this pack names no end-of-text token: give --eos-ids");
+                return 2;
+            }
+        }
         basalt::program::grammar::set_tool_form(file_ok ? adapter->tool_form(file) : adapter->tool_form());
         basalt::program::grammar::set_reply_form(file_ok ? adapter->reply_form(file) : adapter->reply_form());
     }

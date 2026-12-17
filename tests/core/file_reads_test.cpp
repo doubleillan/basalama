@@ -1,4 +1,5 @@
 // tests/core/file_reads_test.cpp - FileReads lands every blob byte for byte, whatever its alignment (no GPU).
+#include "basalt/core/expert_blob_load.hpp"
 #include "basalt/core/file_reads.hpp"
 
 #include "basalt/platform/file.hpp"
@@ -6,6 +7,8 @@
 
 #include <cstdio>
 #include <cstring>
+#include <array>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -24,6 +27,57 @@ static int g_fail = 0;
     } while (0)
 
 using basalt::core::FileReads;
+
+void test_expert_spans(int fd, int afd, const std::vector<uint8_t>& data, const std::vector<uint8_t>& adata) {
+    using namespace basalt::core;
+    constexpr size_t total = 13 + 27 + 17;
+    ExpertBlobRead read{{{{fd, 11, 13}, {afd, 7007, 27}, {fd, data.size() - 17, 17}}}, 3, total};
+    std::array<uint8_t, total> expected{}, startup{}, decode{}, sync{};
+    std::memcpy(expected.data(), data.data() + 11, 13);
+    std::memcpy(expected.data() + 13, adata.data() + 7007, 27);
+    std::memcpy(expected.data() + 40, data.data() + data.size() - 17, 17);
+    // Keep the CPU test independent of the device loader: record its exact production enqueue operation and place
+    // those LoadItems directly with positional reads. The async half uses FileReads' actual worker and descriptors.
+    struct StartPlan {
+        std::vector<LoadItem> items;
+        int file_fd(int descriptor) const { return descriptor; }
+        void add(LoadItem item) { items.push_back(item); }
+    } plan;
+    LoadItem target;
+    target.host = startup.data();
+    target.bytes = startup.size();
+    CHECK(queue_expert_blob_load(plan, read, target));
+    CHECK(plan.items.size() == 3);
+    uint64_t placed = 0;
+    for (const auto& item : plan.items) {
+        CHECK(item.count == LoadItem::kOut);
+        placed += item.bytes;
+        CHECK(basalt::platform::pread_all(item.file, item.host, item.bytes, item.off));
+    }
+    CHECK(placed == total && startup == expected);
+    CHECK(read.into(sync.data(), sync.size()) && sync == expected);
+    std::vector<FileReads::Blob> batch;
+    CHECK(FileReads::append_spans(read, decode.data(), decode.size(), batch));
+    auto corrupt = read;
+    corrupt.spans[2].offset = std::numeric_limits<uint64_t>::max();
+    CHECK(!queue_expert_blob_load(plan, corrupt, target) && plan.items.size() == 3);
+    CHECK(!FileReads::append_spans(corrupt, decode.data(), decode.size(), batch) && batch.size() == 3);
+    CHECK(!FileReads::append_spans(read, decode.data(), decode.size() - 1, batch) && batch.size() == 3);
+    FileReads worker;
+    std::string err;
+    const bool opened = worker.open_spans(err);
+    CHECK(opened);
+    if (!opened) return;
+    CHECK(!worker.unbuffered());
+    worker.start(batch);
+    CHECK(worker.wait(err) && decode == startup);
+    auto short_read = batch;
+    short_read[2].off += 1;
+    worker.start(short_read);
+    CHECK(!worker.wait(err));
+    worker.start(batch);
+    CHECK(worker.wait(err) && decode == expected);
+}
 
 int main() {
     const std::string path = std::string(BASALT_TEST_TMPDIR) + "/file_reads_test.bin";
@@ -107,6 +161,8 @@ int main() {
     // an empty batch completes at once
     areads.start({});
     CHECK(areads.wait(err));
+
+    test_expert_spans(fd, afd, data, adata);
 
     basalt::platform::close_fd(afd);
     std::remove(apath.c_str());

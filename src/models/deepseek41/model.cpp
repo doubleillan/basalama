@@ -1,3 +1,7 @@
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <type_traits>
 // src/models/deepseek41/model.cpp - loads a DeepSeek-V4.1 pack onto the GPU.
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -9,6 +13,8 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/model.hpp"
+#include "models/deepseek41/expert_blob_io.hpp"
+#include "models/deepseek41/gguf_expert_stream.hpp"
 
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
@@ -23,6 +29,9 @@
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/session.hpp"
+#include "models/deepseek41/stage_device_reader.hpp"
+#include "models/deepseek41/stage_handoff.hpp"
+#include "models/deepseek41/stage_metadata.hpp"
 
 #include <cuda_runtime.h>
 
@@ -115,6 +124,8 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
 
 }  // namespace
 
+DsModel::DsModel() = default;
+
 DsModel::~DsModel() {
     for (auto& [name, t] : dev_) {
         if (!t.ptr) continue;
@@ -123,6 +134,104 @@ DsModel::~DsModel() {
     }
     if (embd_fd_ >= 0) platform::close_fd(embd_fd_);
     if (experts_fd_ >= 0) platform::close_fd(experts_fd_);
+}
+
+bool DsModel::plan_stage_weights(const GgufModel& file, StageEnd role, int cut, std::string_view descriptor, Geometry geometry,
+                                 int device, core::LoadPlan& reads, std::string& err) {
+    constexpr int layers = stage_handoff::kStageLayers;
+    if (cut != stage_handoff::kStageCut && cut != stage_handoff::kCacheStageCut) {
+        err = "deepseek41: unsupported stage cut";
+        return false;
+    }
+    const int lo = role == StageEnd::Front ? 0 : cut;
+    const int hi = role == StageEnd::Front ? cut : layers;
+    if (geometry.n_layers != layers || geometry.n_embd != stage_handoff::kWidth ||
+        geometry.n_expert != 384 || geometry.n_ff_exp != 2304 ||
+        geometry.compress_ratio.size() != layers || geometry.clamp_exp.size() != layers ||
+        geometry.clamp_shexp.size() != layers) {
+        err = "deepseek41: incompatible stage geometry";
+        return false;
+    }
+    const auto ratios = stage_meta::compression_ratios(file.meta().get("deepseek41.attention.compress_ratios"));
+    if (!ratios || *ratios != geometry.compress_ratio) {
+        err = "deepseek41: compressed attention topology differs from the supported model";
+        return false;
+    }
+    auto cache = ctxp::plan_stage_caches(geometry.compress_ratio, lo, hi, cut == stage_handoff::kCacheStageCut);
+    if (!cache) {
+        err = "deepseek41: stage requires a nonlocal compressed cache or index";
+        return false;
+    }
+    auto dense = StageDeviceReader::bind(file, role, descriptor, err, cut);
+    if (!dense) return false;
+    auto raw = GgufExpertStream::open(file, lo, hi, err);
+    if (!raw) return false;
+    if (!raw->matches_model(layers, geometry.n_embd, geometry.n_ff_exp, geometry.n_expert)) {
+        err = "deepseek41: stage expert geometry differs from the local plan";
+        return false;
+    }
+    std::vector<ExpertLayer> experts(layers);
+    for (int il = lo; il < hi; ++il) {
+        ExpertLayer& e = experts[(size_t) il];
+        if (!raw->layer_format(il, e.gu_type, e.d_type, e.blob_bytes) ||
+            !kernels::native_expert_supported(e.gu_type, e.d_type, geometry.n_embd, geometry.n_ff_exp) ||
+            e.blob_bytes != kernels::native_expert_layout(e.gu_type, e.d_type, geometry.n_embd, geometry.n_ff_exp).bytes) {
+            err = "deepseek41: unsupported stage expert layout at layer " + std::to_string(il);
+            return false;
+        }
+    }
+    if (!plan_stage_dense(std::move(dense), device, reads, err)) return false;
+    path_ = file.shard(0).path();
+    pack_.geo = std::move(geometry);
+    pack_.experts = std::move(experts);
+    pack_.raw_experts = std::move(raw);
+    stage_kv_ratios_ = std::move(cache->ratios);
+    stage_cache_replica_ = cache->replica;
+    tier_lo_ = {lo, 0};
+    tier_n_ = {hi - lo, 0};
+    gpus_.mode = program::GpuMode::One;
+    gpus_.cards.push_back({});
+    gpus_.cards.back().device = device;
+    return true;
+}
+
+bool DsModel::plan_stage_dense(std::unique_ptr<StageDeviceReader> source, int device,
+                               core::LoadPlan& reads, std::string& err) {
+    err.clear();
+    if (!source || device < 0 || !dev_.empty() || embd_fd_ >= 0 || stage_dense_source_) {
+        err = "deepseek41 stage dense plan requires a bound source and an unused model";
+        return false;
+    }
+    core::OnDevice here(device);
+    int current = -1;
+    if (cudaGetDevice(&current) != cudaSuccess || current != device) {
+        err = "deepseek41: could not select the stage device";
+        return false;
+    }
+    struct PendingDense {
+        std::map<std::string, DevTensor> tensors;
+        ~PendingDense() {
+            for (auto& pair : tensors) if (pair.second.ptr) cudaFree(pair.second.ptr);
+        }
+    } pending;
+    core::LoadPlan stage_reads;
+    for (const auto& [name, tensor] : source->device_tensors()) {
+        DevTensor& dest = pending.tensors[name];
+        dest.type = (int) tensor.device_type;
+        dest.bytes = tensor.device_bytes;
+        dest.shape = tensor.shape;
+        dest.device = device;
+        if (cudaMalloc(&dest.ptr, dest.bytes) != cudaSuccess) {
+            err = "deepseek41: out of device memory loading stage tensor " + name;
+            return false;
+        }
+        if (!source->enqueue_device(name, dest.ptr, dest.bytes, device, stage_reads, err)) return false;
+    }
+    reads.append(stage_reads);
+    dev_.swap(pending.tensors);
+    device_ = device;
+    stage_dense_source_ = std::move(source);
+    return true;
 }
 
 bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
@@ -188,9 +297,12 @@ static std::vector<int> cache_ratios(const Geometry& g) {
     return ratios;
 }
 
-uint64_t DsModel::context_bytes() const { return ctxp::context_bytes(context(), cache_ratios(pack_.geo), cache_format_); }
+uint64_t DsModel::context_bytes() const {
+    return ctxp::context_bytes(context(), stage_dense_source_ ? stage_kv_ratios_ : cache_ratios(pack_.geo), cache_format_);
+}
 
 uint64_t DsModel::context_bytes(int card) const {
+    if (stage_dense_source_) return card == 0 ? context_bytes() : 0;
     const Geometry& g = pack_.geo;
     std::vector<int> ratios;
     for (int il = 0; il < g.n_layers; ++il)
@@ -199,10 +311,11 @@ uint64_t DsModel::context_bytes(int card) const {
 }
 
 int64_t DsModel::keep_positions(int64_t backed) const {
-    return prefillp::keep_positions(backed, cache_ratios(pack_.geo), cache_format_);
+    return prefillp::keep_positions(backed, stage_dense_source_ ? stage_kv_ratios_ : cache_ratios(pack_.geo), cache_format_);
 }
 
 int64_t DsModel::keep_positions(int64_t backed, int card) const {
+    if (stage_dense_source_) return card == 0 ? keep_positions(backed) : 0;
     const Geometry& g = pack_.geo;
     std::vector<int> ratios;
     for (int il = 0; il < g.n_layers; ++il)
@@ -210,7 +323,19 @@ int64_t DsModel::keep_positions(int64_t backed, int card) const {
     return prefillp::keep_positions(backed, ratios, cache_format_);
 }
 
+bool DsModel::read_expert_blob(int layer, int expert, void* out, size_t bytes) const {
+    if (layer < 0 || (size_t) layer >= pack_.experts.size() || expert < 0 || expert >= pack_.geo.n_expert)
+        return false;
+    if (stage_dense_source_ && (layer < tier_lo_[0] || layer >= tier_lo_[0] + tier_n_[0])) return false;
+    const ExpertLayer& el = pack_.experts[(size_t) layer];
+    ExpertBlobRead read;
+    if (pack_.raw_experts) return pack_.raw_experts->plan(layer, expert, read) && read.into(out, bytes);
+    return plan_packed_expert_read(experts_fd_, pack_.experts_range.offset, pack_.experts_range.bytes,
+                                   el.blob_offset(expert), el.blob_size(expert), read) && read.into(out, bytes);
+}
+
 core::ExpertTierSpec DsModel::tier_spec(int card) const {
+    if (stage_dense_source_ && card != 0) return {};
     const Geometry& g = pack_.geo;
     const int lo = tier_lo_[(size_t) card], n = tier_n_[(size_t) card];
     core::ExpertTierSpec s;
@@ -242,6 +367,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.path = path_;
     s.fd = experts_fd();
     s.range = pack_.experts_range;
+    if (pack_.raw_experts) s.expert_spans = GgufExpertStream::tier_reader(pack_.raw_experts, lo, lo + n);
     if (cards() == 1) {
         s.gpus = gpus_;
     } else {   // the card of a split runs its own tier alone: no peers, its homes on its own device
@@ -272,7 +398,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.pool_affinity_given = tiers_.pool_affinity_given;
     // the profile ranks the 40 layers; a split card's tier holds a slice of them and takes its slice of the ranking
     s.expert_profile = tiers_.expert_profile;
-    if (cards() > 1) {
+    if (stage_dense_source_ || cards() > 1) {
         s.profile_layers = g.n_layers;
         s.profile_layer_lo = lo;
     }
@@ -345,6 +471,14 @@ prefillp::Dims DsModel::prompt_dims() const {
 
 bool DsModel::resolve_context(int64_t requested, std::string& err) {
     const Geometry& g = pack_.geo;
+    core::OnDevice stage_device(stage_dense_source_ ? device_ : -1);
+    if (stage_dense_source_) {
+        int current = -1;
+        if (cudaGetDevice(&current) != cudaSuccess || current != device_) {
+            err = "deepseek41: could not select the stage device for context sizing";
+            return false;
+        }
+    }
     std::string note;
     // the context: refused when its caches would take more than half of what the weights leave; with a split, per card, and
     // the run takes what both cards agree on (--diag-gpu-same puts both parts on one card, which sizes as a single card does)
@@ -371,7 +505,7 @@ bool DsModel::resolve_context(int64_t requested, std::string& err) {
         }
         ctx_ = least;
     } else {
-        const std::vector<int> ratios = cache_ratios(g);
+        const std::vector<int> ratios = stage_dense_source_ ? stage_kv_ratios_ : cache_ratios(g);
         uint64_t free_b = 0, total_b = 0;
         std::string why;
         if (!core::device_memory(-1, free_b, total_b, why)) {
@@ -391,7 +525,7 @@ bool DsModel::resolve_context(int64_t requested, std::string& err) {
         return false;
     }
     const uint64_t full = context_bytes();
-    const uint64_t backed = ctxp::context_bytes(0, cache_ratios(g), cache_format_);
+    const uint64_t backed = ctxp::context_bytes(0, stage_dense_source_ ? stage_kv_ratios_ : cache_ratios(g), cache_format_);
     context_room_ = full > backed ? full - backed : 0;
     core::LoadProgress::kv(core::LoadProgress::cuda(0), backed, ctx_);
     basalt::log::info("basalt deepseek41", "context %lld tokens (caches of a full context: %.2f GiB, --kv %s)%s%s%s", (long long) ctx_,
@@ -648,6 +782,7 @@ std::string DsModel::gpu_report(int card) const {
 
 model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                             std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+    if (stage_dense_source_) return {model::Status::Error, "deepseek41: a partial dense plan is not a full model"};
     if (req.paths.empty()) return {model::Status::Error, "deepseek41: no model path"};
     if (!req.ple_io.empty() && req.ple_io != "direct" && req.ple_io != "ram")
         return {model::Status::Error, "deepseek41: --ple-io " + req.ple_io + ": direct or ram"};
@@ -700,8 +835,8 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         desc_.expert_down_type.push_back(e.d_type);
     }
     embd_fd_ = platform::open_fd_utf8(path_);
-    experts_fd_ = platform::open_fd_utf8(path_);
-    if (embd_fd_ < 0 || experts_fd_ < 0) return {model::Status::Error, "deepseek41: cannot open " + path_};
+    if (!pack_.raw_experts) experts_fd_ = platform::open_fd_utf8(path_);
+    if (embd_fd_ < 0 || (!pack_.raw_experts && experts_fd_ < 0)) return {model::Status::Error, "deepseek41: cannot open " + path_};
     CacheFormat fmt = CacheFormat::Fp8;
     if (!req.kv.empty() && !ctxp::cache_format(req.kv, fmt)) return {model::Status::Error, "deepseek41: --kv " + req.kv + ": fp8 or fp16"};
     set_cache_format(fmt);
@@ -728,6 +863,140 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
     if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
+    return plan_sessions(req, reads, sessions);
+}
+
+model::Result DsModel::plan_network(const model::LoadRequest& req, const GgufModel& file, StageEnd role, int cut,
+        std::string_view recipe, const std::vector<uint8_t>& map, core::LoadPlan& reads,
+        std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+    const auto& meta = file.meta();
+    auto val = [&](const char* name, double fallback = 0.) {
+        const auto* v = meta.get(std::string("deepseek41.") + name);
+        return v && v->is_num() ? v->num() : fallback;
+    };
+    auto array = [&](const char* name, auto& out, size_t count) {
+        const auto* v = meta.get(std::string("deepseek41.") + name);
+        if (!v || v->type != MetaType::ARRAY || v->count != count || v->items.size() != count) return false;
+        for (const auto& a : v->items) {
+            using T = typename std::decay_t<decltype(out)>::value_type;
+            if constexpr (std::is_integral_v<T>) {
+                if (!stage_meta::unsigned_integer(a) || a.u > (uint64_t) std::numeric_limits<T>::max()) return false;
+                out.push_back((T) a.u);
+            } else {
+                if (!a.is_num() || a.type == MetaType::BOOL || !std::isfinite((T) a.num())) return false;
+                out.push_back((T) a.num());
+            }
+        }
+        return true;
+    };
+    Geometry g;
+    g.n_layers = (int)val("block_count");
+    g.n_embd = (int)val("embedding_length");
+    g.n_head = (int)val("attention.head_count");
+    g.head_dim = (int)val("attention.key_length");
+    g.rope_dim = (int)val("rope.dimension_count");
+    g.q_lora = (int)val("attention.q_lora_rank");
+    g.window = (int)val("attention.sliding_window");
+    g.o_groups = (int)val("attention.output_group_count");
+    g.o_lora = (int)val("attention.output_lora_rank");
+    g.n_expert = (int)val("expert_count");
+    g.n_used = (int)val("expert_used_count");
+    g.n_ff_exp = (int)val("expert_feed_forward_length");
+    g.n_shared = (int)val("expert_shared_count");
+    g.weight_scale = (float)val("expert_weights_scale", 1.);
+    g.rms_eps = (float)val("attention.layer_norm_rms_epsilon", 1e-20);
+    g.hc_eps = (float)val("hyper_connection.epsilon", 1e-6);
+    g.sinkhorn_iters = (int)val("hyper_connection.sinkhorn_iterations", 20);
+    g.idx_heads = (int)val("attention.indexer.head_count");
+    g.idx_dim = (int)val("attention.indexer.key_length");
+    g.idx_top_k = (int)val("attention.indexer.top_k");
+    g.rope_base = (float)val("rope.freq_base", 10000.);
+    g.comp_rope_base = (float)val("attention.compress_rope_freq_base", 160000.);
+    g.context_length = (int64_t)val("context_length");
+    g.yarn_factor = (float)val("rope.scaling.factor", 16.);
+    g.yarn_orig_ctx = (int)val("rope.scaling.original_context_length", 65536.);
+    const auto* vocab = meta.get("tokenizer.ggml.tokens");
+    auto ratios = stage_meta::compression_ratios(meta.get("deepseek41.attention.compress_ratios"));
+    if (!vocab || vocab->type != MetaType::ARRAY || vocab->elem != MetaType::STRING || vocab->count != 129280 ||
+        g.n_used != 6 || g.n_shared != 1 || g.n_head != 64 || g.head_dim != 512 || g.rope_dim != 64 ||
+        g.q_lora != 1280 || g.window != 128 || g.o_groups != 8 || g.o_lora != 1024 ||
+        g.idx_heads != 32 || g.idx_dim != 128 || g.idx_top_k != 512 || !ratios)
+        return {model::Status::Error, "incompatible DeepSeek stage geometry"};
+    g.compress_ratio = std::move(*ratios);
+    g.n_vocab = 129280;
+    for (bool shared : {false, true}) {
+        const char* name = shared ? "swiglu_clamp_shexp" : "swiglu_clamp_exp";
+        auto& clamp = shared ? g.clamp_shexp : g.clamp_exp;
+        if (meta.get(std::string("deepseek41.") + name) && !array(name, clamp, 40))
+            return {model::Status::Error, "invalid stage activation clamps"};
+        clamp.resize(40, 10.f);
+    }
+    std::string err;
+    if (req.gpus.cards.size() != 1)
+        return {model::Status::Error, "deepseek41: a network stage requires exactly one CUDA device"};
+    const int dev = req.gpus.cards.front().device;
+    const core::OnDevice stage_device(dev);
+    int current = -1;
+    if (cudaGetDevice(&current) != cudaSuccess || current != dev)
+        return {model::Status::Error, "deepseek41: cannot select the stage CUDA device"};
+    if (!plan_stage_weights(file, role, cut, recipe, g, dev, reads, err)) return {model::Status::Error, err};
+    gpus_ = req.gpus;
+    desc_.arch = "deepseek41";
+    desc_.n_layers = g.n_layers;
+    desc_.n_embd = g.n_embd;
+    desc_.n_vocab = g.n_vocab;
+    desc_.n_expert = g.n_expert;
+    desc_.n_expert_used = g.n_used;
+    desc_.n_ff_exp = g.n_ff_exp;
+    desc_.n_expert_shared = g.n_shared;
+    desc_.context_length = g.context_length;
+    if (role == StageEnd::Front) {
+        size_t ei = 0, pi = 0;
+        const auto* emb = file.find("token_embd.weight", &ei);
+        const auto* ple = file.find("per_layer_token_embd.weight", &pi);
+        if (!emb || !file.in_bounds(*emb, ei) || emb->shape != std::vector<uint64_t>{5120, 129280} ||
+            (emb->type != 8 && emb->type != 13 && emb->type != 14) ||
+            !ple || !file.in_bounds(*ple, pi) || ple->type != 20 || ple->shape.size() != 2 || ple->shape[0] != 256 ||
+            !ple->shape[1] || ple->shape[1] >= (1ull << 31) || map.size() != 129280 * sizeof(int32_t))
+            return {model::Status::Error, "invalid front disk tables"};
+        auto& t = pack_.tensors["token_embd.weight"];
+        t.name = emb->name;
+        t.shape = emb->shape;
+        t.type = (int)emb->type;
+        t.offset = file.shard(ei).data_start() + emb->offset;
+        t.bytes = tensor_payload_bytes(*emb);
+        embd_fd_ = platform::open_fd_utf8(file.shard(ei).path());
+        auto& e = pack_.engram;
+        e.rows = ple->shape[1];
+        e.file_offset = file.shard(pi).data_start() + ple->offset;
+        auto& h = e.hash;
+        h.pad_token_id = (int)val("engram.pad_token_id", -1);
+        if (embd_fd_ < 0 || h.pad_token_id < 0 || h.pad_token_id >= g.n_vocab ||
+            val("ple.ngram_size") != 4 || val("ple.heads_per_ngram") != 8 ||
+            !array("ple.layers", e.layers, 2) || e.layers != std::vector<int>{1,14} ||
+            !array("ple.layer_multipliers", h.mult, 8) || !array("ple.head_vocab_sizes", h.primes, 48) ||
+            !array("ple.head_offsets", h.offsets, 48)) return {model::Status::Error, "invalid front Engram"};
+        for (size_t i = 0; i < 48; ++i)
+            if (!h.primes[i] || h.offsets[i] >= e.rows || h.primes[i] > e.rows - h.offsets[i])
+                return {model::Status::Error, "Engram head range exceeds table"};
+        h.token_map.resize(129280);
+        std::memcpy(h.token_map.data(), map.data(), map.size());
+        engram_ = std::make_unique<ngram::PleReader>();
+        if (!engram_->open(file.shard(pi).path(), e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes))
+            return {model::Status::Error, err};
+        e.present = true;
+    }
+    set_cache_format(CacheFormat::Fp16);
+    set_tiers(req);
+    tiers_.vram_reserve_mib = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib,
+                                                           models::kDeepseek41Reserve.mib, 0).mib;
+    if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
+    return plan_sessions(req, reads, sessions);
+}
+
+model::Result DsModel::plan_sessions(const model::LoadRequest& req, core::LoadPlan& reads,
+        std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+    std::string err;
     // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
     // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are
     // made once the tier is placed: the start's placement is the one-slot placement, and their own buffers come out of
@@ -778,6 +1047,11 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
 }
 
 model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) {
+    if (stage_dense_source_) return {model::Status::Error, "deepseek41: a partial dense plan cannot attach a full session"};
+    return attach_tiers();
+}
+
+model::Result DsModel::attach_tiers() {
     std::string err;
     for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers
         if (!shared_tier_[c].tier) continue;

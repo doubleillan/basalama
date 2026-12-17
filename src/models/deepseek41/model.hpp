@@ -22,7 +22,12 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
+
+namespace basalt {
+class GgufModel;
+}
 
 namespace basalt::core {
 class ExpertTier;
@@ -51,17 +56,31 @@ inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, fl
 }
 
 class DsparkDrafter;
+class StageDeviceReader;
+enum class StageEnd;
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 4;
 
+int serve_network_session(model::ModelSession&);
+
 class DsModel final : public model::LoadedModel, private model::SplitHooks {
 public:
+    DsModel();
     ~DsModel() override;
     /// The dense tensors (every one but the token embedding, read per token from the file), the context, the sessions and
     /// then the expert tier, sized from what they leave; every read queued in `reads`.
     model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads,
                        std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
+    /// Plan one validated endpoint's dense reads, expert tier and cache backing on a fresh instance.
+    /// This phase does not attach a Session or enable serving; the input file handles survive placement.
+    bool plan_stage_weights(const GgufModel& file, StageEnd role, int cut, std::string_view descriptor, Geometry geometry,
+                            int device, core::LoadPlan& reads, std::string& err);
+    model::Result plan_network(const model::LoadRequest&, const GgufModel&, StageEnd, int cut, std::string_view,
+        const std::vector<uint8_t>&, core::LoadPlan&, std::vector<std::unique_ptr<model::ModelSession>>&);
+    model::Result attach_tiers();
+    bool network_stage() const { return stage_dense_source_ != nullptr; }
+    int cache_replica() const { return stage_cache_replica_; }
     /// The expert tier, its experts landed: pinned, its copies seeded and grown.
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
     /// The start's reads while it plans (null after): what the sessions' shared parts (the tier, the drafter) queue into.
@@ -92,6 +111,8 @@ public:
     void warm_token_table() const;
     ngram::PleReader& engram_reader() const { return *engram_; }
     int experts_fd() const { return experts_fd_; }
+    /// Synchronous disk fallback used by all prefill expert reads. Layout and output size are checked before reading.
+    bool read_expert_blob(int layer, int expert, void* out, size_t bytes) const;
     const std::string& path() const { return path_; }
     /// Diagnostics (off by default): replay recorded expert outputs; dump per-layer tensors.
     const std::string& diag_dump() const { return diag_dump_; }
@@ -138,6 +159,12 @@ public:
     int cards() const { return cut_ > 0 ? 2 : 1; }
     /// The card that runs layer `l` and owns its caches (0 with one card).
     int card_of(int l) const { return cut_ > 0 && l >= cut_ ? 1 : 0; }
+    /// Ownership is distinct from device selection: a network stage has no local card for the other half.
+    bool owns_layer_on(int l, int card) const {
+        if (l < 0 || l >= pack_.geo.n_layers) return false;
+        return stage_dense_source_ ? card == 0 && l >= tier_lo_[0] && l < tier_lo_[0] + tier_n_[0]
+                                   : card_of(l) == card;
+    }
     /// The CUDA device card `card` runs on (the main device with one card, and with --diag-gpu-same for both).
     int card_device(int card) const { return card == 0 || second_ < 0 ? device_ : second_; }
     /// The layer card 1's part starts at (0: no split).
@@ -181,12 +208,19 @@ private:
 
     /// Opens the pack and allocates every dense tensor, their reads queued in `reads`.
     bool load(core::LoadPlan& reads, bool ple_ram, std::string& err);
+    model::Result plan_sessions(const model::LoadRequest&, core::LoadPlan&,
+        std::vector<std::unique_ptr<model::ModelSession>>&);
+    bool plan_stage_dense(std::unique_ptr<StageDeviceReader> source, int device, core::LoadPlan& reads,
+                          std::string& err);
 
     core::LoadPlan* planning_ = nullptr;
     CacheFormat cache_format_ = CacheFormat::Fp8;
     Pack pack_;
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
+    std::unique_ptr<StageDeviceReader> stage_dense_source_;
+    std::vector<int> stage_kv_ratios_;
+    int stage_cache_replica_ = -1;
     std::string diag_dump_, path_;
     int diag_tier_ram_ = -1, diag_tier_vram_ = -1;
     model::GpuCards gpus_;                    ///< the cards the load received

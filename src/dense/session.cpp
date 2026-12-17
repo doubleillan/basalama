@@ -1,3 +1,4 @@
+#include "basalt/model/stage_pipe.hpp"
 // src/dense/session.cpp - a conversation of the dense stack as a model::ModelSession.
 #include "basalt/core/device_copy.hpp"
 #include "internal.hpp"
@@ -48,7 +49,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         return false;
     }
     // the drafter's state, the logits and the picks on the card that holds layer 0
-    const bool head = m.lb == 0, mtp = head && m.o.drafter == Drafter::Mtp, block = head && m.o.drafter == Drafter::Block;
+    const bool head = m.o.network_stage ? m.lb > 0 : m.lb == 0, mtp = head && m.o.drafter == Drafter::Mtp, block = head && m.o.drafter == Drafter::Block;
     size_t blockbytes = 0;
     if (block) {
         const BlockDrafter& bd = m.w.dflash;
@@ -61,7 +62,8 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     const size_t C = (size_t) g.conv_channels(), HV = (size_t) g.gdn_v_heads;
     st.gdn_floats = (size_t) g.gdn_state * HV * g.gdn_state + C * 3;
     const size_t ng = (size_t) m.n_gdn;
-    const uint64_t dev_bytes = session_bytes(g, pooled ? 0 : m.o.max_context, mtp, m.o.kv_format(), m.o.kv_resident, m.lb, m.le) -
+    const uint64_t network_logits = m.o.network_stage && head ? (uint64_t) kWindow * g.n_vocab * 4 : 0;
+    const uint64_t dev_bytes = network_logits + session_bytes(g, pooled ? 0 : m.o.max_context, mtp, m.o.kv_format(), m.o.kv_resident, m.lb, m.le) -
                                (alt ? 0 : ng * st.gdn_floats * 4);
     // with the KV pool the session's own buffers are a fixed region of the pool too, mapped while the slot holds a
     // conversation (kv_back), so an idle slot costs nothing
@@ -281,6 +283,33 @@ public:
         }
         lp_scratch_.resize(1);
         return true;
+    }
+
+    int serve_network() {
+        const size_t bytes = (size_t)g_.n_embd * 2;
+        auto reset = [&] {
+            return settle(0).ok() && cudaStreamSynchronize(st_.stream) == cudaSuccess;
+        };
+        auto step = [&](int64_t pos, int32_t tok, unsigned char* row, int32_t& picked) {
+            const int32_t p = (int32_t)pos, xyz[] = {p, p, p};
+            std::string err;
+            if (!settle(pos).ok()) return false;
+            if (m_.lb && cudaMemcpyAsync(m_.ws.x, row, bytes, cudaMemcpyHostToDevice, st_.stream) != cudaSuccess) return false;
+            if (!forward_window(m_, st_, &tok, 1, pos, xyz, err)) return false;
+            if (!m_.lb) {
+                if (cudaMemcpyAsync(row, m_.ws.x, bytes, cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess) return false;
+            } else {
+                sampling_.greedy = true;
+                draw(1);
+                if (cudaMemcpyAsync(h_picks_, st_.picks, sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess) return false;
+            }
+            if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return false;
+            if (m_.lb) picked = h_picks_[0];
+            pend_T_ = 1;
+            pend_pos_ = pos;
+            return true;
+        };
+        return model::stage_pipe(m_.lb, m_.le, m_.o.max_context, g_.n_vocab, bytes, step, reset);
     }
 
     int max_window() const override {
@@ -1655,6 +1684,17 @@ private:
 };
 
 }  // namespace
+
+int serve_stage(Model& m) {
+    if (!m.o.network_stage || m.split || m.o.kv_pool || m.o.drafter != Drafter::None) return 2;
+    Session session(m);
+    std::string err;
+    if (!session.init(err)) {
+        basalt::log::error("basalt dense stage", "%s", err.c_str());
+        return 1;
+    }
+    return session.serve_network();
+}
 
 std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err) {
     auto s = std::make_unique<Session>(m);

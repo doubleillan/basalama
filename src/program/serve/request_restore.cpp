@@ -51,6 +51,7 @@ void Request::respell_prompt() {
     splice_held(best->data(), meet, ids32.data(), n, ids);
     ids32 = std::vector<int32_t>(ids.begin(), ids.end());
     runtime_.cur = ids;
+    respelled = true;
     basalt::log::info("basalt serve", "prompt kept the ids of %s from token %lld on: the same bytes in other pieces "
                       "(%+lld tokens)", from_slot < 0 ? "the live conversation" : ("slot " + std::to_string(from_slot)).c_str(),
                       (long long) from, (long long) (grown - n));
@@ -58,6 +59,41 @@ void Request::respell_prompt() {
 }
 
 Flow Request::restore() {
+    if (runtime_.exact_resume) {
+        // The exact path never consults other slots, parked state, or the
+        // tokenizer. If the same prefix no longer resides here, fail closed.
+        ids32.assign(ids.begin(), ids.end());
+        want_cvec = cvec_wanted();
+        const auto binding = runtime_.exact_stop.binding();
+        if (!runtime_.exact_stop.matches({binding.request, runtime_.exact_epoch, -1, want_cvec},
+                                        runtime_.live_ok && runtime_.live_imgs.empty(),
+                                        ids32, runtime_.live)) {
+            std::puts("ERR exact continuation lost its resident KV");
+            return Flow::next;
+        }
+        runtime_.exact_stop.clear();   // single use, before the next window can mutate the session
+        ++runtime_.exact_epoch;
+        runtime_.ckd_finish();
+        runtime_.cur = ids;
+        r0 = Clock::now();
+        slot_b = -1;
+        own_slot = -1;
+        runtime_.stats.start(slot_b);
+        runtime_.stats_tick(true);
+        runtime_.gaps.request_begin(0);
+        select_view();
+        runtime_.solo_busy = true;
+        resume = read_from = n - 1;
+        from_live = true;
+        runtime_.live_ok = false;
+        runtime_.pp_total = n;
+        runtime_.pp_from = runtime_.pp_reached = resume;
+        runtime_.pp_t0 = r0;
+        prompt_parts_reset();
+        std::printf("EXACT_REUSED %lld\nRESUME %lld\n", (long long) resume, (long long) resume);
+        std::fflush(stdout);
+        return Flow::proceed;
+    }
     runtime_.ckd_finish();   // a save that a request left behind (an error, a cancel) lands before anything moves
     runtime_.cur = ids;
     // The conversation cache's keys are int32: one narrow view per request, so a parked entry or a checkpoint
@@ -221,7 +257,7 @@ Flow Request::restore() {
             auto waited = [&] {
                 return (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - w0).count();
             };
-            while (!runtime_.stop_req.load() && !runtime_.stdin_lost.load() &&
+            while (!runtime_.stop_pending() &&
                    basalt::platform::ram_admit_waits(basalt::platform::ram_guard_level(), waited())) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 basalt::core::progress_beat();
@@ -229,7 +265,7 @@ Flow Request::restore() {
             // a STOP during the wait ends the request here, before anything moves for it: the conversation it
             // would continue goes back to the cache, the live one stays as it is (a batch slot's request ends
             // in its prompt read, which hands the slot back)
-            if ((runtime_.stop_req.load() || runtime_.stdin_lost.load()) && !in_slot && runtime_.admit_slot < 0) {
+            if (runtime_.stop_pending() && !in_slot && runtime_.admit_slot < 0) {
                 if (incoming && incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
                 else if (incoming) (void) runtime_.conversations->put(std::move(*incoming));
                 basalt::log::info("basalt serve", "RAM wait: the request was stopped after %.1f s",
@@ -245,7 +281,7 @@ Flow Request::restore() {
             if (level == basalt::platform::RamLevel::Ok)
                 basalt::log::info("basalt serve", "RAM back after %.1f s (%llu MiB free): the request starts",
                                   waited() / 1000.0, (unsigned long long) (avail >> 20));
-            else if (!runtime_.stop_req.load() && !runtime_.stdin_lost.load()) {
+            else if (!runtime_.stop_pending()) {
                 runtime_.ram_low_steady = true;
                 basalt::log::warn("basalt serve", "RAM still low after %.1f s (%llu MiB free < %llu MiB guard): "
                                   "the request starts, and the next ones start without waiting while it stays low",

@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -47,7 +48,7 @@ class DeepSeek41Test(unittest.TestCase):
         convert.export_tokenizer = self._orig
         self.tmp.cleanup()
 
-    def write_model(self, path, table_type="IQ4_NL"):
+    def write_model(self, path, table_type="IQ4_NL", *, native_expert_shapes=False):
         """A tiny deepseek41 GGUF whose Engram table is `table_type`; every raw tensor lands in self.raw."""
         rng = np.random.default_rng(3)
         g = GGUFWriter()
@@ -60,6 +61,8 @@ class DeepSeek41Test(unittest.TestCase):
         g.add(P + "embedding_length", 256, "u32")
         g.add(P + "expert_count", N_EXPERT, "u32")
         g.add(P + "expert_used_count", 2, "u32")
+        if native_expert_shapes:
+            g.add(P + "expert_feed_forward_length", 256, "u32")
         g.add(P + "embedding_length_per_layer_input", 256, "u32")
         g.add(P + "ple.layer_multipliers", [7, 11], "array:u64")
         g.add(P + "ple.head_offsets", [0, 2], "array:u64")
@@ -82,7 +85,8 @@ class DeepSeek41Test(unittest.TestCase):
             g.add_f32(f"blk.{l}.attn_norm.weight", rng.standard_normal(8))
             raw(f"blk.{l}.attn_q_a.weight", [256, 2], "Q6_K", 2)
             for role, ty in (("gate", GU[l]), ("up", GU[l]), ("down", DOWN[l])):
-                raw(f"blk.{l}.ffn_{role}_exps.weight", [256, 2, N_EXPERT], ty, 2 * N_EXPERT)
+                rows = 256 if native_expert_shapes else 2
+                raw(f"blk.{l}.ffn_{role}_exps.weight", [256, rows, N_EXPERT], ty, rows * N_EXPERT)
         return g.write(path)
 
     def args(self, **kw):
@@ -122,6 +126,36 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertEqual((t["section"], t["offset"], t["type"], t["shape"]),
                          ("engram", 0, self.engram_type, [256, ROWS]))
         self.assertEqual(t["bytes"], ROWS * ENGRAM_ROW_BYTES[self.engram_type])
+
+    def test_native_expert_reference_dry_run_does_not_copy_experts(self):
+        gguf = self.write_model(self.t / "native-model.gguf", native_expert_shapes=True)
+        out = self.t / "raw-reference.basalt"
+        seen = {}
+        writer_type = convert.DryWriter
+
+        class CaptureDryWriter(writer_type):
+            def add_bytes(self, name, data):
+                seen[name] = data
+                return super().add_bytes(name, data)
+
+            def close(self):
+                seen["sections"] = [name for name, *_ in self.entries]
+                return super().close()
+
+        with patch.object(convert, "DryWriter", CaptureDryWriter), patch.object(
+                convert.S.Experts, "chunks", side_effect=AssertionError("routed expert payload copied")):
+            convert.convert(self.args(gguf=[str(gguf)], out=str(out), dry_run=True, reference_deepseek_experts=True))
+        self.assertFalse(out.exists())
+        meta = json.loads(seen["meta"])
+        self.assertEqual(meta["experts_gguf"], {"format": "deepseek41-iq-roles-v1", "shard": gguf.name,
+                                               "shard_sizes": [gguf.stat().st_size]})
+        self.assertNotIn("experts", seen["sections"])
+        self.assertNotIn("experts.layout", seen["sections"])
+        self.assertIn("engram", seen["sections"])
+        (self.t / "elsewhere").mkdir()
+        with self.assertRaisesRegex(SystemExit, "beside --out"):
+            convert.convert(self.args(gguf=[str(gguf)], out=str(self.t / "elsewhere" / out.name), dry_run=True,
+                                      reference_deepseek_experts=True))
 
     def test_every_engram_row_type_converts_as_published(self):
         for ty, rb in ENGRAM_ROW_BYTES.items():

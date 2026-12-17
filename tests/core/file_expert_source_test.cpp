@@ -254,6 +254,38 @@ void test_complement_plan() {
             "mixed expert sizes removed registration cuts");
 }
 
+void test_stage_expert_ownership() {
+    using basalt::core::ExpertLayerRange;
+    using namespace basalt::core::detail;
+    const ExpertLayerRange front{0, 2}, rear{2, 4}, whole{};
+    require(front.valid(4) && rear.valid(4) && whole.valid(4), "valid stage range rejected");
+    std::vector<std::pair<int32_t, int32_t>> rank{{2, 1}, {1, 0}, {3, 1}, {0, 0}, {2, 0}};
+    auto seen = rank;
+    front.keep_ranked(seen, 4);
+    require(seen == decltype(rank){{1, 0}, {0, 0}}, "front rank changed order or layer IDs");
+    seen = rank;
+    rear.keep_ranked(seen, 4);
+    require(seen == decltype(rank){{2, 1}, {3, 1}, {2, 0}}, "rear rank changed order or layer IDs");
+    whole.keep_ranked(rank, 4);
+    require(rank.size() == 5, "full local rank was trimmed");
+
+    const auto absent = kNoCacheComplement;
+    std::vector<uint64_t> offsets;
+    uint64_t bytes = 0;
+    std::string error;
+    const std::vector<uint64_t> exact{3, 3, 5, 5, 7, 4, 9, 8};
+    require(make_cache_complement_plan(4, 2, {3, 5, 7, 9}, {{2, 1}}, {{3, 0}}, offsets, bytes, error, &exact, rear), error);
+    require(bytes == 15 && offsets == std::vector<uint64_t>{absent, absent, absent, absent, 0, absent, absent, 7},
+            "rear resident complement includes foreign experts or lost global indices");
+    require(make_cache_complement_plan(4, 2, {3, 5, 7, 9}, {{0, 0}}, {}, offsets, bytes, error, nullptr, front), error);
+    require(bytes == 13 && offsets == std::vector<uint64_t>{absent, 0, 3, 8, absent, absent, absent, absent},
+            "front resident complement includes foreign experts");
+    require(!make_cache_complement_plan(4, 2, {3, 5, 7, 9}, {{1, 0}}, {}, offsets, bytes, error, nullptr, rear) &&
+            offsets.empty() && bytes == 0, "foreign cached pair accepted by rear");
+    require(!make_cache_complement_plan(4, 2, {3, 5, 7, 9}, {}, {}, offsets, bytes, error, nullptr, {4, 4}) &&
+            offsets.empty() && bytes == 0, "empty owned range accepted");
+}
+
 void test_resident_lend_region() {
     using namespace basalt::core::detail;
     // four slots (sizes 5, 3, 3, 5); the experts no slot holds take 10 bytes
@@ -877,6 +909,7 @@ int main() {
     try {
         test_home_regions();
         test_complement_plan();
+        test_stage_expert_ownership();
         test_resident_lend_region();
         test_resident_exchange();
         test_plan_reserve();

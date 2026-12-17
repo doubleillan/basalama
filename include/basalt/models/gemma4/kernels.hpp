@@ -168,6 +168,8 @@ struct FfnEnd {
     float* xn = nullptr;
 };
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
+/// Apply the same row reduction and conversion as ffn_end's optional next layer, to an incoming raw residual.
+void stage_attn_input(const float* x, const float* w, float eps, int rows, int width, void* act, float* xn, void* stream);
 
 // ---- the experts off the card (experts.hpp): the decode window's hand-off to the host through mapped memory
 

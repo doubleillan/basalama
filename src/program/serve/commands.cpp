@@ -236,6 +236,11 @@ Flow Runtime::dispatch() {
         if (!got && next_idle_line(-1) < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }
     finish_park_prefault(true);
+    const bool continuation = line.rfind("CCONT ", 0) == 0;
+    if (!continuation) {
+        exact_stop.clear();
+        ++exact_epoch;
+    }
     // the slots: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
     // request's prompt and first token as a GEN 1, then continues it in that slot
     if (line.rfind("BSTOP ", 0) == 0) {
@@ -329,11 +334,19 @@ Flow Runtime::dispatch() {
         std::fflush(stdout);
         return Flow::next;
     }
-    basalt::platform::ram_guard_pause(false);   // a request without a WAKE first: the guard judges again,
-    asleep = false;                             // and the idle work runs again
-    park_prefault_idle_ = false;
-    admit_slot = -1;
-    solo_slot = -1;
+    if (line.rfind("ERR_LIVE ", 0) == 0) {
+        std::printf("ERR %s\n", line.c_str() + 9);
+        std::fflush(stdout);
+        return Flow::next;
+    }
+    const auto begin_request = [&] {
+        basalt::platform::ram_guard_pause(false);   // a request without a WAKE first: the guard judges again,
+        asleep = false;                             // and the idle work runs again
+        park_prefault_idle_ = false;
+        admit_slot = -1;
+        solo_slot = -1;
+    };
+    if (!continuation) begin_request();
     if (line.rfind("SGEN ", 0) == 0 || line.rfind("SGENI ", 0) == 0) {   // SGEN <slot> <max_new> ...: a GEN in that slot
         const bool simg = line.rfind("SGENI ", 0) == 0;
         char* e1 = nullptr;
@@ -366,6 +379,56 @@ Flow Runtime::dispatch() {
         admit_hold = more != std::string::npos;
         if (admit_hold) rest.erase(more, 7);
         line = std::string(bimg ? "GENI 1" : "GEN 1") + rest;
+    }
+    struct LiveScope {
+        Runtime& runtime;
+        uint64_t id = 0;
+        ~LiveScope() {
+            runtime.exact_resume = false;
+            if (id) runtime.live_control.finish(id);
+        }
+    } live_scope{*this};
+    if (continuation || line.rfind("CGEN ", 0) == 0) {
+        const auto job = live_line(std::string_view(line).substr(continuation ? 6 : 5));
+        if (job) live_scope.id = job->id;
+        if (!job || batch_on() || !live_control.begin(job->id)) {
+            std::puts("ERR live generation requires a fresh id and no concurrent batch requests");
+            std::fflush(stdout);
+            return Flow::next;
+        }
+        if (!continuation) {
+            line = std::string("GEN ") + std::string(job->body);
+        } else {
+            // CCONT <new id> <stopped id> <max_new> <original+emitted ids>.
+            // Refuse *before* any model/request changes, not after prefill.
+            const auto prior = live_line(job->body);
+            const auto amount = prior ? live_line(prior->body) : std::nullopt;
+            std::vector<int64_t> parsed;
+            std::string unused;
+            const auto context = o.max_context >= 8 ? (uint64_t) o.max_context - 8 : 0;
+            bool valid = !asleep && o.batch == 0 && o.spec == 1 && amount &&
+                         cli::parse_i64_list(amount->body.data(), parsed, unused) && parsed.size() <= context &&
+                         amount->id <= context - parsed.size() &&
+                         std::all_of(parsed.begin(), parsed.end(), [&](int64_t id) {
+                             return id >= 0 && id < n_vocab && id <= INT32_MAX;
+                         });
+            if (valid) {
+                const std::vector<int32_t> expected(parsed.begin(), parsed.end());
+                valid = exact_stop.matches({prior->id, exact_epoch, -1, cvec_cached},
+                                           live_ok && live_imgs.empty(), expected, live);
+            }
+            if (!valid) {
+                std::puts("ERR exact continuation is stale, unsupported or does not match resident KV");
+                std::fflush(stdout);
+                return Flow::next;
+            }
+            const std::string tail(amount->body);
+            line = "GEN " + std::to_string(amount->id) + " temperature=0 capture_exact=1 cvec=" +
+                   std::to_string(cvec_cached ? 1 : 0) + " reply=" +
+                   std::to_string(exact_stop.prompt_tokens()) + " " + tail;
+            begin_request();
+            exact_resume = true;
+        }
     }
     between_requests(line);
     if (line == "QUIT") return Flow::quit;

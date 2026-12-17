@@ -617,7 +617,8 @@ bool Model::ready_products(std::string& err) {
     std::vector<const Layer*> all;
     for (const Layer& L : w.layers) all.push_back(&L);
     if (o.drafter == Drafter::Mtp) all.push_back(&w.mtp.layer);
-    std::vector<const Linear*> ls = {&w.head};
+    std::vector<const Linear*> ls;
+    if (!o.network_stage || lb > 0) ls.push_back(&w.head);
     if (o.drafter == Drafter::Mtp) ls.push_back(&w.mtp.fc);
     if (o.drafter == Drafter::Block) {
         for (const Linear& l : w.dflash.fc) ls.push_back(&l);

@@ -66,6 +66,12 @@ function(basalt_gpu_test)
   _basalt_labelled_test(gpu ${ARGN})
 endfunction()
 
+if(BUILD_TESTING)
+  basalt_cpu_test(NAME basalama_candidate_config COMMAND "${CMAKE_COMMAND}"
+    "-DBASALAMA_TEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/tests/basalama_candidate_config"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/basalama_candidate_config.cmake")
+endif()
+
 # the CUDA language gives the .cu compile rules but not the imported targets, so `CUDA::cudart` is brought in
 # explicitly for the host-side programs that call the runtime themselves
 find_package(CUDAToolkit REQUIRED)
@@ -806,6 +812,17 @@ if(BUILD_TESTING)
   target_include_directories(context_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_embed_manifest(context_policy_test)
   basalt_cpu_test(NAME context_policy_test COMMAND context_policy_test)
+  add_executable(ds41_stage_handoff_test src/models/deepseek41/stage_handoff_test.cpp)
+  target_include_directories(ds41_stage_handoff_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(ds41_stage_handoff_test PRIVATE warnings)
+  basalt_embed_manifest(ds41_stage_handoff_test)
+  basalt_cpu_test(NAME ds41_stage_handoff_test COMMAND ds41_stage_handoff_test)
+  # The cut20 DeepSeek local GGUF stage descriptor: no GPU or server used.
+  add_executable(ds41_stage_device_reader_test src/models/deepseek41/stage_device_reader_test.cpp)
+  target_include_directories(ds41_stage_device_reader_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(ds41_stage_device_reader_test PRIVATE model_file warnings)
+  basalt_embed_manifest(ds41_stage_device_reader_test)
+  basalt_cpu_test(NAME ds41_stage_device_reader_test COMMAND ds41_stage_device_reader_test)
   # the Engram table rows (IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8) against the formats' definitions (no GPU)
   add_executable(engram_rows_test src/models/deepseek41/engram_rows_test.cpp)
   target_include_directories(engram_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -1619,6 +1636,14 @@ if(Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/protocol_test.py
                           $<TARGET_FILE:protocol_test>)
   set_tests_properties(protocol_test PROPERTIES TIMEOUT 60)
+  add_executable(live_control_test tests/core/live_control_test.cpp)
+  target_link_libraries(live_control_test PRIVATE warnings Threads::Threads)
+  basalt_embed_manifest(live_control_test)
+  basalt_cpu_test(NAME live_control_test COMMAND $<TARGET_FILE:live_control_test>)
+  add_executable(exact_stop_checkpoint_test tests/core/exact_stop_checkpoint_test.cpp)
+  target_link_libraries(exact_stop_checkpoint_test PRIVATE warnings)
+  basalt_embed_manifest(exact_stop_checkpoint_test)
+  basalt_cpu_test(NAME exact_stop_checkpoint_test COMMAND $<TARGET_FILE:exact_stop_checkpoint_test>)
   # the two flag tests start the executable, which cannot start on the hosted Windows runner (no cuBLAS runtime DLL,
   # as for version_flag_test); the Linux run covers the flags for every platform
   if(NOT WIN32)
@@ -1722,6 +1747,12 @@ target_include_directories(dec_gdn_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(dec_gdn_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME dec_gdn_parity COMMAND dec_gdn_parity)
 set_tests_properties(dec_gdn_parity PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(dec_gdn_4096_parity tests/models/qwen4exp/kernels/dec_gdn_parity.cpp)
+target_compile_definitions(dec_gdn_4096_parity PRIVATE BASALT_TEST_GDN_4096)
+target_include_directories(dec_gdn_4096_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(dec_gdn_4096_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME dec_gdn_4096_parity COMMAND dec_gdn_4096_parity)
+set_tests_properties(dec_gdn_4096_parity PROPERTIES SKIP_RETURN_CODE 77)
 # a GDN layer split by key-head group across two cards against the whole layer and a CPU reference (synthetic, GPU,
 # no model; --bench)
 add_executable(gdn_head_split_parity tests/models/qwen4exp/kernels/gdn_head_split_parity.cpp)

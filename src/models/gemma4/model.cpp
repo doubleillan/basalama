@@ -50,12 +50,16 @@ uint64_t layer_cache_bytes(const Geometry& g, int l, int64_t context, KvType kv)
     return cell * (s.window > 0 ? (uint64_t) s.window + kChunk : (uint64_t) context);
 }
 
+uint64_t local_session_bytes(const Geometry& g, int64_t context, KvType kv, const StageLayout& layout) {
+    uint64_t caches = 0;
+    for (int l = layout.lo; l < layout.hi; ++l) caches += layer_cache_bytes(g, l, context, kv);
+    return caches + kSessionFixed + (layout.head() ? (uint64_t) kRows * (uint64_t) g.n_vocab * 4 : 0);
+}
+
 }  // namespace
 
 uint64_t session_bytes(const Geometry& g, int64_t context, KvType kv) {
-    uint64_t caches = 0;
-    for (int l = 0; l < g.n_layers; ++l) caches += layer_cache_bytes(g, l, context, kv);
-    return caches + kSessionFixed + (uint64_t) kRows * (uint64_t) g.n_vocab * 4;
+    return local_session_bytes(g, context, kv, {0, g.n_layers, StageRole::Solo});
 }
 
 void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& partial, size_t& tickets) {
@@ -99,7 +103,7 @@ uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64
            PromptPath::bytes(g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8);
 }
 
-Gemma4Model::Gemma4Model() = default;
+Gemma4Model::Gemma4Model(StageRole role, int cut) : stage_role_(role), stage_cut_(cut) {}
 
 ExpertRoom Gemma4Model::expert_room() const {
     ExpertRoom r;
@@ -288,6 +292,11 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     cudaGetDevice(&device_);
     kv_ = req.kv == "fp8" ? KvType::F8 : KvType::F16;
     const Geometry& g = pack_.geo;
+    const auto layout = StageLayout::make(stage_role_, g.n_layers, stage_cut_);
+    if (!layout) return {model::Status::Error, "gemma4: invalid native stage layer range"};
+    stage_layout_ = *layout;
+    if (stage_layout_.split() && (g.moe() || req.vision || req.spec > 1 || req.sessions > 1))
+        return {model::Status::NotImplemented, "gemma4: native stage layout supports only dense text, one session and no drafter"};
     desc_.arch = "gemma4";
     desc_.n_layers = g.n_layers;
     desc_.n_embd = g.n_embd;
@@ -307,9 +316,10 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "gemma4: " + e}; };
     const int64_t E = g.n_embd, V = g.n_vocab;
 
-    // the token embedding: BF16 or GGML quantized rows in mapped host memory, gathered by the card
-    {
-        const TensorRef* t = pack_.find("token_embd.weight");
+    // The front owns token embedding. A tied rear head can read those same file bytes as its output matrix.
+    const TensorRef* embedding = pack_.find("token_embd.weight");
+    if (stage_layout_.embedding()) {
+        const TensorRef* t = embedding;
         const bool is_bf16 = t && t->type == kTypeBF16 && t->bytes == (uint64_t) V * E * 2;
         const bool is_ggml = t && basalt::kernels::native_mmvq_supported(t->type) &&
                              t->bytes == basalt::kernels::native_mmvq_weight_bytes(t->type, (int) E, (int) V);
@@ -333,15 +343,18 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
                 return fail("out of device memory for embed_scale");
         }
     }
-    if (!pack_.find("output.weight") && embd_type_ != kTypeBF16) {
-        if (!mat("token_embd", V, E, reads, file, head_, err, true)) return fail(err);
-    } else if (!mat("output", V, E, reads, file, head_, err, true)) {
-        return fail(err);
+    if (stage_layout_.head()) {
+        if (!pack_.find("output.weight") && embedding && embedding->type != kTypeBF16) {
+            if (!mat("token_embd", V, E, reads, file, head_, err, true)) return fail(err);
+        } else if (!mat("output", V, E, reads, file, head_, err, true)) {
+            return fail(err);
+        }
+        if (!(output_norm_ = small("output_norm.weight", (uint64_t) E, reads, file, err))) return fail(err);
     }
-    const TensorRef* down0 = pack_.find("blk.0.ffn_down.weight");
-    mlp_nvfp4_ = down0 && (down0->type == kTypeNvfp4Planes || down0->type == 40);
-    if (!(output_norm_ = small("output_norm.weight", (uint64_t) E, reads, file, err))) return fail(err);
-    {   // the router input's unweighted norm
+    const std::string down_name = "blk." + std::to_string(stage_layout_.lo) + ".ffn_down.weight";
+    const TensorRef* first_down = pack_.find(down_name);
+    mlp_nvfp4_ = first_down && (first_down->type == kTypeNvfp4Planes || first_down->type == 40);
+    if (!stage_layout_.split() || g.moe()) {   // the router input's unweighted norm
         std::vector<float> one((size_t) E, 1.f);
         if (!(ones_ = (float*) device_buf((uint64_t) E * 4)) ||
             core::device_copy(ones_, one.data(), one.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
@@ -350,7 +363,10 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     // the rotary tables of the two layer kinds, for the longest context the model takes
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     for (int kind = 0; kind < 2; ++kind) {
-        const int l = (int) (std::find(g.swa.begin(), g.swa.end(), kind == 0) - g.swa.begin()) % g.n_layers;
+        const auto end = g.swa.begin() + stage_layout_.hi;
+        const auto first = std::find(g.swa.begin() + stage_layout_.lo, end, kind == 0);
+        if (stage_layout_.split() && first == end) continue;
+        const int l = (int) (first - g.swa.begin()) % g.n_layers;
         const LayerShape sh = g.shape(l);
         std::vector<float> lo(rope_lo_floats(sh.hd)), hi(rope_hi_floats(sh.hd, want));
         rope_tables(sh.hd, sh.rot, kind == 0 ? g.rope_base_swa : g.rope_base, want, lo.data(), hi.data());
@@ -362,17 +378,16 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         (kind == 0 ? rope_swa_ : rope_full_) = {dl, dh};
     }
     {
-        const TensorRef* t = pack_.find("blk.0.ffn_down.weight");
-        if (!t || t->shape.size() != 2) return fail("blk.0.ffn_down.weight is missing");
-        n_ff_pad_ = (int64_t) t->shape[0];
+        if (!first_down || first_down->shape.size() != 2) return fail(down_name + " is missing");
+        n_ff_pad_ = (int64_t) first_down->shape[0];
         if (n_ff_pad_ < g.n_ff || n_ff_pad_ % 128) return fail("the MLP's padded width is not a multiple of 128 at least its width");
         if (mlp_nvfp4_ && (n_ff_pad_ % 256 || E % 256))   // the prompt's FP4 products take K in multiples of 256
             return fail("an NVFP4 MLP whose widths are not multiples of 256");
     }
 
     layers_.assign((size_t) g.n_layers, LayerWeights{});
-    layer_bytes_.clear();
-    for (int l = 0; l < g.n_layers; ++l) {
+    layer_bytes_.assign((size_t) g.n_layers, 0);
+    for (int l = stage_layout_.lo; l < stage_layout_.hi; ++l) {
         LayerWeights& w = layers_[(size_t) l];
         const std::string b = "blk." + std::to_string(l) + ".";
         w.sh = g.shape(l);
@@ -387,7 +402,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
             !mat(b + "ffn_up", n_ff_pad_, E, reads, file, w.up, err, false, mlp_nvfp4_) ||
             !mat(b + "ffn_down", E, n_ff_pad_, reads, file, w.down, err, false, mlp_nvfp4_))
             return fail(err);
-        layer_bytes_.push_back(weight_bytes_ - before);
+        layer_bytes_[(size_t) l] = weight_bytes_ - before;
         if (!(w.attn_norm = S("attn_norm.weight", (uint64_t) E)) || !(w.q_norm = S("attn_q_norm.weight", (uint64_t) w.sh.hd)) ||
             !(w.k_norm = S("attn_k_norm.weight", (uint64_t) w.sh.hd)) || !(w.post_attn = S("post_attention_norm.weight", (uint64_t) E)) ||
             !(w.ffn_norm = S("ffn_norm.weight", (uint64_t) E)) || !(w.post_ffw = S("post_ffw_norm.weight", (uint64_t) E)) ||
@@ -488,21 +503,22 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     const uint64_t least = g.moe() ? (uint64_t) g.n_used * room.one_each + 2 * (uint64_t) g.n_expert * room.slot : 0;
     // with the KV pool a session costs nothing idle: the pool holds one of the whole context (the experts' tier takes what
     // that leaves)
-    pooled_ = req.kv_pool;
+    pooled_ = req.kv_pool && !stage_layout_.split();
     pool_spare_ = spare;
+    auto local_bytes = [&](int64_t context) { return local_session_bytes(g, context, kv_, stage_layout_); };
     // (slots past the first are made in attach while the card has room for them)
     const uint64_t need = pooled_ ? shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, pooled_, (int) n_sess) + spare + kSessionOwn +
-                                        (session_bytes(g, want, kv_) - kSessionFixed)
-                                  : session_bytes(g, want, kv_) * n_sess + shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, pooled_, (int) n_sess) + spare;
+                                        (local_bytes(want) - kSessionFixed)
+                                  : local_bytes(want) * n_sess + shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, pooled_, (int) n_sess) + spare;
     if (pooled_ && need > free_b)
         return fail("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) + " MiB beside the weights for one " +
                     "conversation of the whole context, " + std::to_string(free_b >> 20) + " MiB are free (a smaller --max-context or --kv fp8)");
     if (!pooled_ && need + least > free_b) {
-        const uint64_t per = (session_bytes(g, 2, kv_) - session_bytes(g, 1, kv_)) * n_sess +
+        const uint64_t per = (local_bytes(2) - local_bytes(1)) * n_sess +
                              shared_bytes(g, n_ff_pad_, mlp_nvfp4_, 2, kv_, mxfp8_experts_, pooled_, (int) n_sess) -
                              shared_bytes(g, n_ff_pad_, mlp_nvfp4_, 1, kv_, mxfp8_experts_, pooled_, (int) n_sess);
-        const uint64_t base = session_bytes(g, 0, kv_) * n_sess + shared_bytes(g, n_ff_pad_, mlp_nvfp4_, 0, kv_, mxfp8_experts_, pooled_, (int) n_sess) + spare + least;
-        const int64_t fits = free_b > base ? (int64_t) ((free_b - base) / per) : 0;
+        const uint64_t base = local_bytes(0) * n_sess + shared_bytes(g, n_ff_pad_, mlp_nvfp4_, 0, kv_, mxfp8_experts_, pooled_, (int) n_sess) + spare + least;
+        const int64_t fits = free_b > base && per ? (int64_t) ((free_b - base) / per) : 0;
         return fail("--max-context " + std::to_string(want) + " needs " + std::to_string((need + least) >> 20) +
                     " MiB beside the weights, " + std::to_string(free_b >> 20) + " MiB are free: at most about " + std::to_string(fits) +
                     " positions fit (a smaller --max-context, --kv fp8 or a lower --max-running)");
@@ -530,7 +546,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     return {};
 }
 
-model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+model::Result Gemma4Model::finish_weights() {
     if (!nvfp4_fixups_.empty()) {
         size_t max_bytes = 0;
         for (const auto& f : nvfp4_fixups_) {
@@ -550,6 +566,21 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
         basalt::log::info("basalt gemma4", "converted %zu GGML NVFP4 tensors to NVFP4_PLANES on GPU", nvfp4_fixups_.size());
         nvfp4_fixups_.clear();
     }
+    return {};
+}
+
+model::Result Gemma4Model::attach_stage(std::unique_ptr<DenseStageSession>& stage) {
+    if (!stage_layout_.split() || stage) return {model::Status::Error, "gemma4: expected a loaded layer subset and empty stage"};
+    if (model::Result r = finish_weights(); !r.ok()) return r;
+    std::string err;
+    stage = make_stage_session(*this, err);
+    return stage ? model::Result{} : model::Result{model::Status::Error, "gemma4: " + err};
+}
+
+model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+    // A subset must never execute through the ordinary model session's batching, parking or drafter routes.
+    if (stage_layout_.split()) return {model::Status::NotImplemented, "gemma4: use the native layer-subset session"};
+    if (model::Result r = finish_weights(); !r.ok()) return r;
     if (tier_) {
         std::string err;
         if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
@@ -592,7 +623,7 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
 uint64_t Gemma4Model::position_bytes() const {
     const Geometry& g = pack_.geo;
     uint64_t n = 0;
-    for (int l = 0; l < g.n_layers; ++l)
+    for (int l = stage_layout_.lo; l < stage_layout_.hi; ++l)
         if (!g.swa[(size_t) l]) {
             const LayerShape s = g.shape(l);
             n += (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv_) * (s.one ? 1 : 2);
@@ -603,7 +634,7 @@ uint64_t Gemma4Model::position_bytes() const {
 uint64_t Gemma4Model::rings_bytes() const {
     const Geometry& g = pack_.geo;
     uint64_t n = 0;
-    for (int l = 0; l < g.n_layers; ++l)
+    for (int l = stage_layout_.lo; l < stage_layout_.hi; ++l)
         if (g.swa[(size_t) l]) {
             const LayerShape s = g.shape(l);
             n += ((uint64_t) s.window + kChunk) * s.n_kv * s.hd * kv_elem_bytes(kv_) * (s.one ? 1 : 2);

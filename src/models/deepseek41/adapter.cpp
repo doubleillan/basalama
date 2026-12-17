@@ -1,3 +1,8 @@
+#include "basalt/core/loader.hpp"
+#include "basalt/core/load_progress.hpp"
+#include "basalt/core/progress.hpp"
+#include "models/deepseek41/stage_device_reader.hpp"
+#include "models/deepseek41/stage_metadata.hpp"
 // DeepSeek-V4.1-Flash adapter: registers the architecture, validates and describes the file from its
 // `deepseek41.*` metadata, and loads the pack into a DsModel.
 #include "models/deepseek41/adapter.hpp"
@@ -8,7 +13,8 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
-#include "basalt/log.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
@@ -21,6 +27,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <vector>
 
 namespace basalt::models::deepseek41 {
@@ -30,6 +37,75 @@ constexpr float kRoutePriorBare = 0.1f;   // --route-prior alone: on the biased 
 
 class Adapter final : public model::ModelAdapter {
 public:
+    std::optional<int> run(program::CommonOptions& o, std::vector<program::GpuCard>& cards) const override {
+        const double role = core::exp_flag("network-stage", 0);
+        if (!role) return std::nullopt;
+        const double cut = core::exp_flag("network-cut", 0);
+        if ((role != 1 && role != 2) || (cut != stage_handoff::kStageCut && cut != stage_handoff::kCacheStageCut) || !o.serve ||
+            cards.size() != 1 || o.gpus.cards.size() != 1 || o.spec > 1 || o.suffix_draft > 0 ||
+            !o.spec_oracle.empty() || o.batch > 1 || o.vision || o.kv != "fp16" || o.ple_io != "direct") {
+            basalt::log::error("basalt deepseek41 stage", "expected a supported cut, one GPU and session, FP16 KV, direct Engram, and no draft or vision");
+            return 2;
+        }
+        std::string err;
+        auto fail = [](const std::string& why) {
+            basalt::log::error("basalt deepseek41 stage", "%s", why.c_str());
+            return 1;
+        };
+        core::ModelFile manifest;
+        if (!manifest.open(o.model, err) || !manifest.load_meta(err)) return fail(err);
+        if (!stage_meta::private_manifest(manifest, role, cut)) return fail("invalid stage reference");
+        const auto* src = manifest.meta().get("stage_source");
+        std::vector<uint8_t> recipe, map;
+        if (!manifest.read("stage.recipe", recipe, err) || (role == 1 && !manifest.read("stage.token_map", map, err)))
+            return fail(err);
+        std::optional<GgufModel> file;
+        try {
+            file.emplace(GgufModel::open(src->s));
+        } catch (const std::exception& e) {
+            return fail(e.what());
+        }
+        core::OnDevice here(o.gpus.cards.front().device);
+        int device = -1;
+        if (cudaGetDevice(&device) != cudaSuccess || device != o.gpus.cards.front().device)
+            return fail("cannot select the stage CUDA device");
+        DsModel engine;
+        std::vector<std::unique_ptr<model::ModelSession>> sessions;
+        const core::GpuLeftRunningExit left_running;
+        {
+            model::LoadRequest req;
+            req.paths = {src->s};
+            req.max_context = o.max_context;
+            req.gpus = o.gpus;
+            req.kv = o.kv;
+            req.kv_pool = true;
+            req.spec = 1;
+            req.draft = false;
+            req.resident_budget = o.resident_budget;
+            req.expert_cache = o.expert_cache;
+            req.expert_profile = o.expert_profile;
+            req.pool_workers = o.pool_workers;
+            req.pool_affinity = o.pool_affinity;
+            req.pool_affinity_given = o.pool_affinity_given;
+            req.route = o.route;
+            req.vram_reserve_given = o.vram_reserve_given;
+            req.vram_reserve_mib = o.vram_reserve_mib;
+            core::Loader loader;
+            core::LoadPlan reads;
+            if (!loader.prepare({device}, err)) return fail(err);
+            core::LoadProgress::planning();
+            auto r = engine.plan_network(req, *file, role == 1 ? StageEnd::Front : StageEnd::Rear, (int) cut,
+                                         std::string_view((const char*)recipe.data(), recipe.size()), map, reads, sessions);
+            if (!r.ok()) return fail(r.message);
+            if (sessions.size() != 1 || !core::place_start(loader, reads, err)) return fail(err);
+            if (auto result = engine.attach_tiers(); !result.ok()) return fail(result.message);
+            core::LoadProgress::complete();
+        }
+        file.reset();  // after loading, the stage owns only its own file descriptors and tensor/Engram plans
+        basalt::platform::stop_memory_watchdog();
+        return serve_network_session(*sessions.front());
+    }
+
     const char* arch() const override { return "deepseek41"; }
 
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }

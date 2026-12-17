@@ -234,11 +234,26 @@ int Runtime::next_line_within(std::string& out, int ms) {
     return 1;
 }
 
-bool Runtime::halted() {
+bool Runtime::stop_pending() const {
+    return stop_req.load() || stdin_lost.load() || live_control.cancelled();
+}
+
+bool Runtime::halted_external() {
     if (stop_req.load() || stdin_lost.load()) return true;
     if (basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Critical) return false;
     ram_stop.store(true);
     return true;
+}
+
+bool Runtime::halted() { return live_control.cancelled() || halted_external(); }
+
+bool Runtime::wait_live_decode(int64_t produced) {
+    return live_control.wait_decode([&] { return halted_external(); },
+        [](uint64_t id, bool paused) {
+            basalt::core::progress_at(paused ? "paused between decode windows" : "request");
+            std::printf("CONTROL_STATE %llu %s\n", (unsigned long long) id, paused ? "paused" : "running");
+            std::fflush(stdout);
+        }, [] { basalt::core::progress_beat(); }, produced);
 }
 
 bool Runtime::try_next_line(std::string& out) {
@@ -417,6 +432,30 @@ int Runtime::init_protocol() {
         while (getline_fd(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
             if (l == "STOP") { stop_req.store(true); continue; }
+            if (l.rfind("CONTROL ", 0) == 0) {
+                if (const auto ctl = live_line(std::string_view(l).substr(8))) {
+                    if (ctl->body.starts_with("INPUT ") || ctl->body.starts_with("FORCE ")) {
+                        const auto header = live_line(ctl->body.substr(6));
+                        auto edit = parse_live_input(ctl->body, n_vocab);
+                        if (header) {
+                            const std::size_t n = edit ? edit->ids.size() : 0;
+                            const bool valid = edit && std::none_of(edit->ids.begin(), edit->ids.end(), [&](int32_t id) {
+                                return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) id) != o.eos_ids.end();
+                            });
+                            if (!valid || !live_control.queue_input(ctl->id, std::move(*edit)))
+                                emit_live_input(ctl->id, header->id, "rejected", 0, n, valid ? "not_open_or_busy" : "invalid_ids");
+                        }
+                    } else live_control.apply(ctl->id, ctl->body);
+                }
+                continue;
+            }
+            // Announce before queueing so a control sent behind CGEN remains
+            // attached even if the request thread has not entered parse yet.
+            const bool continuation = l.rfind("CCONT ", 0) == 0;
+            if (continuation || l.rfind("CGEN ", 0) == 0) {
+                const auto req = live_line(std::string_view(l).substr(continuation ? 6 : 5));
+                if (!req || !live_control.announce(req->id)) l = "ERR_LIVE invalid or stale generation id";
+            }
             if (l == "TRACE") {   // a flight-recorder dump on request: the recorder's ticket is taken here (its
                 // calls are thread-safe), the one answer line comes from the command thread; a TRACE while one
                 // is outstanding is dropped (the server sends one at a time).  The reader writes nothing.

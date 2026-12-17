@@ -39,6 +39,7 @@ from typing import Any, Iterator, Optional
 import numpy as np
 
 from .config import REPO_ROOT
+from .stage_trace import phase
 
 I8_ALIGN = 256
 SYNTH_ALIGN = 256
@@ -188,6 +189,8 @@ class ReferenceSession:
     tag: str
     _release_cb: Optional[Any] = None
     dflash2_mounted: bool = False
+    mtp_mounted: bool = False
+    dspark_mounted: bool = False
 
     def release_ram_mappings(self) -> None:
         if callable(self._release_cb):
@@ -223,6 +226,7 @@ def open_qwen4exp_reference(
     cache_dir: str | Path,
     *,
     draft_path: str | Path | None = None,
+    draft_kind: str = "dflash",
     rear_stage_cut: int | None = None,
 ) -> Iterator[ReferenceSession]:
     """Create anonymous RAM mappings + temporary .basalt manifest for a qwen4exp NVFP4 GGUF + Q8_0 engram."""
@@ -233,61 +237,72 @@ def open_qwen4exp_reference(
     from model_file import ModelFile, ModelWriter  # type: ignore
 
     base = Path(model_path).resolve(strict=True)
+    if draft_kind not in ("dflash", "mtp"):
+        raise ValueError(f"Unsupported Qwen4Exp draft kind: {draft_kind}")
     if rear_stage_cut is not None and draft_path:
-        raise ValueError("Qwen4Exp split rear-stage references do not support DFlash2.")
+        raise ValueError("Qwen4Exp split rear-stage references do not support DFlash2 or MTP.")
     work_dir = Path(cache_dir).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    source_model = sections.SourceModel([base])
+    with phase("gguf_header"):
+        source_model = sections.SourceModel([base])
     arch = sections.QWEN
     kv = {k: v for k, v in source_model.files[0].metadata.items() if not k.startswith("illama.")}
+    mtp_plan, mtp_dense = None, None
+    if draft_path and draft_kind == "mtp":
+        from .draft_reference import pack_qfn_mtp_dense, plan_qfn_mtp
+
+        mtp_plan = plan_qfn_mtp(Path(draft_path), kv)
+        mtp_dense = pack_qfn_mtp_dense(mtp_plan)
     n_layers = int(kv.get("qwen4exp.block_count") or 0) - int(kv.get("qwen4exp.nextn_predict_layers") or 0)
-    engram, ple_ref = _qwen4_engram_reference(engram_path, rear_stage_cut, n_layers)
-    arch.split_source(source_model, kv)
-    dense = sections.Dense(source_model, True, arch)
-    expert = sections.Experts(source_model)
-    if not dense.todo:
-        raise ValueError("no dense tensors found in source GGUF")
-    all_nvfp4_experts = all(record[1] == record[2] == record[6] == 40 for record in expert.layout)
+    with phase("ple_header" if rear_stage_cut is None else "ple_omitted"):
+        engram, ple_ref = _qwen4_engram_reference(engram_path, rear_stage_cut, n_layers)
+    with phase("reference_plan"):
+        arch.split_source(source_model, kv)
+        dense = sections.Dense(source_model, True, arch)
+        expert = sections.Experts(source_model)
+        if not dense.todo:
+            raise ValueError("no dense tensors found in source GGUF")
+        all_nvfp4_experts = all(record[1] == record[2] == record[6] == 40 for record in expert.layout)
 
-    # Detect BF16 projections / output.weight that need on-the-fly dense_i8 / head_i8 synthesis.
-    bf16_projs: list[tuple[str, int, int, int]] = []  # (name, k, n, file_off)
-    has_native_proj = False
-    for name, (g, t, _) in source_model.where.items():
-        if name.startswith("blk.") and name.endswith(_QWEN4EXP_PROJ_SUFFIXES):
-            if t.type_id in (8, 13, 14):  # Q8_0 / Q5_K / Q6_K
-                has_native_proj = True
-            elif t.type_id == 30 and len(t.shape) == 2 and t.shape[0] % 128 == 0 and t.shape[1] % 128 == 0:
-                bf16_projs.append((name, int(t.shape[0]), int(t.shape[1]), g.data_start + t.offset))
-    need_dense_i8 = (not has_native_proj) and bool(bf16_projs)
-    if need_dense_i8:
-        # Also include QSA indexer projections if present in BF16 (128-aligned)
+        # Detect BF16 projections / output.weight that need on-the-fly dense_i8 / head_i8 synthesis.
+        bf16_projs: list[tuple[str, int, int, int]] = []  # (name, k, n, file_off)
+        has_native_proj = False
         for name, (g, t, _) in source_model.where.items():
-            if name.startswith("blk.") and name.endswith(("indexer.q_proj.weight", "indexer.k_proj.weight")):
-                if t.type_id == 30 and len(t.shape) == 2 and t.shape[0] % 128 == 0 and t.shape[1] % 128 == 0:
+            if name.startswith("blk.") and name.endswith(_QWEN4EXP_PROJ_SUFFIXES):
+                if t.type_id in (8, 13, 14):  # Q8_0 / Q5_K / Q6_K
+                    has_native_proj = True
+                elif t.type_id == 30 and len(t.shape) == 2 and t.shape[0] % 128 == 0 and t.shape[1] % 128 == 0:
                     bf16_projs.append((name, int(t.shape[0]), int(t.shape[1]), g.data_start + t.offset))
-        bf16_projs.sort(key=lambda x: x[0])
+        need_dense_i8 = (not has_native_proj) and bool(bf16_projs)
+        if need_dense_i8:
+            # Also include QSA indexer projections if present in BF16 (128-aligned)
+            for name, (g, t, _) in source_model.where.items():
+                if name.startswith("blk.") and name.endswith(("indexer.q_proj.weight", "indexer.k_proj.weight")):
+                    if t.type_id == 30 and len(t.shape) == 2 and t.shape[0] % 128 == 0 and t.shape[1] % 128 == 0:
+                        bf16_projs.append((name, int(t.shape[0]), int(t.shape[1]), g.data_start + t.offset))
+            bf16_projs.sort(key=lambda x: x[0])
 
-    head_info: Optional[tuple[int, int, int]] = None  # (k, n, file_off)
-    if "output.weight" in source_model.where:
-        g_h, t_h, _ = source_model.where["output.weight"]
-        if t_h.type_id == 30 and len(t_h.shape) == 2 and t_h.shape[0] % 128 == 0 and t_h.shape[1] % 128 == 0:
-            head_info = (int(t_h.shape[0]), int(t_h.shape[1]), g_h.data_start + t_h.offset)
+        head_info: Optional[tuple[int, int, int]] = None  # (k, n, file_off)
+        if "output.weight" in source_model.where:
+            g_h, t_h, _ = source_model.where["output.weight"]
+            if t_h.type_id == 30 and len(t_h.shape) == 2 and t_h.shape[0] % 128 == 0 and t_h.shape[1] % 128 == 0:
+                head_info = (int(t_h.shape[0]), int(t_h.shape[1]), g_h.data_start + t_h.offset)
 
-    # Mark BF16 projections/head served via dense_i8/head_i8 as native placeholders in dense.todo
-    # so dense_map skips copying ~9.5 GB of unused BF16 weights into host RAM.
-    if need_dense_i8 or head_info is not None:
-        served_i8 = (
-            {name for name, _, _, _ in bf16_projs if name.endswith(_QWEN4EXP_PROJ_SUFFIXES)}
-            if need_dense_i8
-            else set()
-        )
-        if head_info is not None:
-            served_i8.add("output.weight")
-        dense.todo = [
-            (name, t, p, True if name in served_i8 else native)
-            for name, t, p, native in dense.todo
-        ]
+        # Mark BF16 projections/head served via dense_i8/head_i8 as native placeholders in dense.todo
+        # so dense_map skips copying ~9.5 GB of unused BF16 weights into host RAM.
+        if need_dense_i8 or head_info is not None:
+            served_i8 = (
+                {name for name, _, _, _ in bf16_projs if name.endswith(_QWEN4EXP_PROJ_SUFFIXES)}
+                if need_dense_i8
+                else set()
+            )
+            if head_info is not None:
+                served_i8.add("output.weight")
+            dense.todo = [
+                (name, t, p, True if name in served_i8 else native)
+                for name, t, p, native in dense.todo
+            ]
 
     uid = uuid.uuid4().hex
     tag = f"Local\\BasaltIllama-{uid}"
@@ -297,24 +312,29 @@ def open_qwen4exp_reference(
     di8_map: Optional[mmap.mmap] = None
     hi8_map: Optional[mmap.mmap] = None
 
+    wr = None
     try:
-        dense_chunks = list(dense.chunks())
-        dense_len = sum(len(c) for c in dense_chunks)
-        dense_map = mmap.mmap(-1, max(dense_len, 1), tagname=tag + "-dense", access=mmap.ACCESS_WRITE)
-        for chunk in dense_chunks:
-            dense_map.write(chunk)
-        del dense_chunks
-        dense_index = dense.index_text()
+        with phase("dense_chunks"):
+            dense_chunks = list(dense.chunks())
+        with phase("dense_map"):
+            dense_len = sum(len(c) for c in dense_chunks)
+            dense_map = mmap.mmap(-1, max(dense_len, 1), tagname=tag + "-dense", access=mmap.ACCESS_WRITE)
+            for chunk in dense_chunks:
+                dense_map.write(chunk)
+            chunk = None  # Release the last buffer before allocating HC8.
+            del dense_chunks
+            dense_index = dense.index_text()
 
-        hc_bytes = hc8.section(
-            lambda name, offset, size: dense_map[offset : offset + size] if name == "dense" else b"",
-            dense_index,
-            None,
-        )
-        hc_len = len(hc_bytes)
-        hc_map = mmap.mmap(-1, hc_len, tagname=tag + "-hc", access=mmap.ACCESS_WRITE)
-        hc_map.write(hc_bytes)
-        del hc_bytes
+        with phase("hc8_map"):
+            hc_bytes = hc8.section(
+                lambda name, offset, size: (dense_map if name == "dense" else mtp_dense)[offset : offset + size],
+                dense_index,
+                mtp_plan.dense_index if mtp_plan is not None else None,
+            )
+            hc_len = len(hc_bytes)
+            hc_map = mmap.mmap(-1, hc_len, tagname=tag + "-hc", access=mmap.ACCESS_WRITE)
+            hc_map.write(hc_bytes)
+            del hc_bytes
 
         illama_ref: dict[str, str | int] = {
             "model": str(base),
@@ -332,10 +352,12 @@ def open_qwen4exp_reference(
                 di8_tensors[name] = {"offset": at, "in": k, "out": n, "scales_offset": scales_off}
                 at = _align_up(scales_off + 4 * n, I8_ALIGN)
             di8_len = at
-            di8_map = mmap.mmap(-1, max(di8_len, 1), tagname=tag + "-di8", access=mmap.ACCESS_WRITE)
-            for name, k, n, file_off in bf16_projs:
-                rec = di8_tensors[name]
-                _quantize_bf16_to_i8_into(base, file_off, k, n, di8_map, rec["offset"], rec["scales_offset"])
+            with phase("projection_map"):
+                di8_map = mmap.mmap(-1, max(di8_len, 1), tagname=tag + "-di8", access=mmap.ACCESS_WRITE)
+            with phase("projection_convert"):
+                for name, k, n, file_off in bf16_projs:
+                    rec = di8_tensors[name]
+                    _quantize_bf16_to_i8_into(base, file_off, k, n, di8_map, rec["offset"], rec["scales_offset"])
             illama_ref["dense_i8"] = f"basalt-ram:{di8_len}:{tag}-di8"
             extra_meta["dense_i8"] = {
                 "section": "dense_i8",
@@ -351,8 +373,10 @@ def open_qwen4exp_reference(
             hk, hn, h_off = head_info
             h_scales_off = _align_up(hk * hn, I8_ALIGN)
             hi8_len = _align_up(h_scales_off + 4 * hn, I8_ALIGN)
-            hi8_map = mmap.mmap(-1, max(hi8_len, 1), tagname=tag + "-hi8", access=mmap.ACCESS_WRITE)
-            _quantize_bf16_to_i8_into(base, h_off, hk, hn, hi8_map, 0, h_scales_off)
+            with phase("head_map"):
+                hi8_map = mmap.mmap(-1, max(hi8_len, 1), tagname=tag + "-hi8", access=mmap.ACCESS_WRITE)
+            with phase("head_convert"):
+                _quantize_bf16_to_i8_into(base, h_off, hk, hn, hi8_map, 0, h_scales_off)
             illama_ref["head_i8"] = f"basalt-ram:{hi8_len}:{tag}-hi8"
             extra_meta["head_i8"] = {
                 "section": "head_i8",
@@ -364,60 +388,68 @@ def open_qwen4exp_reference(
                 "scale": "fp32",
             }
 
-        tensor_refs: dict[str, dict] = {}
-        served = {name for name, _, _, _, _ in convert.source_tensors(source_model, arch.own_sections)[1]}
-        expert_names = {name for row in expert.layout for name in row[5]}
-        scale_names = {name[:-6] + "scale" for name in expert_names if (name[:-6] + "scale") in source_model.where}
-        for name in sorted(served | expert_names | scale_names):
-            g, t, _ = source_model.where[name]
-            tensor_refs[name] = {
-                "type_id": t.type_id,
-                "shape": list(t.shape),
-                "offset": g.data_start + t.offset,
-                "bytes": t.expected_bytes(),
+        with phase("manifest_write"):
+            tensor_refs: dict[str, dict] = {}
+            served = {name for name, _, _, _, _ in convert.source_tensors(source_model, arch.own_sections)[1]}
+            expert_names = {name for row in expert.layout for name in row[5]}
+            scale_names = {name[:-6] + "scale" for name in expert_names if (name[:-6] + "scale") in source_model.where}
+            for name in sorted(served | expert_names | scale_names):
+                g, t, _ = source_model.where[name]
+                tensor_refs[name] = {
+                    "type_id": t.type_id,
+                    "shape": list(t.shape),
+                    "offset": g.data_start + t.offset,
+                    "bytes": t.expected_bytes(),
+                }
+
+            meta = {
+                "format": "basalt",
+                "version": 2,
+                "name": f"{kv.get('general.name', base.stem)} basalama reference",
+                "gguf_kv": kv,
+                "tensors": tensor_refs,
+                "illama_reference": illama_ref,
             }
+            meta.update(extra_meta)
 
-        meta = {
-            "format": "basalt",
-            "version": 2,
-            "name": f"{kv.get('general.name', base.stem)} basalama reference",
-            "gguf_kv": kv,
-            "tensors": tensor_refs,
-            "illama_reference": illama_ref,
-        }
-        meta.update(extra_meta)
+            wr = ModelWriter(str(manifest), exclusive=True)
+            with tempfile.TemporaryDirectory(dir=work_dir) as temp:
+                for item in convert.export_tokenizer(base, Path(temp)):
+                    wr.add_bytes("tokenizer/" + item.name, item.read_bytes())
+            wr.add_bytes("dense.index", dense_index)
+            if all_nvfp4_experts:
+                layout_rows = []
+                expert_offset = 0
+                for layer, gt, dt, _, blob, _, _ in expert.layout:
+                    layout_rows.append((layer, gt, dt, expert_offset, blob + sections.NVFP4_TAIL))
+                    expert_offset += (blob + sections.NVFP4_TAIL) * expert.n_expert
+                wr.add_bytes("experts.layout", sections.nvfp4_layout_text(expert.n_expert, expert_offset, layout_rows))
+            else:
+                wr.add_bytes("experts.layout", expert.layout_text())
+            if draft_path:
+                try:
+                    if mtp_plan is not None:
+                        from .draft_reference import add_qfn_mtp
 
-        wr = ModelWriter(str(manifest), exclusive=True)
-        with tempfile.TemporaryDirectory(dir=work_dir) as temp:
-            for item in convert.export_tokenizer(base, Path(temp)):
-                wr.add_bytes("tokenizer/" + item.name, item.read_bytes())
-        wr.add_bytes("dense.index", dense_index)
-        if all_nvfp4_experts:
-            layout_rows = []
-            expert_offset = 0
-            for layer, gt, dt, _, blob, _, _ in expert.layout:
-                layout_rows.append((layer, gt, dt, expert_offset, blob + sections.NVFP4_TAIL))
-                expert_offset += (blob + sections.NVFP4_TAIL) * expert.n_expert
-            wr.add_bytes("experts.layout", sections.nvfp4_layout_text(expert.n_expert, expert_offset, layout_rows))
-        else:
-            wr.add_bytes("experts.layout", expert.layout_text())
-        if draft_path:
-            from .draft_reference import add_qwen4_dflash2
+                        add_qfn_mtp(wr, mtp_plan, mtp_dense)
+                        mtp_dense = None
+                    else:
+                        from .draft_reference import add_qwen4_dflash2
 
-            try:
-                meta["dflash2"] = add_qwen4_dflash2(wr, Path(draft_path).resolve(strict=True), kv)
-            except BaseException:
-                wr.f.close()
-                raise
-        wr.add_bytes("meta", json.dumps(meta, separators=(",", ":")).encode("utf-8"))
-        wr.close()
+                        meta["dflash2"] = add_qwen4_dflash2(wr, Path(draft_path).resolve(strict=True), kv)
+                except BaseException:
+                    wr.f.close()
+                    raise
+            wr.add_bytes("meta", json.dumps(meta, separators=(",", ":")).encode("utf-8"))
+            wr.close()
 
-        check = ModelFile(str(manifest))
-        if not all(check.verify(section) for section in check.names()):
-            raise RuntimeError("reference manifest verification failed")
+        with phase("manifest_verify"):
+            check = ModelFile(str(manifest))
+            if not all(check.verify(section) for section in check.names()):
+                raise RuntimeError("reference manifest verification failed")
 
-        manifest_size = manifest.stat().st_size
-        del check, wr, meta, extra_meta, tensor_refs, served, expert_names, scale_names, kv
+            manifest_size = manifest.stat().st_size
+        del check, meta, extra_meta, tensor_refs, served, expert_names, scale_names, kv
         del dense_index, dense, expert, source_model, bf16_projs
         gc.collect()
 
@@ -440,11 +472,14 @@ def open_qwen4exp_reference(
             manifest_bytes=manifest_size,
             tag=tag,
             _release_cb=_release_maps,
-            dflash2_mounted=bool(draft_path),
+            dflash2_mounted=bool(draft_path and draft_kind == "dflash"),
+            mtp_mounted=mtp_plan is not None,
         )
     finally:
         try:
-            manifest.unlink(missing_ok=True)
+            if wr is not None:
+                wr.f.close()
+                manifest.unlink(missing_ok=True)
         except OSError:
             pass
         for m in (hi8_map, di8_map, hc_map, dense_map):
@@ -952,6 +987,7 @@ def open_model_reference(
     """Unified architecture-aware reference loader dispatcher (never modifies common decode loops)."""
     arch = str(model_info.get("arch") or "")
     draft_path = model_info.get("mtp_path")
+    draft_options = {"draft_kind": str(model_info["draft_kind"])} if model_info.get("draft_kind") else {}
     if draft_path and arch != "qwen4exp":
         raise ValueError(f"Basalama cannot mount an external draft module for {arch} yet.")
     if rear_stage_cut is not None and arch != "qwen4exp":
@@ -960,8 +996,18 @@ def open_model_reference(
         if not engram_path and rear_stage_cut is None:
             raise ValueError("qwen4exp 모델은 호환되는 Engram 모듈이 필요합니다.")
         with open_qwen4exp_reference(model_info["path"], engram_path, cache_dir, draft_path=draft_path,
-                                     rear_stage_cut=rear_stage_cut) as ref:
+                                     rear_stage_cut=rear_stage_cut, **draft_options) as ref:
             yield ref
+    elif arch == "deepseek41":
+        if model_info.get("format") != "basalt-pack":
+            raise ValueError("DeepSeek 단독 실행에는 전체 .basalt 팩이 필요합니다. GGUF 레이어 조각은 분산 실행 전용입니다.")
+        if engram_path or model_info.get("mmproj_path"):
+            raise ValueError("DeepSeek 단독 실행은 팩에 포함된 Engram만 사용하며 외부 프로젝터를 지원하지 않습니다.")
+        from .deepseek_pack import open_deepseek_pack
+        path = Path(model_info["path"]).resolve(strict=True)
+        _, info = open_deepseek_pack(path)
+        yield ReferenceSession(path, path, path, 0, 0, 0, "native-deepseek",
+                               dspark_mounted=info["dspark_embedded"])
     elif arch == "gemma4":
         with open_gemma4_reference(model_info["path"], cache_dir) as ref:
             yield ref

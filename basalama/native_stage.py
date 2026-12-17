@@ -8,6 +8,7 @@ sequential greedy decoding, not speculative decoding.
 from __future__ import annotations
 
 import argparse
+import binascii
 from collections import deque
 import hashlib
 import hmac
@@ -177,7 +178,10 @@ class NativeStage:
 
 def valid_hidden(value, width):
     require(isinstance(value, str) and len(value) == width * 2, "hidden-state size mismatch")
-    require(all(c in "0123456789abcdefABCDEF" for c in value), "invalid hidden-state encoding")
+    try:
+        binascii.unhexlify(value)
+    except ValueError:
+        raise StageError("invalid hidden-state encoding") from None
     return value
 
 
@@ -275,12 +279,32 @@ class StageWorker:
         return True
 
     def handle(self, req):
-        if req.get("op") == "describe":
+        op = req.get("op")
+        if op == "describe":
+            require(req.keys() == {"op"}, "invalid description request")
             return self.identity
         sid = req.get("session")
         require(isinstance(sid, str) and len(sid) == 32 and
                 all(c in "0123456789abcdef" for c in sid), "invalid session")
-        op = req.get("op")
+        # Validate the typed fields before consulting the replay cache:
+        # Python dict equality considers true, 1 and 1.0 equal.
+        common = {"op", "session"}
+        if op == "heartbeat":
+            require(req.keys() == common, "invalid heartbeat request")
+        elif op == "open":
+            require(req.keys() == common | {"id", "identity"}, "invalid open request")
+            identity = req["identity"]
+            require(type(identity) is dict and identity.keys() == self.identity.keys() and
+                    all(type(identity[k]) is type(v) and identity[k] == v for k, v in self.identity.items()),
+                    "model or topology mismatch")
+        elif op == "step":
+            require(req.keys() == common | {"id", "pos", "token", "hidden"}, "invalid step request")
+            pos = exact_int(req["pos"], 0, self.identity["context"] - 1)
+            token = exact_int(req["token"], 0, MAX_TOKEN)
+            hidden = valid_hidden(req["hidden"], self.identity["width"])
+        else:
+            require(op in ("reset", "release"), "unknown operation")
+            require(req.keys() == common | {"id"}, "invalid reset or release request")
         with self.lock:
             expired = self.owner is not None and self.clock() >= self.lease_until
             if op == "heartbeat":
@@ -302,7 +326,6 @@ class StageWorker:
                 require(sequence == 0 and sid not in self.retired and
                         (self.owner is None or (expired and sid != self.owner)),
                         "worker already owned or invalid open")
-                require(req.get("identity") == self.identity, "model or topology mismatch")
                 require(not self.recovery_failed, "worker restart required")
                 if expired:
                     # STEP, RESET, and takeover all hold this lock. A lease
@@ -321,12 +344,9 @@ class StageWorker:
                 require(sequence == self.last_id + 1, "stale or out-of-order request")
                 if op == "step":
                     require(not self.poisoned, "worker stage poisoned, reset required")
-                    pos = exact_int(req.get("pos"), 0, self.identity["context"] - 1)
-                    token = exact_int(req.get("token"), 0, MAX_TOKEN)
-                    hidden = valid_hidden(req.get("hidden"), self.identity["width"])
                     require(pos == self.pos, "wrong token position")
                     try:
-                        response = {"token": self.native.step(pos, token, hidden)}
+                        response = {"token": exact_int(self.native.step(pos, token, hidden), 0, MAX_TOKEN)}
                     except (StageError, ValueError):
                         self.poisoned = True
                         response = {"error": "native step failed; reset or restart required", "consumed": True}
@@ -339,8 +359,6 @@ class StageWorker:
                         if op == "release":
                             self._clear_owner()
                         response = {"reset": True}
-                else:
-                    raise StageError("unknown operation")
             self.last_id = sequence
             self.last_request, self.last_response = dict(req), response
             if self.owner is not None and not self.recovery_failed:
@@ -421,6 +439,7 @@ class WorkerLink:
         self.adapter = adapter
 
     def handle(self, req):
+        adapter = self.adapter
         if req.get("op") == "hello":
             nonce = req.get("challenge")
             require(req.keys() == {"op", "protocol", "challenge"}
@@ -428,11 +447,11 @@ class WorkerLink:
                     and len(nonce) == 64 and all(c in "0123456789abcdef" for c in nonce),
                     "invalid probe")
             return {"protocol": LINK_PROTOCOL, "challenge": nonce,
-                    "model_ready": self.adapter is not None and self.adapter.model_ready()}
-        require(self.adapter is not None, "model not ready")
+                    "model_ready": adapter is not None and adapter.model_ready()}
+        require(adapter is not None, "model not ready")
         if req.get("op") == "describe":
-            require(self.adapter.model_ready(), "model not ready")
-        return self.adapter.handle(req)
+            require(adapter.model_ready(), "model not ready")
+        return adapter.handle(req)
 
 
 class WorkerServer(socketserver.ThreadingTCPServer):
@@ -554,7 +573,8 @@ class Coordinator:
         self.pending = None
         self.closed = False
         try:
-            self._op("open", identity=expected)
+            reply = self._op("open", identity=expected)
+            require(reply.keys() == {"opened"} and reply["opened"] is True, "invalid worker open reply")
         except StageError:
             # If open's response was lost, resolve the same request then
             # release ownership, never open a second session in its place.
@@ -575,6 +595,7 @@ class Coordinator:
             return None
         # Keep the exact request only if no authenticated response came back.
         value = self.peer.call(self.pending)
+        require(type(value) is dict, "invalid worker reply")
         self.pending = None
         if "error" not in value or value.get("consumed") is True:
             self.sequence += 1
@@ -587,8 +608,9 @@ class Coordinator:
         exact_int(self.pos, 0, self.native.shape["context"] - 1)
         exact_int(token, 0, MAX_TOKEN)
         try:
-            hidden = self.native.step(self.pos, token)
+            hidden = valid_hidden(self.native.step(self.pos, token), self.native.shape["width"])
             value = self._op("step", pos=self.pos, token=token, hidden=hidden)
+            require(value.keys() == {"token"}, "invalid worker step reply")
             result = exact_int(value.get("token"), 0, MAX_TOKEN)
         except (ValueError, StageError):
             self.poisoned = True
@@ -611,7 +633,8 @@ class Coordinator:
                 except StageError:
                     if self.pending:
                         raise
-            self._op("release" if release else "reset")
+            reply = self._op("release" if release else "reset")
+            require(reply.keys() == {"reset"} and reply["reset"] is True, "invalid worker reset reply")
         except (ValueError, StageError) as exc:
             errors.append(str(exc))
         require(not errors, "; ".join(errors))

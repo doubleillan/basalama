@@ -5,6 +5,8 @@
 #include "batch_plan.hpp"
 #include "console_stats.hpp"
 #include "decode_gaps.hpp"
+#include "exact_stop_checkpoint.hpp"
+#include "live_control.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_prefault.hpp"
@@ -392,6 +394,12 @@ public:
     void prompt_command(const std::string& line);
     std::atomic<bool> stop_req{};
     std::atomic<bool> stdin_lost{};
+    LiveControl live_control{};
+    // Only the uninterrupted resident solo session may consume this tape.
+    // Ordinary stateful commands invalidate it; no parking or cache fallback.
+    ExactStopCheckpoint exact_stop{};
+    uint64_t exact_epoch = 0;
+    bool exact_resume = false;
     std::thread reader_{};
     std::atomic<bool> reader_stop_{};
     std::mutex in_mu{};
@@ -600,7 +608,10 @@ public:
     bool next_line(std::string& out);
     std::vector<int64_t> cur{};
     int next_line_within(std::string& out, int ms);
+    bool stop_pending() const;
+    bool halted_external();
     bool halted();
+    bool wait_live_decode(int64_t produced);
     bool batch_on();
     bool try_next_line(std::string& out);
 };

@@ -1,5 +1,6 @@
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
 #include <cuda_runtime.h>
+#include <cmath>
 
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -29,10 +30,16 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     const double net_cut = basalt::core::exp_flag("network-cut", 0);
     bool omit_ple_for_rear_stage = false;
     if (stage_role != 0) {
-        if ((stage_role != 1 && stage_role != 2) || !o.serve || o.max_running > 1)
-            return fatal_start_error("network stage requires --serve, a role of 1 or 2, and exactly one sequence");
+        if ((stage_role != 1 && stage_role != 2) || !o.serve || o.max_running > 1 ||
+            !std::isfinite(net_cut) || net_cut < 2 || std::floor(net_cut) != net_cut)
+            return fatal_start_error("network stage requires --serve, role 1 or 2, one sequence and a cut after layer 1");
+        if (!o.shared_expert_arena.empty())
+            return fatal_start_error("network stages cannot use a whole-model shared expert arena");
         // The regular serve flags select a pooled slot by default; external stages use the solo state.
         o.batch = 0;
+        // The packed expert arena loads every layer. The file view preserves
+        // model-global offsets without copying or keeping the other stage's experts.
+        o.mmap_experts = true;
     }
     Context context;
     std::string& ppl_base = o.ppl_base;
@@ -118,8 +125,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             } catch (const std::exception& e) {
                 return fatal_start_error(o.model + ": " + e.what());
             }
-            if (omit_ple_for_rear_stage && net_cut >= (double) gm.n_layers)
-                return fatal_start_error("external rear cut exceeds model geometry");
+            if (stage_role != 0) {
+                if (net_cut >= (double) gm.n_layers)
+                    return fatal_start_error("network stage cut exceeds model geometry");
+                const int64_t cut = (int64_t) net_cut;
+                context.expert_layers = stage_role == 1 ? basalt::core::ExpertLayerRange{0, cut}
+                                                       : basalt::core::ExpertLayerRange{cut, gm.n_layers};
+            }
             dense_pack = gm.dense();
             if (dense_pack) {   // nothing of the expert machinery exists: its options mean nothing
                 o.expert_cache = 0;

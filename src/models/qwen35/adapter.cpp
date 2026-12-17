@@ -1,3 +1,6 @@
+#include "basalt/core/load_progress.hpp"
+#include "basalt/core/progress.hpp"
+#include <cmath>
 // src/models/qwen35/adapter.cpp - the Qwen3.5-family dense hybrid (Qwen3.8-27B): registers the architecture, reads its
 // pack into the shared dense stack and hands out its sessions.
 #include "basalt/models/vram_reserve.hpp"
@@ -159,6 +162,9 @@ model::SplitSpec plan_pack(const GgufFile& gg, const dense::Geometry& g, const d
 
 class Loaded final : public model::LoadedModel, private model::PeerHooks, private model::SplitHooks {
 public:
+    Loaded() = default;
+    Loaded(StageRole role, int cut) : network_place_(std::pair{role, cut}) {}
+
     ~Loaded() override {
         model_.reset();
         for (auto& [dev, b] : blocks_) {
@@ -187,12 +193,18 @@ public:
     model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) override {
         std::string err;
         if (req.paths.empty()) return {model::Status::Error, "qwen35: no model path"};
+        if (network_place_) {
+            if (plan_network_weights(req, reads, err)) return {};
+            return {model::Status::Error, err};
+        }
         program::log_vram_reserve("basalt qwen35", vram_reserve(req));
         if (!plan_load(req, reads, err)) return {model::Status::Error, err};
         return {};
     }
 
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override {
+        if (network_place_ && !network_session_)
+            return {model::Status::NotImplemented, "qwen35: a network weight plan is not an inference session"};
         if (!nvfp4_fixups_.empty()) {
             size_t max_bytes = 0;
             for (const auto& f : nvfp4_fixups_) {
@@ -233,8 +245,13 @@ public:
                         return {model::Status::Error, "qwen35: out of VRAM dequantizing ssm_alpha/beta to BF16"};
                     }
                 }
-                cudaMemcpy(sc.first, f.dst, f.raw_bytes, cudaMemcpyDeviceToDevice);
-                kernels::iq_dequant_f32(f.type, sc.first, f.elems, sc.second, nullptr);
+                // The source can overlap the compacted destination. Snapshot it before writing.
+                const bool fp32 = f.type == kTypeF32;
+                if (cudaMemcpy(fp32 ? sc.second : sc.first, f.src, f.raw_bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                    for (auto& [dev, p] : scratch) { const core::OnDevice o2(dev); cudaFree(p.first); cudaFree(p.second); }
+                    return {model::Status::Error, "qwen35: cannot stage ssm_alpha/beta conversion"};
+                }
+                if (!fp32) kernels::iq_dequant_f32(f.type, sc.first, f.elems, sc.second, nullptr);
                 kernels::to_bf16(sc.second, f.dst, f.elems, nullptr);
             }
             for (auto& [dev, p] : scratch) {
@@ -243,9 +260,10 @@ public:
                 if (p.first) cudaFree(p.first);
                 if (p.second) cudaFree(p.second);
             }
-            basalt::log::info("basalt qwen35", "converted %zu quantized ssm_alpha/beta tensors to BF16 on GPU", bf16_fixups_.size());
+            basalt::log::info("basalt qwen35", "converted %zu ssm_alpha/beta tensors to BF16 on GPU", bf16_fixups_.size());
             bf16_fixups_.clear();
         }
+        if (network_session_) return {};
         if (std::string err; !dense::attach_drafter(*model_, err)) return {model::Status::Error, err};
         if (stage_.device >= 0) {
             std::string err;
@@ -271,17 +289,47 @@ public:
         return {};
     }
 
-private:
-    bool plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std::string& err) {
-        const std::string& path = req.paths.front();
-        const GgufFile gg(path);
-        desc_ = describe_meta(gg);
-        dense::Geometry g = geometry(gg, err);
-        if (!err.empty()) return false;
-        if (req.spec > 16 && g.n_embd != 5120) {
-            err = "qwen35: verification windows past 16 rows require embedding width 5120";
-            return false;
+
+    int run_network(const program::CommonOptions& o) {
+        network_session_ = true;
+        {
+            model::LoadRequest req;
+            core::ModelFile manifest;
+            std::string why;
+            if (!manifest.open(o.model, why) || !manifest.load_meta(why)) return 1;
+            const auto* ref = manifest.meta().get("illama_reference");
+            const auto* path = ref ? ref->get("model") : nullptr;
+            if (!path || !path->is_string() || !manifest.register_gguf_view(why, path->s)) return 1;
+            req.paths = {path->s};
+            req.sessions = 1;
+            req.max_context = o.max_context;
+            req.kv = "fp16";
+            req.kv_pool = false;
+            req.spec = 1;
+            req.draft = false;
+            req.gpus = o.gpus;
+            req.rope = o.rope;
+            core::Loader loader;
+            core::LoadPlan reads;
+            std::vector<std::unique_ptr<model::ModelSession>> unused;
+            std::string err;
+            auto fail = [](const std::string& reason) {
+                basalt::log::error("basalt qwen35 stage", "%s", reason.c_str());
+                return 1;
+            };
+            if (!loader.prepare({-1}, err)) return fail(err);
+            core::LoadProgress::planning();
+            if (auto r = plan(req, reads, unused); !r.ok()) return fail(r.message);
+            if (!core::place_start(loader, reads, err)) return fail(err);
+            if (auto r = attach(req, unused); !r.ok()) return fail(r.message);
+            core::LoadProgress::complete();
         }
+        return dense::serve_stage(*model_);
+    }
+
+private:
+    bool network_session_ = false;
+    static bool configure_rope(const GgufFile& gg, dense::Geometry& g, const model::LoadRequest& req, std::string& err) {
         // the rope scaling of the run (rope_flags.hpp): the model's own base and trained context, the pack's keys, the flags
         g.rope.scaling.freq_base = g.rope.theta;
         g.rope.scaling.orig_ctx = (double) (g.context_length > 0 ? g.context_length : 262144);
@@ -302,6 +350,133 @@ private:
                                                                          : " with this rope scaling");
             return false;
         }
+        return true;
+    }
+
+    bool plan_network_weights(const model::LoadRequest& req, core::LoadPlan& reads, std::string& err) {
+        if (req.paths.size() != 1 || req.gpus.cards.size() > 1 || req.sessions != 1 || req.vision || req.draft || req.spec > 1) {
+            err = "qwen35: network weight planning requires one dense source, one card and one plain-text sequence without a drafter";
+            return false;
+        }
+        const GgufFile gg(req.paths.front());
+        if (const auto why = validate_meta(gg); !why.empty() || is_moe(gg)) {
+            err = "qwen35: network stage requires a dense source" + (why.empty() ? std::string{} : ": " + why);
+            return false;
+        }
+        dense::Geometry g = geometry(gg, err);
+        if (!err.empty()) return false;
+        // HRT's GGUF may append blk.N.nextn; the ordinary direct-reference manifest has already trimmed block_count.
+        // Never include that draft layer, whichever of these two source headers we see.
+        const uint64_t draft = key_u(gg, "nextn_predict_layers");
+        const auto is_nextn = [&](int layer) {
+            return gg.find("blk." + std::to_string(layer) + ".nextn.eh_proj.weight") != nullptr;
+        };
+        if (draft > 1 || (draft == 1 && !is_nextn(g.n_layers - 1) && !is_nextn(g.n_layers))) {
+            err = "qwen35: unsupported embedded draft layout for plain stage loading";
+            return false;
+        }
+        if (draft == 1 && is_nextn(g.n_layers - 1)) {
+            --g.n_layers;
+            g.kinds.resize((size_t) g.n_layers);
+        }
+        const auto stage = StageLayout::split(network_place_->first, network_place_->second, g.n_layers);
+        if (!stage) {
+            err = "qwen35: cut must leave base layers on both stages";
+            return false;
+        }
+        desc_ = describe_meta(gg);
+        desc_.n_layers = g.n_layers;
+        for (const TensorInfo& t : gg.tensors()) {
+            if (!tensors_.emplace(t.name, t).second) {
+                err = "qwen35: duplicate tensor " + t.name;
+                return false;
+            }
+        }
+        int device = 0;
+        if (req.gpus.cards.empty()) (void) cudaGetDevice(&device);
+        else device = req.gpus.cards[0].device;
+        const core::OnDevice on(device);
+        plan_file_ = plan_.file(req.paths.front());
+        uint64_t bytes = 0;
+        for (const TensorInfo& t : gg.tensors())
+            if (stage->owns_block_tensor(t.name)) bytes += weight_bytes(t);
+        if (!reserve_weight_bytes(bytes, err)) return false;
+        dense::Weights& w = network_weights_;
+        uint64_t embedding_bytes = 0;
+        if (stage->owns_embedding() && !queue_embedding(gg, g, req.gpus, w, embedding_bytes, err)) return false;
+        if (stage->owns_head()) {
+            w.out_norm = floats(gg, "output_norm.weight", g.n_embd, err);
+            if (!w.out_norm || !linear(gg, "output", g.n_vocab, g.n_embd, w.head, err)) return false;
+        }
+        w.layers.resize((size_t) g.n_layers);
+        for (int i = 0; i < g.n_layers; ++i) {
+            dense::Layer& l = w.layers[(size_t) i];
+            l.kind = g.kinds[(size_t) i];
+            if (stage->owns_layer(i) && !layer(gg, g, i, l, err)) return false;
+        }
+        if (network_session_) {
+            if (!configure_rope(gg, g, req, err)) return false;
+            auto o = run_options(gg, req.max_context, 1, 1, false, false, "fp16", 0);
+            o.network_stage = true;
+            o.layer_begin = stage->begin;
+            o.layer_end = stage->end;
+            model_ = dense::make_model(g, w, o, err);
+            if (!model_) return false;
+        }
+        reads.append(plan_);
+        return true;
+    }
+
+    // Same embedding validation and RAM/VRAM fallback in either the ordinary model or the front stage.
+    bool queue_embedding(const GgufFile& gg, const dense::Geometry& g, const model::GpuCards& cards, dense::Weights& w,
+                         uint64_t& embd_bytes, std::string& err) {
+        const TensorInfo* te = gg.find("token_embd.weight");
+        if (!te || ((int) te->type != kTypeBf16 && !is_mmq_linear_type(te->type))) {
+            err = "qwen35: token_embd.weight is missing or unsupported type";
+            return false;
+        }
+        te = need(gg, "token_embd.weight", (int) te->type, (int64_t) g.n_embd * g.n_vocab, err);
+        if (!te) return false;
+        embd_bytes = tensor_payload_bytes(*te);
+        core::LoadItem embd_it;
+        embd_it.file = plan_file_;
+        embd_it.off = gg.data_start() + te->offset;
+        embd_it.bytes = embd_bytes;
+        core::MappedTable embd;
+        {
+            int main_dev = 0;
+            if (!cards.cards.empty()) main_dev = cards.cards[0].device;
+            else (void) cudaGetDevice(&main_dev);
+            const core::OnDevice on(main_dev);
+            auto alloc_embd = [&](uint64_t b) -> void* {
+                void* p = nullptr;
+                if (cudaMalloc(&p, b) != cudaSuccess) return nullptr;
+                embd_dev_ = p;
+                return p;
+            };
+            if (!core::alloc_mapped_or_vram(embd_bytes, embd_it, "basalt qwen35", "the token embedding", alloc_embd, embd, err))
+                return false;
+        }
+        embd_ = embd.host;
+        embd_dev_id_ = embd.device;
+        plan_.add(embd_it);
+        w.embd = static_cast<const uint16_t*>(embd.dev);
+        w.embd_type = (int) te->type;
+        w.embd_row_bytes = (size_t) (embd_bytes / (uint64_t) g.n_vocab);
+        return true;
+    }
+
+    bool plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std::string& err) {
+        const std::string& path = req.paths.front();
+        const GgufFile gg(path);
+        desc_ = describe_meta(gg);
+        dense::Geometry g = geometry(gg, err);
+        if (!err.empty()) return false;
+        if (req.spec > 16 && g.n_embd != 5120) {
+            err = "qwen35: verification windows past 16 rows require embedding width 5120";
+            return false;
+        }
+        if (!configure_rope(gg, g, req, err)) return false;
         for (const TensorInfo& t : gg.tensors()) tensors_[t.name] = t;
         moe_ = is_moe(gg);
         dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
@@ -323,39 +498,8 @@ private:
         const int H = g.n_embd;
         // Allocate the token embedding before plan_cards() so any VRAM fallback (e.g. under WSL2's ~1 GiB pinned
         // budget) is already reflected in card 0's live free VRAM when split/peer room is measured.
-        const TensorInfo* te = gg.find("token_embd.weight");
-        if (!te || ((int) te->type != kTypeBf16 && !is_mmq_linear_type(te->type))) {
-            err = "qwen35: token_embd.weight is missing or unsupported type";
-            return false;
-        }
-        te = need(gg, "token_embd.weight", (int) te->type, (int64_t) H * g.n_vocab, err);
-        if (!te) return false;
-        const uint64_t embd_bytes = tensor_payload_bytes(*te);
-        core::LoadItem embd_it;
-        embd_it.file = plan_file_;
-        embd_it.off = gg.data_start() + te->offset;
-        embd_it.bytes = embd_bytes;
-        core::MappedTable embd;
-        {
-            int main_dev = 0;
-            if (!req.gpus.cards.empty()) main_dev = req.gpus.cards[0].device;
-            else (void) cudaGetDevice(&main_dev);
-            const core::OnDevice on(main_dev);
-            auto alloc_embd = [&](uint64_t b) -> void* {
-                void* p = nullptr;
-                if (cudaMalloc(&p, b) != cudaSuccess) return nullptr;
-                embd_dev_ = p;
-                return p;
-            };
-            if (!core::alloc_mapped_or_vram(embd_bytes, embd_it, "basalt qwen35", "the token embedding", alloc_embd, embd, err))
-                return false;
-        }
-        embd_ = embd.host;
-        embd_dev_id_ = embd.device;
-        plan_.add(embd_it);   // (the token embedding is never the prompt stage's)
-        w.embd = static_cast<const uint16_t*>(embd.dev);
-        w.embd_type = (int) te->type;
-        w.embd_row_bytes = (size_t) (embd_bytes / (uint64_t) g.n_vocab);
+        uint64_t embd_bytes = 0;
+        if (!queue_embedding(gg, g, req.gpus, w, embd_bytes, err)) return false;
         if (req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
         stage_file_ = stage_plan_.file(path);
         // a layer split's later layers sit on the cards that hold them; two cards stay on the second card alone
@@ -810,6 +954,10 @@ private:
         uint64_t bytes = 0;
         for (const TensorInfo& t : gg.tensors())
             if (on_card(t.name, o, lo, hi)) bytes += weight_bytes(t);
+        return reserve_weight_bytes(bytes, err);
+    }
+
+    bool reserve_weight_bytes(uint64_t bytes, std::string& err) {
         int dev = 0;
         cudaGetDevice(&dev);
         Block& b = blocks_[dev];
@@ -872,17 +1020,27 @@ private:
         const TensorInfo* tb = ta ? need(gg, b, (int) fb->type, elems, err) : nullptr;
         if (!tb) return nullptr;
         const uint64_t slot_bytes = (uint64_t) elems * 2;
-        void* d = take(slot_bytes * 2, a, err);
+        // Match the planner. FP32 sources need twice their final BF16 space.
+        void* d = take(weight_bytes(*ta) + weight_bytes(*tb), a, err);
         if (!d) return nullptr;
         int cur_dev = 0;
         cudaGetDevice(&cur_dev);
-        uint64_t at = 0;
+        uint64_t at = 0, out = 0;
+        // Compact left-to-right after all raw loads. A write ends before the next source.
         for (const TensorInfo* t : {ta, tb}) {
-            queue(gg, *t, (char*) d + at);
-            if ((int) t->type != kTypeBf16) {
-                bf16_fixups_.push_back({(uint16_t*) ((char*) d + at), (int) t->type, elems, (size_t) tensor_payload_bytes(*t), cur_dev});
+            const int type = (int) t->type;
+            const size_t raw = (size_t) tensor_payload_bytes(*t);
+            if (type != kTypeF32 && (!kernels::embed_type_supported(type) || elems % 256 || raw > slot_bytes)) {
+                err = "qwen35: unsupported ssm_alpha/beta type or geometry";
+                return nullptr;
             }
-            at += slot_bytes;
+            auto* src = (char*) d + at;
+            auto* dst = (uint16_t*) ((char*) d + out);
+            queue(gg, *t, src);
+            if (type != kTypeBf16 || at != out)
+                bf16_fixups_.push_back({src, dst, type, elems, raw, cur_dev});
+            at += weight_bytes(*t);
+            out += slot_bytes;
         }
         dev_bytes_ += at;
         return (const uint16_t*) d;
@@ -927,7 +1085,7 @@ private:
 
     struct Nvfp4Fixup { void* w; int64_t rows; int64_t cols; int device; };
     std::vector<Nvfp4Fixup> nvfp4_fixups_;
-    struct Bf16Fixup { uint16_t* dst; int type; int64_t elems; size_t raw_bytes; int device; };
+    struct Bf16Fixup { const void* src; uint16_t* dst; int type; int64_t elems; size_t raw_bytes; int device; };
     std::vector<Bf16Fixup> bf16_fixups_;
     model::ModelDesc desc_;
     dense::ModelPtr model_;
@@ -949,6 +1107,8 @@ private:
     core::LoadPlan stage_plan_;          // the prompt split's, joined once its stage's memory is held
     core::LoadPlan* queue_to_ = &plan_;
     int plan_file_ = 0, stage_file_ = 0;
+    std::optional<std::pair<StageRole, int>> network_place_;
+    dense::Weights network_weights_;
     int split_at_ = 0;                   // the first layer on the second card (0: no split)
     std::vector<uint64_t> split_need_;   // the split's bytes on each card, as the cut counted them
     std::vector<int> bounds_;            // 0 .. n_layers when three or more cards run layers (empty: one card, or two)
@@ -966,6 +1126,17 @@ private:
 class Adapter final : public model::ModelAdapter {
 public:
     explicit Adapter(bool moe) : moe_(moe) {}
+    std::optional<int> run(program::CommonOptions& o, std::vector<program::GpuCard>& cards) const override {
+        const double role = core::exp_flag("network-stage", 0);
+        if (role == 0) return std::nullopt;
+        const double cut = core::exp_flag("network-cut", 0);
+        if (moe_ || (role != 1 && role != 2) || !std::isfinite(cut) || cut < 1 || cut > 1024 ||
+            std::trunc(cut) != cut || !o.serve || cards.size() != 1 || o.vision || o.spec > 1 || o.batch > 1 ||
+            (!o.kv.empty() && o.kv != "fp16")) return 2;
+        const core::GpuLeftRunningExit left_running;
+        Loaded engine(role == 1 ? StageRole::Front : StageRole::Rear, (int)cut);
+        return engine.run_network(o);
+    }
     const char* arch() const override { return moe_ ? "qwen35moe" : "qwen35"; }
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
@@ -1064,6 +1235,9 @@ private:
 
 std::unique_ptr<model::ModelAdapter> make_adapter() { return std::make_unique<Adapter>(false); }
 std::unique_ptr<model::ModelAdapter> make_moe_adapter() { return std::make_unique<Adapter>(true); }
+std::unique_ptr<model::LoadedModel> make_stage_weight_planner(StageRole role, int cut) {
+    return std::make_unique<Loaded>(role, cut);
+}
 
 }  // namespace basalt::models::qwen35
 

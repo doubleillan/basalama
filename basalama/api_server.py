@@ -19,7 +19,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 
-from .engine_session import BasalamaEngineSession, response_grammar
+from .engine_session import BasalamaEngineSession, deepseek_text_messages, response_grammar
+from .native_thinking import DEEPSEEK_ARCH, local_model_id, local_thinking_wire
 
 
 def make_api_server(
@@ -95,13 +96,14 @@ def make_api_server(
 
             if path == "/v1/illama/load":
                 try:
-                    model_id = str(body.get("model") or "").removeprefix("illama/").removeprefix("basalama/")
+                    model_id = local_model_id(body.get("model"))
                     if not model_id:
                         raise ValueError("model is required")
                     ctx = int(body["context"]) if body.get("context") else None
                     kv = str(body["kv"]) if body.get("kv") else None
                     engram = body.get("engram")
-                    st = session.load(model_id, engram=engram, context=ctx, kv=kv)
+                    options = {"spec_mode": body["spec_mode"]} if "spec_mode" in body else {}
+                    st = session.load(model_id, engram=engram, context=ctx, kv=kv, **options)
                     self._send_json(st)
                 except Exception as exc:
                     self._send_json({"error": {"message": str(exc)}}, 400)
@@ -137,7 +139,7 @@ def make_api_server(
             self._send_json({"error": {"message": f"Not found: {path}"}}, 404)
 
         def _handle_chat_completions(self, body: dict[str, Any]) -> None:
-            model_id = str(body.get("model") or "").removeprefix("illama/").removeprefix("basalama/")
+            model_id = local_model_id(body.get("model"))
             messages = body.get("messages")
             if not isinstance(messages, list) or not messages:
                 self._send_json({"error": {"message": "messages must be a non-empty list"}}, 400)
@@ -149,6 +151,24 @@ def make_api_server(
                 grammar = response_grammar(body.get("response_format"))
                 if grammar and body.get("continue_final_message") is not None:
                     raise ValueError("Structured output cannot continue a partially generated assistant message")
+                state = session.state
+                if state is not None and (not model_id or state.model_id == model_id):
+                    arch = state.arch
+                else:
+                    entry = session.catalog.get(model_id) if model_id else None
+                    if not entry and model_id:
+                        session.catalog.refresh()
+                        entry = session.catalog.get(model_id)
+                    arch = (entry or {}).get("arch") or ""
+                think = local_thinking_wire(body, arch=arch)
+                if think is not None and body.get("continue_final_message") is not None:
+                    raise ValueError("이어 쓰는 응답에서는 사고 시작 설정을 바꿀 수 없습니다.")
+                if arch == DEEPSEEK_ARCH:
+                    if body.get("tools") or body.get("tool_choice") not in (None, "none"):
+                        raise ValueError("이 Basalama 요청 경로의 DeepSeek는 텍스트 응답만 지원합니다.")
+                    if grammar and type(think) is int:
+                        raise ValueError("구조화된 DeepSeek 출력과 숫자 사고 강도는 함께 사용할 수 없습니다.")
+                    deepseek_text_messages(messages, think=think, continue_final=body.get("continue_final_message"))
             except (ValueError, TypeError, OverflowError) as exc:
                 self._send_json({"error": {"message": str(exc)}}, 400)
                 return
@@ -160,7 +180,6 @@ def make_api_server(
             seed = body.get("seed")
             raw_stop = body.get("stop")
             stop = [raw_stop] if isinstance(raw_stop, str) else (raw_stop if isinstance(raw_stop, list) else None)
-            think = body.get("reasoning_effort", body.get("think"))
             continue_final = body.get("continue_final_message")
             tps_limit = body.get("illama_tps_limit")
 

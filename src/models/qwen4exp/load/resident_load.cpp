@@ -103,12 +103,14 @@ int resident_load(Context& context) {
         const auto& rank = stages.empty() ? profile : profile_all;
         if (o.serve) basalt::platform::stop_memory_watchdog();
         bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
-                                                     resident_headroom, o.resident_budget, &rank);
+                                                     resident_headroom, o.resident_budget, &rank, false,
+                                                     context.expert_layers);
         std::string whole_err;
         if (!resident_ok && o.resident_soft) {
             whole_err = err;
             resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, -1, resident_headroom,
-                                                    basalt::core::FileExpertSource::kResidentWhatFits, &rank, o.serve);
+                                                    basalt::core::FileExpertSource::kResidentWhatFits, &rank, o.serve,
+                                                    context.expert_layers);
             if (resident_ok) {
                 basalt::log::warn("basalt generate", "the whole complement does not fit in RAM (%s); the hottest %.2f GiB "
                                      "are kept in RAM", whole_err.c_str(), (double) src.resident_bytes() / 1073741824.0);

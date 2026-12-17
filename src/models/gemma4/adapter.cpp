@@ -2,16 +2,25 @@
 // the pack into a Gemma4Model.
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/load_progress.hpp"
+#include "basalt/core/loader.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
 #include "basalt/program/options.hpp"
 #include "models/gemma4/meta.hpp"
 #include "models/gemma4/model.hpp"
+#include "models/gemma4/stage_protocol.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <iostream>
+#include <limits>
+#include <sstream>
 
 namespace basalt::models::gemma4 {
 namespace {
@@ -21,6 +30,107 @@ namespace {
 void pretok_gemma4(const char*, size_t size, std::vector<size_t>& ends) {
     ends.clear();
     if (size > 0) ends.push_back(size);
+}
+
+int run_dense_stage(const program::CommonOptions& o, StageRole role, int cut) {
+    constexpr const char* log = "basalt gemma4 stage";
+    Gemma4Model engine(role, cut);
+    std::unique_ptr<DenseStageSession> stage;
+    const core::GpuLeftRunningExit left_running;
+    {
+        model::LoadRequest req;
+        req.paths = {o.model};
+        req.sessions = 1;
+        req.max_context = o.max_context;
+        req.kv = o.kv;
+        req.kv_pool = false;
+        req.spec = 1;
+        req.gpus = o.gpus;
+        req.vram_reserve_given = o.vram_reserve_given;
+        req.vram_reserve_mib = o.vram_reserve_mib;
+        core::Loader loader;
+        core::LoadPlan reads;
+        std::vector<std::unique_ptr<model::ModelSession>> unused;
+        std::string err;
+        if (!loader.prepare({-1}, err)) { basalt::log::error(log, "%s", err.c_str()); return 1; }
+        core::LoadProgress::planning();
+        if (const model::Result r = engine.plan(req, reads, unused); !r.ok()) {
+            basalt::log::error(log, "%s", r.message.c_str());
+            return 1;
+        }
+        const int width = engine.geo().n_embd;
+        if (width <= 0 || (size_t) width > stage_protocol::kMaxResidualBytes / sizeof(float)) {
+            basalt::log::error(log, "residual row is outside the native handoff limit");
+            return 1;
+        }
+        if (!core::place_start(loader, reads, err)) { basalt::log::error(log, "%s", err.c_str()); return 1; }
+        if (const model::Result r = engine.attach_stage(stage); !r.ok()) {
+            basalt::log::error(log, "%s", r.message.c_str());
+            return 1;
+        }
+        core::LoadProgress::complete();
+    }
+    const StageLayout& layout = engine.stage_layout();
+    std::vector<float> residual((size_t) engine.geo().n_embd);
+    const size_t bytes = residual.size() * sizeof(float);
+    std::printf("STAGE_READY 1 %d %d %zu %lld\n", layout.lo, layout.hi, bytes, (long long) engine.context());
+    std::fflush(stdout);
+    auto reject = [](const char* why) { std::printf("STAGE_ERROR %s\n", why); std::fflush(stdout); };
+    bool poisoned = false;
+    int64_t next = 0;
+    std::string line, data;
+    while (true) {
+        const auto result = stage_protocol::read_line(std::cin, line, bytes * 2 + 100);
+        if (result == stage_protocol::Line::End) return 0;
+        if (result == stage_protocol::Line::TooLong) { reject("stage frame exceeds its limit"); return 1; }
+        if (line == "EXIT") return 0;
+        if (line == "RESET") {
+            std::string err;
+            if (poisoned || !stage->reset_stage(err)) {
+                poisoned = true;
+                reject("stage state is unavailable; restart the process");
+            } else {
+                next = 0;
+                std::printf("STAGE_RESET\n");
+                std::fflush(stdout);
+            }
+            continue;
+        }
+        if (poisoned) { reject("stage state is unavailable; restart the process"); continue; }
+        std::istringstream in(line);
+        std::string op, extra;
+        int64_t pos = -1, token = -1;
+        if (!(in >> op >> pos >> token >> data) || (in >> extra) || op != "STEP" ||
+            pos != next || pos >= engine.context() || token < 0 || token >= engine.geo().n_vocab) {
+            reject("STEP expects the next position and an in-range token");
+            continue;
+        }
+        if (layout.embedding() ? data != "-" : !stage_protocol::decode_residual(data, residual)) {
+            reject("invalid stage residual");
+            continue;
+        }
+        std::string err;
+        int32_t picked = -1;
+        try {
+            if (!stage->step_stage(pos, (int32_t) token, residual, picked, err)) poisoned = true;
+        } catch (const std::exception& e) {
+            err = e.what();
+            poisoned = true;
+        }
+        if (poisoned) {
+            if (!err.empty()) basalt::log::error(log, "%s", err.c_str());
+            reject("stage execution failed; restart the process");
+            continue;
+        }
+        ++next;
+        if (layout.embedding()) {
+            stage_protocol::encode_residual(residual, data);
+            std::printf("STAGE_HAND %lld %s\n", (long long) pos, data.c_str());
+        } else {
+            std::printf("STAGE_TOKEN %lld %d\n", (long long) pos, (int) picked);
+        }
+        std::fflush(stdout);
+    }
 }
 
 class Adapter final : public model::ModelAdapter {
@@ -107,6 +217,18 @@ public:
             o.spec = 0;
         }
         return std::nullopt;
+    }
+
+    std::optional<int> run(program::CommonOptions& o, std::vector<program::GpuCard>& cards) const override {
+        const double role = core::exp_flag("network-stage", 0);
+        if (role == 0) return std::nullopt;
+        const double cut = core::exp_flag("network-cut", 0);
+        if ((role != 1 && role != 2) || !std::isfinite(cut) || cut < 1 || cut > std::numeric_limits<int>::max() ||
+            std::trunc(cut) != cut || !o.serve || cards.size() != 1 || o.vision || o.spec > 1 || o.batch > 1) {
+            basalt::log::error("basalt gemma4 stage", "expected a dense text serve, one card and slot, no drafter, and a valid layer cut");
+            return 2;
+        }
+        return run_dense_stage(o, role == 1 ? StageRole::Front : StageRole::Rear, (int) cut);
     }
 
     // <turn|> ends a reply (<eos> the text, <|tool_response> a tool call's turn), <|turn> opens a turn, runs of <|image|>

@@ -2,10 +2,12 @@
 #include "models/deepseek41/pack.hpp"
 
 #include "models/deepseek41/engram_rows.hpp"
+#include "models/deepseek41/gguf_expert_stream.hpp"
 
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <sstream>
 #include <string_view>
 
@@ -62,6 +64,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     p.tensors.clear();
     p.experts.clear();
     p.experts_range = {};
+    p.raw_experts.reset();
     p.engram = {};
     p.vision = {};
     p.dspark = {};
@@ -217,13 +220,68 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
 
     // the experts section and its per-layer layout
     p.experts_range = p.file.range("experts");
-    if (p.experts_range.empty()) {
+    std::shared_ptr<const GgufExpertStream> raw_experts;
+    if (const Json* ref = meta.get("experts_gguf")) {
+        const Json* format = ref->get("format");
+        const Json* shard = ref->get("shard");
+        const Json* sizes = ref->get("shard_sizes");
+        if (p.file.find("experts") || p.file.find("experts.layout") || !ref->is_object() ||
+            !format || !format->is_string() || format->s != "deepseek41-iq-roles-v1" ||
+            !shard || !shard->is_string() || shard->s.size() <= 5 || !shard->s.ends_with(".gguf") ||
+            shard->s.find_first_of("/\\:") != std::string::npos ||
+            std::any_of(shard->s.begin(), shard->s.end(), [](unsigned char c) { return c < 32; }) ||
+            !sizes || !sizes->is_array() || sizes->items.empty() || sizes->count != sizes->items.size()) {
+            err = path + ": invalid or conflicting explicit experts_gguf reference";
+            return false;
+        }
+        try {
+            const auto ref_path = std::filesystem::u8path(path).parent_path() / std::filesystem::u8path(shard->s);
+            const auto utf8 = ref_path.u8string();
+            const auto files = gguf_split_paths(std::string(utf8.begin(), utf8.end()));
+            const auto directory = std::filesystem::canonical(std::filesystem::u8path(path)).parent_path();
+            for (const auto& name : files) {
+                if (std::filesystem::canonical(std::filesystem::u8path(name)).parent_path() != directory) {
+                    err = path + ": experts_gguf source must stay beside the packed model";
+                    return false;
+                }
+            }
+            const GgufModel model(files);
+            if (sizes->items.size() != model.size()) {
+                err = path + ": experts_gguf shard count mismatch";
+                return false;
+            }
+            for (size_t i = 0; i < model.size(); ++i) {
+                if (sizes->items[i].type != Json::Type::Int || sizes->items[i].neg ||
+                    sizes->items[i].u64() != model.shard(i).file_size()) {
+                    err = path + ": experts_gguf shard size mismatch";
+                    return false;
+                }
+            }
+            raw_experts = GgufExpertStream::open(model, 0, g.n_layers, err);
+            if (!raw_experts) return false;
+            if (!raw_experts->matches_model(g.n_layers, g.n_embd, g.n_ff_exp, g.n_expert)) {
+                err = path + ": experts_gguf geometry does not match the packed model";
+                return false;
+            }
+        } catch (const std::exception& e) {
+            err = path + ": experts_gguf: " + e.what();
+            return false;
+        }
+        p.experts.resize((size_t) g.n_layers);
+        for (int l = 0; l < g.n_layers; ++l) {
+            ExpertLayer& e = p.experts[(size_t) l];
+            if (!raw_experts->layer_format(l, e.gu_type, e.d_type, e.blob_bytes)) {
+                err = path + ": cannot derive the native experts_gguf format";
+                return false;
+            }
+        }
+    } else if (p.experts_range.empty()) {
         err = path + ": missing experts section";
         return false;
     }
-    std::vector<uint8_t> text;
-    if (!p.file.read("experts.layout", text, err)) return false;
-    {
+    if (!raw_experts) {
+        std::vector<uint8_t> text;
+        if (!p.file.read("experts.layout", text, err)) return false;
         std::istringstream in(std::string(text.begin(), text.end()));
         std::string line;
         p.experts.resize((size_t) g.n_layers);
@@ -421,6 +479,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         }
         e.present = true;
     }
+    if (raw_experts && !p.engram.present) {
+        err = path + ": experts_gguf still requires the packed Engram section";
+        return false;
+    }
+    p.raw_experts = std::move(raw_experts);
     return true;
 }
 

@@ -23,6 +23,7 @@ from .presets import PresetStore
 MODEL_SETTINGS_PATH = LOCAL_DIR / "model_settings.json"
 BASALT_KV_TYPES = ["fp16", "int8", "q5_1", "q4_0", "nvfp4", "fp8"]
 BASALT_KV_TYPES_BY_ARCH = {
+    "deepseek41": ["fp16", "fp8"],
     "gemma4": ["fp16", "fp8"],
     "qwen35": ["fp16", "int8", "q5_1", "nvfp4"],
     "qwen35moe": ["fp16", "int8", "q5_1", "nvfp4"],
@@ -138,6 +139,9 @@ class BasalamaController:
         own = dict(self._model_settings.get(model["id"], {}))
         default_engram_id = self.session.pick_default_engram(model) or "none"
         default_engram_label = next((r["label"] for r in mv["engram"] if r["id"] == default_engram_id), "없음")
+        native_pack = model.get("arch") == "deepseek41" and model.get("format") == "basalt-pack"
+        embedded_dspark = native_pack and model.get("dspark_embedded") is True
+        plain_lookup = not embedded_dspark and (model.get("arch") != "deepseek41" or native_pack)
 
         # Annotate modules dict with exact fields expected by illama's chat settings dialog
         rank_rows = [{"id": "auto", "label": "자동 / 기존 설정", "compatibility": "compatible", "reason": ""}] + list(mv["rank"])
@@ -145,9 +149,9 @@ class BasalamaController:
             **mv,
             "rank": rank_rows,
             "supported": True,
-            "mtp_supported": True,
-            "mmproj_supported": True,
-            "engram_supported": True,
+            "mtp_supported": not native_pack,
+            "mmproj_supported": not native_pack,
+            "engram_supported": not native_pack,
             "note": "",
             "default_rank": "auto",
             "current_rank": "자동",
@@ -156,7 +160,7 @@ class BasalamaController:
             "default_engram": default_engram_id,
             "current_mtp": "내장 MTP" if model.get("mtp") else "없음",
             "current_mmproj": "없음",
-            "current_engram": default_engram_label,
+            "current_engram": "내장 Engram" if native_pack else default_engram_label,
             "mmproj_registration_supported": False,
             "mmproj_devices": ["cpu", "cuda"],
             "default_mmproj_device": "cuda",
@@ -215,10 +219,10 @@ class BasalamaController:
             "native": False,
             "preset": False,
             "effective_threads": own.get("threads"),
-            "draft": True,
+            "draft": plain_lookup,
             "mtp": bool(model.get("mtp")),
-            "dspark": False,
-            "draft_max": 16,
+            "dspark": embedded_dspark,
+            "draft_max": 8 if embedded_dspark else 16,
             "kv_v": True,
             "expert_prediction": model.get("arch") == "qwen4exp",
             "context_length": model.get("context_length"),
@@ -237,6 +241,12 @@ class BasalamaController:
         if not model:
             raise ValueError(f"모델을 찾을 수 없습니다: {model_id}")
 
+        if "dspark" in settings and settings["dspark"] not in (None, ""):
+            if type(settings["dspark"]) is not bool:
+                raise ValueError("DSpark 설정은 켜기 또는 끄기여야 합니다.")
+            if settings["dspark"] and not model.get("dspark_embedded"):
+                raise ValueError("DSpark에는 드래프터가 내장된 DeepSeek .basalt 팩이 필요합니다.")
+
         # Validate explicit module selections
         clean_mods: dict[str, Optional[str]] = {}
         for key in ("engram-module", "mmproj-module", "mtp-module", "rank-module"):
@@ -252,6 +262,10 @@ class BasalamaController:
                 merged.pop(k, None)
             else:
                 merged[k] = v
+        if model.get("dspark_embedded") and merged.get("dspark") is True:
+            maximum = merged.get("draft-max", 4)
+            if type(maximum) is not int or not 2 <= maximum <= 8:
+                raise ValueError("내장 DSpark의 검증 단계는 2~8 사이 정수여야 합니다.")
         if merged.get("kv-cache") or merged.get("kv-cache-v"):
             resolve_basalt_kv(
                 str(model.get("arch") or ""),

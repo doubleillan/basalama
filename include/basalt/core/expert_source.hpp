@@ -16,6 +16,7 @@
 #pragma once
 
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/expert_layer_range.hpp"
 #include "basalt/core/hit_hook.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/ram_load.hpp"
@@ -63,12 +64,13 @@ inline constexpr uint64_t kNoCacheComplement = ~uint64_t{0};
 /// Kept CPU-only so selection and byte accounting can be tested without initializing a GPU.
 /// `expert_bytes`, when given ([layer * n_expert + expert]), packs each expert's exact size instead of the layer's slot
 /// stride; the offsets stay the experts' places in the compact copy.
+/// A restricted range leaves foreign experts absent without changing the global offsets-table geometry.
 bool make_cache_complement_plan(
     int64_t n_layers, int64_t n_expert, const std::vector<uint64_t>& layer_blob_bytes,
     const std::vector<std::pair<int32_t, int32_t>>& primary_gpu_pairs,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs,
     std::vector<uint64_t>& offsets, uint64_t& bytes, std::string& err,
-    const std::vector<uint64_t>* expert_bytes = nullptr);
+    const std::vector<uint64_t>* expert_bytes = nullptr, ExpertLayerRange layers = {});
 
 /// Resolve one blob through the compact copy when present, otherwise preserve its exact mapped-file fallback.
 const uint8_t* cache_complement_blob_or_fallback(
@@ -283,7 +285,8 @@ public:
         LoadPlan& reads, const ExpertCache& cache, std::string& err, bool pin = true,
         const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs = {}, int64_t lend_from_slot = -1,
         uint64_t headroom_bytes = 8ull << 30, uint64_t budget_bytes = 0,
-        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr, bool allow_empty = false);
+        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr, bool allow_empty = false,
+        ExpertLayerRange layers = {});
     bool finish_complement(bool unbuffered, std::string& err);
     /// The bytes of a planned copy its step registers with the driver once its reads have landed (0 when there is none
     /// or it is registered): a tier sized before then leaves their mapping free (pin_mapping_bytes).

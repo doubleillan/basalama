@@ -125,3 +125,186 @@ def test_remote_mutation_failure_poisoned_until_reset():
             with pytest.raises(StageError, match="restart required"):
                 runner.reset()
             assert runner.poisoned and worker.poisoned
+
+
+class LeaseClock:
+    def __init__(self):
+        self.now = 100.0
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+class LeaseNative:
+    stage = 2
+    shape = {"lo": 2, "hi": 4, "width": 2, "context": 8}
+
+    def __init__(self):
+        self.steps = []
+        self.reset_calls = 0
+        self.fail_reset = False
+        self.step_gate = None
+
+    def step(self, pos, token, hidden):
+        self.steps.append((pos, token, hidden))
+        if self.step_gate is not None:
+            self.step_gate()
+        return token + 1
+
+    def reset(self):
+        self.reset_calls += 1
+        if self.fail_reset:
+            raise StageError("fixture reset failure")
+        self.steps.clear()
+
+
+def lease_fixture():
+    clock = LeaseClock()
+    native = LeaseNative()
+    worker = StageWorker(native, "fixture-sha256", 4, 2, lease_seconds=10, clock=clock)
+    return worker, native, clock
+
+
+def open_request(worker, name):
+    return dict(op="open", session=name * 32, id=0, identity=worker.identity)
+
+
+def step_request(name, step=1, token=2):
+    return dict(op="step", session=name * 32, id=step, pos=step - 1, token=token, hidden=f"{token:04x}")
+
+
+def test_idle_lease_recovers_lost_open_and_rejects_retired_owner():
+    worker, native, clock = lease_fixture()
+    first = open_request(worker, "a")
+    second = open_request(worker, "b")
+    worker.handle(first)  # Pretend the open response never got to the coordinator.
+    clock.advance(8)
+    assert worker.handle(first) == {"opened": True}  # Exact retry is safe and renews.
+    clock.advance(9)
+    with pytest.raises(StageError, match="already owned"):
+        worker.handle(second)
+    clock.advance(1)
+    with pytest.raises(StageError, match="already owned"):
+        worker.handle(first)
+    with pytest.raises(StageError, match="topology mismatch"):
+        worker.handle(dict(second, identity={}))
+    assert native.reset_calls == 0
+    assert worker.handle(second) == {"opened": True}
+    assert native.reset_calls == 1
+    assert worker.handle(step_request("b", token=4)) == {"token": 5}
+    for request in (
+        first,
+        step_request("a"),
+        dict(op="reset", session="a" * 32, id=2),
+        dict(op="release", session="a" * 32, id=2),
+        dict(op="heartbeat", session="a" * 32),
+    ):
+        with pytest.raises(StageError):
+            worker.handle(request)
+    assert worker.owner == "b" * 32 and worker.pos == 1 and worker.last_id == 1
+    assert native.steps == [(0, 4, "0004")] and native.reset_calls == 1
+
+
+def test_inflight_step_outlives_lease_and_lost_reply_is_deduplicated():
+    worker, native, clock = lease_fixture()
+    worker.handle(open_request(worker, "a"))
+    entered = threading.Event()
+    unblock = threading.Event()
+    contender_started = threading.Event()
+    contender_finished = threading.Event()
+    replies = []
+    takeover_errors = []
+
+    def stall():
+        entered.set()
+        assert unblock.wait(timeout=3)
+
+    def contender():
+        contender_started.set()
+        try:
+            worker.handle(open_request(worker, "b"))
+        except StageError as exc:
+            takeover_errors.append(str(exc))
+        finally:
+            contender_finished.set()
+
+    native.step_gate = stall
+    request = step_request("a")
+    first = threading.Thread(target=lambda: replies.append(worker.handle(request)), daemon=True)
+    other = threading.Thread(target=contender, daemon=True)
+    first.start()
+    try:
+        assert entered.wait(timeout=1)
+        clock.advance(11)  # Lease would expire if a native mutation weren't in flight.
+        other.start()
+        assert contender_started.wait(timeout=1)
+        assert not contender_finished.wait(timeout=0.05)
+    finally:
+        unblock.set()
+        first.join(timeout=2)
+        if other.ident is not None:
+            other.join(timeout=2)
+    assert not first.is_alive() and not other.is_alive()
+    assert replies == [{"token": 3}]  # Discard it, as if the wire reply were lost.
+    assert takeover_errors == ["worker already owned or invalid open"]
+    assert native.reset_calls == 0
+    assert worker.handle(request) == {"token": 3}
+    assert len(native.steps) == 1 and worker.pos == 1
+    clock.advance(10)
+    assert worker.handle(open_request(worker, "b")) == {"opened": True}
+    assert native.reset_calls == 1 and native.steps == []
+    with pytest.raises(StageError, match="does not own"):
+        worker.handle(request)
+
+
+def test_valid_progress_and_heartbeat_renew_without_changing_sequence():
+    worker, native, clock = lease_fixture()
+    worker.handle(open_request(worker, "a"))
+    clock.advance(9)
+    first = step_request("a")
+    worker.handle(first)
+    clock.advance(9)
+    with pytest.raises(StageError, match="live worker lease"):
+        worker.handle(dict(op="heartbeat", session="b" * 32))
+    assert worker.handle(dict(op="heartbeat", session="a" * 32)) == {"alive": True}
+    assert worker.last_request == first and worker.last_id == 1 and worker.pos == 1
+    clock.advance(9)
+    assert worker.handle(step_request("a", step=2)) == {"token": 3}
+    clock.advance(10)
+    with pytest.raises(StageError, match="live worker lease"):
+        worker.handle(dict(op="heartbeat", session="a" * 32))
+    assert worker.handle(open_request(worker, "b")) == {"opened": True}
+    assert native.reset_calls == 1
+
+
+def test_failed_takeover_reset_keeps_worker_closed_until_restart():
+    worker, native, clock = lease_fixture()
+    worker.handle(open_request(worker, "a"))
+    worker.handle(step_request("a"))
+    native.fail_reset = True
+    clock.advance(10)
+    with pytest.raises(StageError, match="takeover reset failed"):
+        worker.handle(open_request(worker, "b"))
+    assert worker.owner == "a" * 32 and worker.pos == 1 and worker.poisoned
+    assert native.steps == [(0, 2, "0002")]
+    native.fail_reset = False
+    with pytest.raises(StageError, match="restart required"):
+        worker.handle(open_request(worker, "c"))
+    assert native.reset_calls == 1
+
+
+def test_release_retry_stays_idempotent_after_owner_clears():
+    worker, native, clock = lease_fixture()
+    worker.handle(open_request(worker, "a"))
+    release = dict(op="release", session="a" * 32, id=1)
+    assert worker.handle(release) == {"reset": True}
+    clock.advance(20)
+    assert worker.handle(release) == {"reset": True}
+    assert native.reset_calls == 1
+    assert worker.handle(open_request(worker, "b")) == {"opened": True}
+    with pytest.raises(StageError, match="does not own"):
+        worker.handle(release)
+    assert native.reset_calls == 1

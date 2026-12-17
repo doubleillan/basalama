@@ -144,6 +144,7 @@ def _pc_web_profile(controller: BasalamaController) -> dict[str, Any]:
                 "structure": m.get("structure", "unknown"),
                 "expert_count": m.get("expert_count"),
                 "engram_embedded": bool(m.get("engram_embedded")),
+                "dspark_embedded": bool(m.get("dspark_embedded")),
                 "vision": False,
                 "draft": bool(m.get("mtp")),
                 "native": False,
@@ -191,6 +192,7 @@ def _local_manager_origin(client: str, host: str, port: int) -> str | None:
 def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_split: ManagerNativeSplit | None = None):
     csrf_token = "basalama-local-csrf"
     native_split_token = secrets.token_urlsafe(32) if native_split else ""
+    native_split_generation = threading.Lock()
 
     class BasalamaUnifiedHandler(chat_mod.Handler):
         def _send_manager_json(self, obj: Any, status: int = 200) -> None:
@@ -245,7 +247,12 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                 elif sub.endswith("/check") and not body:
                     answer = native_split.check()
                 elif sub.endswith("/generate") and set(body) == {"prompt", "max_tokens"}:
-                    answer = native_split.generate(body["prompt"], body["max_tokens"])
+                    if not native_split_generation.acquire(blocking=False):
+                        raise RuntimeError("분산 추론이 이미 실행 중입니다.")
+                    try:
+                        answer = native_split.generate(body["prompt"], body["max_tokens"])
+                    finally:
+                        native_split_generation.release()
                 else:
                     raise ValueError("지원하지 않는 분산 테스트 요청입니다.")
                 self._send_manager_json(answer)
@@ -381,19 +388,33 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                         same = prior if prior and prior.get("model_id") == mid else {}
                         defaults = controller.get_saved_model_settings(mid)
                         modules = _manager_preset_modules(model, body.get("rows"))
-                        spec_mode = str(body.get("spec_mode") or same.get("spec_mode") or
-                                        ("lookup" if defaults.get("draft") is True else "off"))
-                        if spec_mode not in {"off", "lookup", "mtp", "dflash", "dflash2"}:
+                        embedded_dspark = (model.get("arch") == "deepseek41" and model.get("format") == "basalt-pack"
+                                            and model.get("dspark_embedded") is True)
+                        if embedded_dspark:
+                            default_mode = "dspark" if defaults.get("dspark") is True else "off"
+                        else:
+                            default_mode = "lookup" if defaults.get("draft") is True else "off"
+                        spec_mode = str(body.get("spec_mode") or same.get("spec_mode") or default_mode)
+                        if spec_mode not in {"off", "lookup", "mtp", "dflash", "dflash2", "dspark"}:
                             raise ValueError("추측 디코딩 모드를 확인하십시오.")
-                        if spec_mode in {"dflash", "dflash2"}:
+                        selected_draft = modules.get("mtp-module") not in (None, "none")
+                        if spec_mode == "dspark":
+                            if not embedded_dspark or selected_draft:
+                                raise ValueError("DSpark는 드래프터가 내장된 DeepSeek .basalt 팩만 지원합니다.")
+                        elif spec_mode == "lookup" and embedded_dspark:
+                            raise ValueError("DSpark 내장 팩은 lookup 단독을 지원하지 않습니다.")
+                        elif spec_mode in {"dflash", "dflash2"}:
                             if model.get("arch") != "qwen4exp":
                                 raise ValueError("현재 이 런타임에서 DFlash2는 Qwen4 모델만 지원합니다.")
-                            if modules.get("mtp-module") in (None, "none"):
+                            if not selected_draft:
                                 raise ValueError("DFlash2 모듈을 명시적으로 선택하십시오.")
-                        elif modules.get("mtp-module") not in (None, "none"):
-                            raise ValueError("외부 추측 모듈을 사용하려면 DFlash2 모드를 선택하십시오.")
-                        if spec_mode == "mtp" and not model.get("mtp"):
-                            raise ValueError("이 모델에는 내장 MTP가 없습니다.")
+                        elif spec_mode == "mtp":
+                            if selected_draft and model.get("arch") != "qwen4exp":
+                                raise ValueError("외부 MTP는 Qwen Flash Next 모델만 지원합니다.")
+                            if not selected_draft and not model.get("mtp"):
+                                raise ValueError("호환 MTP 모듈을 선택하거나 내장 MTP가 있는 모델을 사용하십시오.")
+                        elif selected_draft:
+                            raise ValueError("외부 추측 모듈을 사용하려면 MTP 또는 DFlash2 모드를 선택하십시오.")
                         rec = controller.presets.save({
                             **same, "id": pid, "name": body.get("name"), "model_id": mid,
                             "modules": modules,
@@ -475,9 +496,14 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                         return True
                     if sub == "/api/residency/expert-activity":
                         pc = str(body.get("pc") or "local")
-                        payload = controller.session.expert_activity() if pc in ("local", "all") else {
-                            "supported": False, "live": False, "source": "unavailable", "layers": []
-                        }
+                        if native_split_generation.locked():
+                            payload = {"supported": False, "live": False, "source": "native-split-unavailable",
+                                       "scope": "none", "layers": []}
+                        elif pc not in ("local", "all"):
+                            payload = {"supported": False, "live": False, "source": "remote-unavailable",
+                                       "scope": "none", "layers": []}
+                        else:
+                            payload = {**controller.session.expert_activity(), "scope": "local"}
                         self._send_manager_json(payload)
                         return True
                     if sub == "/api/residency/rank-order" or (sub == "/api/residency/slot-limits" and "limits" not in body):

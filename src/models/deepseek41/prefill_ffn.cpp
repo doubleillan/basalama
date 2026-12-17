@@ -19,7 +19,6 @@
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
 #include "models/deepseek41/model.hpp"
@@ -390,8 +389,7 @@ public:
                     for (size_t i; (i = next.fetch_add(1)) < from_file.size();) {
                         const int q = from_file[i];
                         const int e = used[b0 + (size_t) q];
-                        const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
-                        if (!platform::pread_all(m_.experts_fd(), B.host + slot_ * (size_t) q, L.bytes, off)) read_ok = false;
+                        if (!m_.read_expert_blob(il, e, B.host + slot_ * (size_t) q, L.bytes)) read_ok = false;
                     }
                 };
                 std::vector<std::thread> th;
@@ -731,8 +729,7 @@ private:
                     cudaMemcpyAsync(B.blobs, src.pinned, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
                 } else {
                     cudaEventSynchronize(B.copied);
-                    const uint64_t off = m_.pack().experts_range.offset + el.blob_offset(e);
-                    if (!platform::pread_all(m_.experts_fd(), B.host, (size_t) ebytes, off)) {
+                    if (!m_.read_expert_blob(il, e, B.host, (size_t) ebytes)) {
                         err = "deepseek41: short read of an STQ expert blob";
                         return false;
                     }
@@ -1409,8 +1406,7 @@ private:
                 std::atomic<size_t> next{i0};
                 auto worker = [&] {
                     for (size_t i; (i = next.fetch_add(1)) < i1;) {
-                        const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) list[i] * el.blob_bytes;
-                        if (!platform::pread_all(m_.experts_fd(), at(i), el.blob_bytes, off)) ok = false;
+                        if (!m_.read_expert_blob(tier_lo_ + l, list[i], at(i), el.blob_bytes)) ok = false;
                     }
                 };
                 std::vector<std::thread> th;

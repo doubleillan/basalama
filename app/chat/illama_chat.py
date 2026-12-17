@@ -24,7 +24,8 @@ import math
 import math_tools
 from attachment_formats import parse_document
 from csat_bundle import parse_bundle
-from chat_generation import live_entries, GenerationStore, GenerationConflict, merge_messages as merge_generation_messages, thought_only
+from chat_generation import live_entries, GenerationStore, GenerationConflict, GenerationCancelled, merge_messages as merge_generation_messages, thought_only
+from exact_chat import EXACT_CHAT_PATHS, LIVE_CHAT_PATHS, exact_browser_owner, valid_selector, valid_live_selector
 
 # API 연결·로컬 추론·생각 설정·속도 표시 모듈(api_providers.py 등)과 그 화면(web/api-settings.js 등)은 이 폴더에 있다.
 SHARED_WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -886,6 +887,14 @@ HTML = r"""
       margin-top: 9px;
     }
 
+    .literal-live-row:not([hidden]) {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 6px;
+    }
+
     .attach-btn {
       width: 40px;
       min-width: 40px;
@@ -1284,6 +1293,10 @@ HTML = r"""
         <textarea id="input" placeholder="메시지 입력"></textarea>
         <button id="sendStopBtn" class="send-stop-btn primary" onclick="handleSendStop()" aria-label="보내기" title="보내기">↑</button>
       </div>
+      <div id="literalLiveRow" class="literal-live-row" hidden>
+        <button id="literalLiveBtn" class="msg-action-btn primary-lite" type="button" onclick="sendLiveInput()">추론에 추가</button>
+        <span id="literalLiveState" role="status"></span>
+      </div>
 
       <div class="composer-controls-row">
         <button id="attachBtn" class="attach-btn" type="button" onclick="openAttachmentPicker()" aria-label="파일 첨부" title="파일 첨부">+</button>
@@ -1459,6 +1472,9 @@ const modelSelect = document.getElementById("modelSelect");
 const statusEl = document.getElementById("status");
 const gpuStatusEl = document.getElementById("gpuStatus");
 const sendStopBtn = document.getElementById("sendStopBtn");
+const literalLiveRow = document.getElementById("literalLiveRow");
+const literalLiveBtn = document.getElementById("literalLiveBtn");
+const literalLiveState = document.getElementById("literalLiveState");
 const attachBtn = document.getElementById("attachBtn");
 const attachmentInput = document.getElementById("attachmentInput");
 const pendingAttachmentsEl = document.getElementById("pendingAttachments");
@@ -2034,13 +2050,25 @@ function render(followLatest = true) {
     }
 
     if (m.role === "assistant") {
+      const exact = exactContinuationFor(index);
       const continueBtn = document.createElement("button");
       continueBtn.className = "msg-action-btn primary-lite";
-      continueBtn.textContent = "continue";
+      continueBtn.textContent = exact ? "프롬프트로 이어쓰기" : "continue";
       continueBtn.onclick = async (e) => {
         e.stopPropagation();
         await continueFromAssistant(index);
       };
+      if (exact) {
+        const exactBtn = document.createElement("button");
+        exactBtn.className = "msg-action-btn primary-lite";
+        exactBtn.textContent = "정확히 이어쓰기";
+        exactBtn.title = "중단한 모델 상태에서 이어갑니다. 새 프롬프트를 보내지 않습니다.";
+        exactBtn.onclick = async (e) => {
+          e.stopPropagation();
+          await exactContinue(exact);
+        };
+        actions.appendChild(exactBtn);
+      }
       actions.appendChild(continueBtn);
 
       const rewindBtn = document.createElement("button");
@@ -2829,8 +2857,8 @@ function renderRunSettings(view) {
     const specSec = makeSection("추측 디코딩 (Speculative 가속)");
     if (view.draft && !view.native) specSec.grid.append(row(view.mtp ? "추측 (MTP·초안 모델 + lookup)" : "추측 (lookup)", onOff("draft", own.draft, "기본값 (켜기)")));
     if (view.dspark) specSec.grid.append(row("DSpark (lookup과 자동 선택)", onOff("dspark", own.dspark, "기본값 (끄기)")));
-    if (view.draft) {
-      const draft = document.createElement("input"); draft.type = "number"; draft.dataset.k = "draft-max"; Object.assign(draft, {min: 1, max: view.draft_max || 16, step: 1});
+    if (view.draft || view.dspark) {
+      const draft = document.createElement("input"); draft.type = "number"; draft.dataset.k = "draft-max"; Object.assign(draft, {min: view.dspark ? 2 : 1, max: view.draft_max || 16, step: 1});
       draft.placeholder = "기본값"; draft.value = own["draft-max"] ?? "";
       specSec.grid.append(row("추측 토큰 수", draft));
     }
@@ -3018,72 +3046,182 @@ function setSending(value) {
 
 const liveDrafts = new Map();
 let livePhase = false;
+let literalText = '';
 function canSendLive() {
-  return isSending && livePhase && currentGenerationId && inputEl.value.trim();
+  return isSending && livePhase && currentGenerationId && !liveDrafts.has(currentGenerationId) && inputEl.value.trim();
 }
 function refreshComposerButton() {
-  const sending = !isSending || canSendLive();
+  const sending = !isSending;
   sendStopBtn.classList.toggle('running',!sending);
   sendStopBtn.classList.toggle('primary',!!sending);
   sendStopBtn.textContent = sending ? '↑' : '■';
-  sendStopBtn.title = sending ? (isSending ? '추론 중 메시지 보내기' : '보내기') : '중지';
+  sendStopBtn.title = sending ? '보내기' : '중지';
   sendStopBtn.setAttribute('aria-label',sendStopBtn.title);
+  literalLiveRow.hidden = !livePhase && !literalText;
+  literalLiveBtn.hidden = !livePhase;
+  literalLiveBtn.disabled = !canSendLive();
+  literalLiveState.textContent = literalText;
 }
 async function sendLiveInput() {
   if (!canSendLive()) return;
-  const job = currentGenerationId, chat = currentChatId, text = inputEl.value;
-  let draft=liveDrafts.get(job);
-  if (draft?.busy || draft?.accepted) {
-    setStatus('이전 입력을 반영 중입니다.');
+  const job = currentGenerationId, chat = currentChatId, controller = currentController;
+  const isCurrent = () => job === currentGenerationId && chat === currentChatId && controller === currentController;
+  const id=Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('');
+  const text=inputEl.value;
+  liveDrafts.set(job,{id,text});
+  literalText='입력 제출 중…';
+  refreshComposerButton();
+  try {
+    const res=await fetch('/api/chat/live-input',{method:'POST',headers:chatRequestHeaders(),cache:'no-store',
+      body:JSON.stringify({chat_id:chat,generation_id:job,request_id:currentGenerationRequestId,
+        model:modelSelect.value,input_id:id,text})});
+    const data=await res.json();
+    if (!isCurrent() || liveDrafts.get(job)?.id !== id) return;
+    if (!res.ok) {
+      liveDrafts.delete(job);
+      literalText=data.error || '입력을 전달하지 못했습니다.';
+    } else {
+      applyLiteralReceipt(job, data.receipt, true);
+    }
+  } catch (_) {
+    if (isCurrent() && liveDrafts.get(job)?.id === id) literalText='제출 결과 확인 중…';
+    // No retry: an acknowledgement can be lost after the engine already received the input.
+  } finally { if (isCurrent()) refreshComposerButton(); }
+}
+function applyLiteralReceipt(job, note, active) {
+  const draft=liveDrafts.get(job);
+  if (!draft) return;
+  const state = note?.id === draft.id ? note.state : null;
+  if (state==='queued' && active) {
+    literalText='엔진 반영 대기 중…';
     return;
   }
-  if (!draft || draft.text!==text) {
-    const id=Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('');
-    draft={id,text}; liveDrafts.set(job,draft);
-  }
-  draft.busy=true;
-  try {
-    const res=await fetch('/chat_input',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({chat_id:chat,generation_id:job,id:draft.id,text})});
-    const data=await res.json();
-    if (!res.ok || data.state==='missed') {
-      liveDrafts.delete(job);
-      throw new Error(data.error || '사고가 끝나 입력을 전달하지 못했습니다.');
-    }
-    draft.accepted=true;
-    if (job===currentGenerationId) setStatus('추론 중 입력 반영 대기');
-  } catch (error) {
-    if (chat===currentChatId) addError(error.message);
-  } finally { draft.busy=false; }
-}
-function observeLiveInput(generation) {
-  livePhase = generation.live_input_open === true;
-  const draft=liveDrafts.get(generation.id);
-  if (!draft) return;
-  const note=generation.live_inputs?.find(x=>x.id===draft.id);
-  if (note?.state==='applied') {
+  if (state==='applied') {
     if (inputEl.value===draft.text) { inputEl.value=''; autoGrowTextarea(); }
-    liveDrafts.delete(generation.id);
-  } else if (note?.state==='missed' || !generation.active) {
-    liveDrafts.delete(generation.id);
-    addError('사고가 끝나 입력을 전달하지 못했습니다. 작성한 글은 입력창에 남습니다.');
+    literalText='현재 추론에 반영됨';
+  } else if (state==='interrupted') {
+    literalText='입력이 중단됨 ('+note.committed+'/'+note.total+'토큰 반영). 입력창에는 원문을 남겼습니다.';
+  } else if (state==='rejected') {
+    literalText='엔진이 입력을 반영하지 않았습니다. 입력창에는 원문을 남겼습니다.';
+  } else if (state==='unconfirmed' || !active) {
+    literalText='반영 여부를 확인하지 못했습니다. 입력창에는 원문을 남겼습니다.';
+  } else {
+    return;
   }
+  liveDrafts.delete(job);
+}
+async function observeLiveInput(generation, controller, isCurrent) {
+  if (!exactChatTab || !generation.chat?.model?.startsWith('illama/') || !generation.id ||
+      (!generation.active && !liveDrafts.has(generation.id))) return;
+  const body = {chat_id:generation.chat_id, generation_id:generation.id,
+                request_id:generation.request_id, model:generation.chat.model};
+  try {
+    const res = await fetch('/api/chat/live-input-status',{method:'POST',headers:chatRequestHeaders(),
+      signal:controller.signal,cache:'no-store',body:JSON.stringify(body)});
+    const info = res.ok ? await res.json() : {};
+    if (!isCurrent()) return;
+    livePhase = generation.active && info.available === true && modelSelect.value === body.model;
+    applyLiteralReceipt(generation.id, info.last, generation.active);
+  } catch (_) {
+    if (!isCurrent()) return;
+    livePhase = false;
+    if (!generation.active) applyLiteralReceipt(generation.id, null, false);
+  } finally { if (isCurrent()) refreshComposerButton(); }
 }
 function handleSendStop() {
-  if (canSendLive()) void sendLiveInput();
-  else if (isSending) abortRequest();
+  if (isSending) abortRequest();
   else sendMessage();
 }
 
 let currentGenerationId = null;
 let currentGenerationRequestId = null;
 let chatOpenRevision = 0;
+// A full reload creates a different token. It never goes into chat history or Web Storage.
+const exactChatTab = (
+  location.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(location.hostname) &&
+  typeof globalThis.crypto?.getRandomValues === 'function'
+) ? Array.from(crypto.getRandomValues(new Uint8Array(32)), x=>x.toString(16).padStart(2,'0')).join('') : null;
+let exactChatCandidate = null;
+let exactChatSubmitting = false;
+
+function chatRequestHeaders() {
+  return exactChatTab ? {'Content-Type':'application/json', 'X-Basalama-Exact-Tab':exactChatTab}
+                      : {'Content-Type':'application/json'};
+}
+
+function exactContinuationFor(index) {
+  const c = exactChatCandidate, m = messages[index];
+  return c && !isSending && c.chat_id === currentChatId && c.revision === chatOpenRevision &&
+    c.model === modelSelect.value && index === messages.length - 1 && index === c.index &&
+    m?.content === c.content && (m?.thinking || '') === c.thinking ? c : null;
+}
+
+async function findExactContinuation(chatId, generation, controller) {
+  if (!exactChatTab || generation.state !== 'cancelled' || !generation.chat?.model?.startsWith('illama/')) return;
+  const rev = chatOpenRevision;
+  const selector = {chat_id:chatId, generation_id:generation.id, request_id:generation.request_id, model:generation.chat.model};
+  try {
+    const res = await fetch('/api/chat/exact-status', {method:'POST', headers:chatRequestHeaders(),
+      signal:controller.signal, cache:'no-store', body:JSON.stringify(selector)});
+    const data = await res.json();
+    if (!res.ok || typeof data.handle !== 'string' || chatId !== currentChatId ||
+        rev !== chatOpenRevision || currentController !== controller) return;
+    const index = messages.length - 1;
+    const m = messages[index];
+    if (m?.role !== 'assistant') return;
+    exactChatCandidate = {selector, ...selector, handle:data.handle,
+                         revision:rev, index, content:m.content, thinking:m.thinking || ''};
+    render(false);
+  } catch (_) { /* No attested checkpoint means the distinct button remains hidden. */ }
+}
+
+async function exactContinue(candidate) {
+  if (exactContinuationFor(candidate.index) !== candidate) return;
+  exactChatCandidate = null;
+  const chatId = currentChatId;
+  const controller = new AbortController();
+  currentController = controller;
+  exactChatSubmitting = true;
+  setSending(true);
+  setStatus('정확히 이어쓰기 준비 중…');
+  render(false);
+  try {
+    const res = await fetch('/api/chat/exact-continue', {method:'POST', headers:chatRequestHeaders(),
+      signal:controller.signal, cache:'no-store', body:JSON.stringify({...candidate.selector,handle:candidate.handle})});
+    const data = await res.json();
+    if (currentChatId !== chatId || currentController !== controller) return;
+    exactChatSubmitting = false;
+    if (!res.ok) {
+      setStatus('정확히 이어쓰지 못했습니다.');
+      addError(data.error || '원래 모델 상태를 이어갈 수 없습니다. 새 요청은 보내지 않았습니다.');
+      return;
+    }
+    await watchChatGeneration(chatId, data.generation, controller);
+  } catch (error) {
+    if (error.name !== 'AbortError' && currentChatId === chatId && currentController === controller) {
+      // A lost POST acknowledgement is never retried with a spent one-shot handle.
+      exactChatSubmitting = false;
+      await watchChatGeneration(chatId, null, controller);
+    }
+  } finally {
+    if (currentController === controller) {
+      exactChatSubmitting = false;
+      currentController = null;
+      currentGenerationId = null;
+      currentGenerationRequestId = null;
+      setSending(false);
+    }
+  }
+}
 
 function detachGenerationView() {
   const controller = currentController;
   currentController = null;
   currentGenerationId = null;
   currentGenerationRequestId = null;
+  literalText = '';
+  liveDrafts.clear();
+  exactChatSubmitting = false;
   if (controller) controller.abort(); // Detach this view, not the server-owned job.
   setSending(false);
 }
@@ -3111,15 +3249,20 @@ async function watchChatGeneration(chatId, first, controller = new AbortControll
           generation = data.generation;
         }
         if (!isCurrent()) return;
+        if (exactChatCandidate && (generation.id !== exactChatCandidate.generation_id || generation.active))
+          exactChatCandidate = null;
+        if (generation.id !== currentGenerationId) { literalText = ''; livePhase = false; }
         currentGenerationId = generation.id || null;
         currentGenerationRequestId = generation.request_id || null;
-        observeLiveInput(generation);
+        await observeLiveInput(generation, controller, isCurrent);
+        if (!isCurrent()) return;
         applyGenerationView(generation);
         setSending(!!generation.active);
         if (!generation.active) {
           setStatus(generation.state === 'cancelled' ? '중지됨' :
                     ['failed','interrupted'].includes(generation.state) ? '생성 오류' : 'ready');
           if (generation.error && generation.state !== 'cancelled') addError(generation.error);
+          await findExactContinuation(chatId, generation, controller);
           await refreshChatsKeepCurrent();
           return;
         }
@@ -3159,6 +3302,7 @@ async function resumeChatGeneration(chatId) {
 }
 
 async function abortRequest() {
+  if (exactChatSubmitting) return; // The one-shot POST is still awaiting its server-owned job ID.
   if (!currentGenerationId && !currentGenerationRequestId) {
     currentController?.abort(); // Attachment upload, before a generation was submitted.
     setStatus('중지됨');
@@ -3166,7 +3310,7 @@ async function abortRequest() {
   }
   const chatId = currentChatId;
   try {
-    const res = await fetch('/chat_cancel', {method:'POST', headers:{'Content-Type':'application/json'},
+    const res = await fetch('/chat_cancel', {method:'POST', headers:chatRequestHeaders(),
       body:JSON.stringify({chat_id:chatId, generation_id:currentGenerationId, request_id:currentGenerationRequestId})});
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || '중지 요청 실패');
@@ -3209,7 +3353,7 @@ async function generateAssistantFromCurrentHistory(extra = {}) {
     // The server owns model preparation too; switching tabs cannot interrupt it.
     while (isCurrent()) {
       try {
-        const res = await fetch('/chat', {method:'POST', headers:{'Content-Type':'application/json'},
+        const res = await fetch('/chat', {method:'POST', headers:chatRequestHeaders(),
           signal:controller.signal, body:JSON.stringify(body)});
         const data = await res.json();
         if (!isCurrent()) return;
@@ -4107,11 +4251,13 @@ def delete_chat(chat_id):
         return True
 
 
-def json_response(handler, payload, status=200):
+def json_response(handler, payload, status=200, *, private=False):
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(body)))
+    if private:
+        handler.send_header("Cache-Control", "no-store")
     handler.end_headers()
     handler.wfile.write(body)
 
@@ -4378,8 +4524,11 @@ def execute_chat_generation(data, job):
     model = str(data.get("model", "") or chat.get("model", ""))
     model = local_inference().nodes.resolve_model("local", model)
     messages = sanitize_messages(data.get("messages", []))
+    exact_resume = job.exact_resume
     selection = data.get("thinking_selection")
-    if selection is not None:
+    if exact_resume is not None:
+        think = None
+    elif selection is not None:
         think = selected_value(THINKING_REGISTRY.get(model), selection)
     else:
         think = data.get("think", False)
@@ -4433,7 +4582,8 @@ def execute_chat_generation(data, job):
     continuing_thought = hidden_continue and data.get('append_to_index') == len(messages) - 1 and thought_only(target)
     resume_reasoning = continuing_thought and native_reasoning
     search_results = []
-    ollama_messages = compact_for_ollama(messages[:-1] if resume_reasoning else messages, chat_id=chat.get("id"))
+    ollama_messages = [] if exact_resume is not None else compact_for_ollama(
+        messages[:-1] if resume_reasoning else messages, chat_id=chat.get("id"))
 
     if continuing_thought:
         search_results = target.get('search_results') or []
@@ -4546,24 +4696,40 @@ def execute_chat_generation(data, job):
     inference_started = time.perf_counter()
     job.publish({"type": "start", "chat_id": chat["id"], "search_results": search_results})
     content_parts, thinking_parts, result = [], [], {}
-    with closing(stream_with_math_tools(payload, chat["id"], math_tools_enabled, timeout=600,
-            output_budget=output_ctx if hidden_continue else None,
-            progress=lambda state: job.publish({"type": "progress", **state}))) as chunks:
+    progress = lambda state: job.publish({"type": "progress", **state})
+    exact_start = (job.exact_owner and native_reasoning and not math_tools_enabled and not web_search_enabled
+                   and not hidden_continue and data.get("append_to_index") is None
+                   and not any(m.get("attachments") for m in messages)
+                   and options.get("temperature") == 0 and options.keys() == {"num_predict", "num_ctx", "temperature"})
+    if exact_resume is not None or exact_start:
+        chunk_source = local_inference().private_native_chat(model, payload, job.cancelled, resume=exact_resume,
+                                                             max_tokens=output_ctx, progress=progress,
+                                                             literal_observer=job.read_literal_receipt if exact_start else None)
+    else:
+        chunk_source = stream_with_math_tools(payload, chat["id"], math_tools_enabled, timeout=600,
+                output_budget=output_ctx if hidden_continue else None, progress=progress)
+    with closing(chunk_source) as chunks:
         for chunk in chunks:
-            job.check_cancelled()
+            native_drain = chunk.get("_native_exact") is True
+            if not native_drain:
+                job.check_cancelled()
             delta = chunk.get("message") or {}
             content = delta.get("content") or ""
             reasoning = delta.get("thinking") or ""
             content_parts.append(content)
             thinking_parts.append(reasoning)
-            result.update({key: value for key, value in chunk.items() if key != "message"})
+            result.update({key: value for key, value in chunk.items() if key != "message" and not key.startswith("_")})
             job.publish({"type": "delta" if content or reasoning else "artifacts" if "math_artifacts" in chunk else "ping",
                          "content": content, "thinking": reasoning,
                          **({"forced_thought":chunk["forced_thought"]} if "forced_thought" in chunk else {}),
                          "generation_metrics": generation_metrics(result),
                          **({"math_artifacts": clean_math_artifacts(chunk["math_artifacts"]),
                              "math_tool_results": clean_math_results(chunk.get("math_tool_results"))}
-                            if "math_artifacts" in chunk else {})})
+                            if "math_artifacts" in chunk else {})}, native_stop_drain=native_drain)
+            if native_drain and chunk.get("done") and chunk.get("_exact_stop"):
+                job.store.record_exact_stop(job, chunk["_exact_stop"])
+            if native_drain and chunk.get("done") and chunk.get("_native_cancelled"):
+                raise GenerationCancelled('사용자가 생성을 중지했습니다.')
     result["message"] = {"content": "".join(content_parts), "thinking": "".join(thinking_parts)}
     inference_seconds = max(0.0, time.perf_counter() - inference_started)
 
@@ -4571,7 +4737,7 @@ def execute_chat_generation(data, job):
     reply = message.get("content", "") or ""
     thinking = message.get("thinking", "") or ""
 
-    if not thinking:
+    if not thinking and exact_resume is None:
         fallback_thinking, fallback_reply = split_think_tags(reply)
         if fallback_thinking:
             thinking = fallback_thinking
@@ -4590,7 +4756,8 @@ def execute_chat_generation(data, job):
     }
 
     job.check_cancelled()
-    messages = merge_generation_messages(job.messages, assistant_msg, data.get("append_to_index"))
+    messages = merge_generation_messages(job.messages, assistant_msg, data.get("append_to_index"),
+                                          exact=exact_resume is not None)
     if result.get('reasoning_checkpoint') and thought_only(messages[-1]):
         path, signature = reasoning_checkpoint_location(chat['id'], model, messages)
         try:
@@ -4653,7 +4820,7 @@ def persist_chat_generation(snapshot, request):
         save_chat(current)
 
 
-CHAT_GENERATIONS = GenerationStore(get_chat, persist_chat_generation, execute_chat_generation)
+CHAT_GENERATIONS = GenerationStore(get_chat, persist_chat_generation, execute_chat_generation, legacy_live_input=False)
 
 
 def chat_generation_snapshot(chat_id):
@@ -4941,6 +5108,50 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
+        if self.path in EXACT_CHAT_PATHS or self.path in LIVE_CHAT_PATHS:
+            owner = exact_browser_owner(self)
+            native = globals().get("UNIFIED_CONTROLLER")
+            if not owner or native is None:
+                json_response(self, {"error": "이 PC의 localhost 채팅에서만 지원합니다."}, 403, private=True)
+                return
+            try:
+                literal = self.path in LIVE_CHAT_PATHS
+                if not 0 < int(self.headers.get("Content-Length", 0)) <= (32768 if literal else 4096):
+                    raise ValueError("요청 길이가 올바르지 않습니다.")
+                data = get_request_json(self)
+                if literal:
+                    submit = self.path == "/api/chat/live-input"
+                    if not valid_live_selector(data, submit):
+                        raise ValueError("유효한 채팅과 입력이 필요합니다.")
+                    job = CHAT_GENERATIONS.bound_literal(data, owner)
+                    if not job:
+                        if submit:
+                            raise GenerationConflict("이 입력은 현재 브라우저의 생성에 연결되어 있지 않습니다.")
+                        json_response(self, {"available": False, "last": None}, private=True)
+                        return
+                    read = native.session.literal_live_input_state
+                    if submit:
+                        note = job.submit_literal(data["input_id"], data["text"], read,
+                                                  native.session.submit_literal_live_input)
+                        json_response(self, {"receipt": note}, 202, private=True)
+                    else:
+                        json_response(self, job.literal_status(read), private=True)
+                    return
+                consume = self.path == "/api/chat/exact-continue"
+                if not valid_selector(data, consume):
+                    raise ValueError("유효한 중단 응답을 선택하십시오.")
+                def available(model, handle):
+                    return native.session.exact_resume_available(model.removeprefix("illama/"), handle)
+                if consume:
+                    job = CHAT_GENERATIONS.start_exact(data, owner, available)
+                    json_response(self, {"generation": job.view()}, 202, private=True)
+                else:
+                    json_response(self, CHAT_GENERATIONS.exact_status(data, owner, available), private=True)
+            except GenerationConflict as exc:
+                json_response(self, {"error": str(exc)}, 409, private=True)
+            except (TypeError, ValueError) as exc:
+                json_response(self, {"error": str(exc)}, 400, private=True)
+            return
         if self.path == "/api/record-storage" and self.record_storage_request():
             return
         if self.local_runtime_request():
@@ -5054,6 +5265,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path in ("/chat_input", "/chat_tps", "/chat_pause"):
             try:
+                if self.path == "/chat_input" and globals().get("UNIFIED_CONTROLLER") is not None:
+                    json_response(self, {"error": "이 Basalama 경로는 구형 안내문 삽입을 사용하지 않습니다."}, 501)
+                    return
                 data = get_request_json(self)
                 job = CHAT_GENERATIONS.current(data.get('chat_id'))
                 if not job or job.id != data.get('generation_id'):
@@ -5096,7 +5310,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/chat_cancel":
             try:
                 data = get_request_json(self)
-                job = CHAT_GENERATIONS.cancel(str(data.get('chat_id') or ''), str(data.get('generation_id') or ''), str(data.get('request_id') or ''))
+                job = CHAT_GENERATIONS.cancel(str(data.get('chat_id') or ''), str(data.get('generation_id') or ''),
+                                              str(data.get('request_id') or ''), exact_owner=exact_browser_owner(self))
                 json_response(self, {'generation': job.view() if job else {'state': 'cancel_requested', 'active': False}})
             except ValueError as exc:
                 json_response(self, {'error': str(exc)}, 404)
@@ -5113,7 +5328,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not data.get('model') or not data['messages']:
                     json_response(self, {'error': 'model and non-empty messages are required'}, 400)
                     return
-                job = CHAT_GENERATIONS.start(data)
+                job = CHAT_GENERATIONS.start(data, exact_owner=exact_browser_owner(self))
                 if data.get('background') is True:
                     json_response(self, {'generation': job.view()}, 202)
                 elif data.get('stream') is True:

@@ -1,0 +1,312 @@
+"""Offline signed transport coverage for DeepSeek Manager and rear worker."""
+from contextlib import contextmanager
+from dataclasses import replace
+import hashlib
+from pathlib import Path
+import struct
+from types import SimpleNamespace as NS
+
+import pytest
+
+from basalama import manager_native_split as manager
+from basalama import native_stage as wire
+from basalama import stage_model, stage_worker
+from basalama import deepseek_stage_weights as weights
+from basalama.deepseek_handoff import CACHE_LAYER_CUT, LAYER_CUT, DeepseekHandoff
+from serve.models.deepseek41 import EOS
+
+
+class Buffer:
+    def __init__(self):
+        self.data = bytearray()
+
+    def settimeout(self, seconds):
+        pass
+
+    def recv(self, count):
+        value = bytes(self.data[:count])
+        del self.data[:count]
+        return value
+
+    def sendall(self, data):
+        self.data.extend(data)
+
+
+class InMemoryConnection:
+    """Exercise the real Peer, HMAC framing and WorkerLink, without a socket."""
+    def __init__(self, link, key, audit):
+        self.incoming = Buffer()
+        self.link, self.key, self.audit = link, key, audit
+        self.nonce = bytes([len(audit.connections) + 1]) * 32
+        self.index = 0
+        self.closed = False
+        wire.frame_write(self.incoming, self.nonce, 5)
+
+    def settimeout(self, seconds):
+        pass
+
+    def setsockopt(self, *args):
+        pass
+
+    def recv(self, count):
+        return self.incoming.recv(count)
+
+    def sendall(self, data):
+        frame = Buffer()
+        frame.sendall(data)
+        tag = struct.pack("!Q", self.index)
+        req = wire.signed_read(frame, self.key, self.nonce, b"Q" + tag, 5)
+        self.audit.ops.append(req["op"])
+        try:
+            reply = self.link.handle(req)
+        except wire.StageError as exc:
+            reply = {"error": str(exc)}
+        self.index += 1
+        if req["op"] == "step" and self.audit.drop_step_reply:
+            # Mutation succeeded, but exactly one reply never reached the front.
+            self.audit.drop_step_reply = False
+            return
+        wire.signed_send(self.incoming, reply, self.key, self.nonce, b"A" + tag, 5)
+
+    def close(self):
+        self.closed = True
+
+
+def digest(payload):
+    return hashlib.sha256(hashlib.sha256(payload).digest()).hexdigest()
+
+
+class StubTokenizer:
+    special_tokens = {EOS: 255, "<think>": 254}
+    ids = {}
+
+    def __init__(self):
+        self.inputs = []
+
+    def encode(self, text, *, parse_special=False, plain=None):
+        self.inputs.append((text, parse_special, plain))
+        return [2, 5]
+
+    def decode(self, tokens):
+        return "/".join(map(str, tokens))
+
+
+@pytest.fixture
+def rig(tmp_path, monkeypatch, request):
+    cut = getattr(request, "param", LAYER_CUT)
+    handoff = DeepseekHandoff(0, 1, 1024, cut)
+    def forbidden(*args, **kwargs):
+        pytest.fail("The harness must never open a socket or start a process")
+
+    monkeypatch.setattr(wire.socket, "socket", forbidden)
+    monkeypatch.setattr(wire.subprocess, "Popen", forbidden)
+    records = NS(ops=[], connections=[], stages=[], refreshes=[], reserves=[],
+                 manifests=[], closes=[], drop_step_reply=False, fail_step=False, fail_reset=False)
+    key = "123456789abcdefghijklmnopqrstuvwxyz"
+    front, rear, stray = (tmp_path / name for name in ("front", "rear", "other"))
+    for path in (front, rear, stray):
+        path.mkdir()
+    front_src, rear_src, wrong_src = front / "layers-00-30.gguf", rear / "layers-20-39.gguf", stray / "layers-00-19.gguf"
+    for path, content in ((front_src, b"front"), (rear_src, b"rear"), (wrong_src, b"other revision")):
+        path.write_bytes(content)
+
+    def rank(path, layer):
+        # One sample rank entry with global 40x384 addressing, not remapped IDs.
+        slots = 40 * 384
+        ranks = [-1] * slots
+        ranks[layer * 384] = 0
+        path.write_bytes(struct.pack("<5I2H", 1, 40, 384, slots, 1, layer, 0) +
+                         struct.pack(f"<{slots}i", *ranks))
+        return path
+
+    front_rank = rank(front / manager._DEEPSEEK_RANK, 0)
+    rear_rank = rank(rear / "selected.prof", 20)
+    settings = manager.NativeSplitSettings.parse(
+        {"host": "192.168.10.7", "port": 19549, "model": "DeepSeek-1214",
+         "cut": cut, "context": 1024, "resident_budget_gib": 12.0,
+         "stage_pair": [digest(b"front"), digest(b"rear")]}, key)
+    rear_settings = replace(settings, resident_budget_gib=8.0, expert_profile=rear_rank)
+    bin_path = tmp_path / "not-an-executable.exe"
+    bin_path.touch()
+    config = NS(cache_dir=tmp_path / "cache", default_engine_exe=bin_path)
+    item = dict(arch="deepseek41", layers=40, embedding_length=5120,
+                expert_count=384, context_length=4096, path=str(wrong_src))
+    front_item = dict(item, stage_members=[{"path": str(wrong_src), "stage": [0, 20]},
+                                          {"path": str(front_src), "stage": [0, 31]},
+                                          {"path": str(rear_src), "stage": [20, 40]}])
+    rear_item = dict(item, path=str(rear_src), stage=[20, 40])
+
+    def catalog(label, model):
+        def refresh():
+            records.refreshes.append(label)
+        return NS(refresh=refresh, get=lambda model_id: model if model_id == settings.model else None)
+
+    @contextmanager
+    def reserve(*, require_unloaded=True):
+        records.reserves.append(require_unloaded)
+        yield config, catalog("front", front_item)
+
+    def fake_plan(path, role, *, cut):
+        path = Path(path)
+        assert role == ("rear" if path == rear_src else "front")
+        assert cut == settings.cut
+        return NS(shards=[(path, path.stat().st_size)])
+
+    @contextmanager
+    def manifest(model, cache, rear, *, spec):
+        path = Path(model["path"])
+        assert spec.width == handoff.payload_bytes
+        assert path == (rear_src if rear else front_src)
+        records.manifests.append((path, rear))
+        yield cache / "private-reference.basalt"
+
+    class Native:
+        timeout = 120
+
+        def __init__(self, command, stage, timeout):
+            self.command, self.stage, self.pos = command, stage, 0
+            self.shape = dict(lo=0 if stage == 1 else cut, hi=cut if stage == 1 else 40,
+                              width=handoff.payload_bytes, context=1024)
+            self.broken, self.closed = False, False
+            self.steps, self.reset_calls = [], 0
+            self.process = NS(poll=lambda: 0 if self.closed else None)
+            records.stages.append(self)
+
+        def step(self, pos, token, hidden="-"):
+            assert pos == self.pos
+            self.pos += 1
+            self.steps.append((pos, token))
+            marker = token.to_bytes(4, "little")
+            payload = handoff.encode(marker + b"\0" * (handoff.residual_bytes - 4),
+                                     b"\x3f" * handoff.previous_mix_bytes,
+                                     cache=bytes([pos % 256]) * handoff.cache_bytes)
+            if self.stage == 1:
+                assert hidden == "-"
+                return payload.hex()
+            assert bytes.fromhex(hidden) == payload
+            if records.fail_step:
+                raise wire.StageError("fixture native failure")
+            return token + 1
+
+        def close(self):
+            self.closed = True
+            records.closes.append(self.stage)
+
+        def reset(self):
+            self.reset_calls += 1
+            if records.fail_reset:
+                raise wire.StageError("fixture reset failure")
+            self.pos = 0
+
+    link = wire.WorkerLink()
+
+    def connect(address, timeout):
+        assert address == ("192.168.10.7", 19549)
+        sock = InMemoryConnection(link, settings.key, records)
+        records.connections.append(sock)
+        return sock
+
+    tok = StubTokenizer()
+
+    def load_tokenizer(path):
+        assert path == front_src
+        return tok
+
+    monkeypatch.setattr(wire.socket, "create_connection", connect)
+    monkeypatch.setattr(weights, "plan_deepseek1214_stage_weights", fake_plan)
+    monkeypatch.setattr(stage_model, "deepseek_manifest", manifest)
+    monkeypatch.setattr(manager, "NativeStage", Native)
+    monkeypatch.setattr(stage_worker, "NativeStage", Native)
+    monkeypatch.setattr(manager, "_load_basalt_tokenizer", load_tokenizer)
+    records.front = manager.ManagerNativeSplit(NS(reserve_idle_engine=reserve), settings)
+    records.rear = lambda: stage_worker.prepare(config, rear_settings, catalog("rear", rear_item))
+    records.settings = settings
+    records.handoff = handoff
+    records.link, records.tokenizer = link, tok
+    records.front_src, records.rear_src = front_src, rear_src
+    records.front_rank, records.rear_rank = front_rank, rear_rank
+    return records
+
+
+@pytest.mark.parametrize("rig", [LAYER_CUT, CACHE_LAYER_CUT], indirect=True)
+def test_deepseek_common_manager_signed_split(rig):
+    link, front = rig.link, rig.front
+    connected = front.connect()
+    assert connected["authenticated"] and connected["compatible"]
+    assert connected["status"] == "model_not_ready"
+    assert connected["executed_layers"] is False
+    with pytest.raises(wire.StageError, match="모델 미준비"):
+        front.check()
+    assert rig.refreshes == [] and rig.stages == []
+
+    with rig.rear() as adapter:
+        link.adapter = adapter
+        assert rig.stages[0].stage == 2
+        assert adapter.identity["width"] == rig.handoff.payload_bytes
+        checked = front.check()
+        assert checked["front"] == [0, rig.settings.cut] and checked["rear"] == [rig.settings.cut, 40]
+        assert checked["executed_layers"] is False and adapter.owner is None
+        assert checked["capabilities"]["decode"] == "greedy"
+        assert not any(value for name, value in checked["capabilities"].items() if name != "decode")
+        rig.drop_step_reply = True
+        result = front.generate("Please print the literal <think>.", 3)
+        assert result["text"] == "6/7/8" and result["executed_layers"] is True
+        assert result["executed_steps"] == 4 and result["prompt_tokens"] == 2
+        assert len(rig.stages[0].steps) == 4 and rig.ops.count("step") == 5
+        assert adapter.owner is None and adapter.pos == 0
+        assert rig.stages[0].reset_calls == rig.stages[1].reset_calls == 1
+        assert rig.closes == [1]
+        assert rig.reserves == [False, True]
+        assert rig.manifests == [(rig.rear_src, True), (rig.front_src, False)]
+        for st, rank_path, budget in zip(rig.stages, (rig.rear_rank, rig.front_rank), (8.0, 12.0)):
+            command = st.command
+            assert command[command.index("--expert-profile") + 1] == str(rank_path)
+            assert command[command.index("--resident-budget-gib") + 1] == str(budget)
+            assert command[command.index("--network-stage") + 1] == str(st.stage)
+        prompt, special, plain = rig.tokenizer.inputs[0]
+        assert special and prompt.endswith("</think>")
+        assert any(prompt[lo:hi] == "<think>" for lo, hi in plain)
+    assert rig.closes == [1, 2]
+    assert all(s.closed for s in rig.connections)
+
+
+def test_wrong_local_or_peer_identity_never_starts_front(rig):
+    with rig.rear() as adapter:
+        rig.link.adapter = adapter
+        rig.front.settings = replace(rig.settings, stage_pair=("0"*64, rig.settings.stage_pair[1]))
+        with pytest.raises(stage_model.StageSourceMismatch):
+            rig.front.generate("text", 3)
+        rig.front.settings = rig.settings
+        adapter.identity["width"] += 4
+        with pytest.raises(wire.StageError, match="일치하지 않습니다"):
+            rig.front.generate("text", 3)
+        assert len(rig.stages) == 1
+        assert adapter.owner is None and "step" not in rig.ops
+
+
+def test_split_failure_preserves_original_and_does_not_report_success(rig):
+    with rig.rear() as adapter:
+        rig.link.adapter = adapter
+        rig.fail_step = rig.fail_reset = True
+        with pytest.raises(wire.StageError, match="native step failed"):
+            rig.front.generate("text", 3)
+        assert rig.closes == [1] and adapter.recovery_failed
+        state = rig.front.connect()
+        assert state["status"] == "model_not_ready"
+        assert not state["executed_layers"]
+
+
+def test_bad_acknowledgements_not_accepted(rig):
+    original = rig.link.handle
+
+    def invalid_open(req):
+        response = original(req)
+        return {"opened": 1} if req["op"] == "open" else response
+
+    with rig.rear() as adapter:
+        rig.link.adapter = adapter
+        rig.link.handle = invalid_open
+        with pytest.raises(wire.StageError, match="invalid worker open reply"):
+            rig.front.generate("text", 1)
+        assert adapter.owner is None
+        assert not any(stage.steps for stage in rig.stages)

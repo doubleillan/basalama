@@ -114,6 +114,12 @@ int cache_size(Context& context) {
     // Profiled slots are padded; sizing and allocation must charge the same stride.
     const uint64_t max_cache_blob = basalt::kernels::cpu::expert_layout().max_blob;
     const uint64_t cache_slot_bytes = profile.empty() ? max_cache_blob : (max_cache_blob + 255) / 256 * 256;
+    const auto cap_profile_slots = [&](int64_t n) -> int64_t {
+        if (context.expert_layers.restricted())
+            n = std::min(n, context.expert_layers.count(g.n_layers) * g.n_expert);
+        if (!profile.empty()) n = std::min(n, (int64_t) profile.size());
+        return n;
+    };
     const bool auto_cache = o.expert_cache < 0;
     if (o.expert_cache < 0) {
         // the prompt path's cuBLAS handle is made now, so the free figure below already has its device memory out
@@ -274,7 +280,7 @@ int cache_size(Context& context) {
             reserve -= (int64_t) *context.kPairMib0 << 20;
             slots = ((int64_t) free_b - reserve) / blob;
         }
-        if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
+        slots = cap_profile_slots(slots);
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
         basalt::log::info("basalt generate", "expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
                              "draft head, +%lld MiB for what the start loads after, +%lld MiB for the first requests) -> "
@@ -285,7 +291,7 @@ int cache_size(Context& context) {
         // (experts then swap in and out per token) or of half of what it would hold without them.
         if (slot_kv_cuda0 > 0) {
             int64_t without = ((int64_t) free_b + (int64_t) slot_kv_cuda0 - reserve) / blob;
-            if (!profile.empty()) without = std::min<int64_t>(without, (int64_t) profile.size());
+            without = cap_profile_slots(without);
             const bool swaps = !profile.empty() && o.expert_cache < (int64_t) profile.size() && without >= (int64_t) profile.size();
             if (without > 0 && (swaps || o.expert_cache * 2 < without))
                 basalt::log::warn("basalt", "the %d batch slots' sessions (the first is the solo one) take %.1f GiB of CUDA0 beyond it, leaving an "
@@ -310,7 +316,7 @@ int cache_size(Context& context) {
             if (fit_mib >= kSmallReserveMib) {
                 const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
                 int64_t s2 = ((int64_t) free_b - (((int64_t) (r + prefill_mib) << 20) + draft_bind + late_b)) / blob;
-                if (!profile.empty()) s2 = std::min<int64_t>(s2, (int64_t) profile.size());
+                s2 = cap_profile_slots(s2);
                 basalt::log::warn("basalt generate", "expert cache auto: the %d MiB reserve leaves too few slots on "
                                      "this card (a working cache needs %lld): a %d MiB reserve instead -> %lld slots",
                              o.vram_reserve_mib, (long long) min_slots, r, (long long) s2);

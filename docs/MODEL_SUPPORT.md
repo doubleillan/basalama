@@ -15,6 +15,7 @@ This table separates **Discovery** (catalog/header inspection), **Load** (refere
 | `gemma4-26b-nvfp4` | `gemma4` | NVFP4 MoE (30L, 128E) + BF16 Attn | **Verified** | **Verified** (`basalt-ram:` tied FP8 head + FP8 attn/MLP + folded router + NVFP4 expert arena) | **Verified** (`"The capital of France is Paris."`, **177.42 tok/s**, 5.64 ms/tok) | `gemma4-30x128.prof` auto-attached; zero disk copy |
 | `gemma4-31b` | `gemma4` | Q4_K / Q6_K Dense (60L) | **Verified** | **Verified** (native `native_mmvq` + `iq_embed_rows`, 0 B RAM map) | **Verified** (`"The capital of France is Paris."`, **78.01 tok/s**, 12.82 ms/tok) | Zero re-quantization, zero VRAM bloat |
 | `gemma4-e2b-q4` | `gemma4` | E2B (PLE) | **Verified** | Unsupported geometry in Basalt 0.7.3 | Unsupported by Basalt 0.7.3 | Basalt 0.7.3 supports Gemma 4 12B/26B/31B only |
+| DeepSeek V4.1 Flash 1214 | `deepseek41` | IQ1_M sliced GGUF (40L, 384E, disk Engram) | Cut-20 header and load-plan checks; cut-31 CPU wire checks | Stage adapters in source; native GPU load unverified | **Unverified** | Front-only disk Engram, rear-only output head; cut-31 replica [release gate](basalama-deepseek-verification.md) |
 
 ## Notes
 - **Separate K/V KV Cache Settings**: Chat UI & controller expose `kv-cache` (K) and `kv-cache-v` (V) separately, resolving valid combinations to Basalt's `--kv` flag (`fp16`, `int8`, `q4_0`, `nvfp4`, `k8v4`, `k8v5`, `fp8`).
@@ -22,7 +23,7 @@ This table separates **Discovery** (catalog/header inspection), **Load** (refere
 - **Generation metrics**: The Basalt `DONE` frame supplies engine-side prefill/decode timing and speculative proposals/acceptances to the chat UI and both response formats. An engine-level draft count is not proof that an external MTP or DFlash module selected in the GUI was attached.
 - **Zero NVFP4 Impact**: All GGML native paths (`qwen4exp`, `qwen35`, `gemma4`) branch cleanly on tensor type and leave existing NVFP4/FP8 CUDA kernels and decode graphs untouched.
 - **LoRA**: Basalt 0.7.3 C++ engine does not include a runtime LoRA adapter loader.
-- **Multi-PC Stage Splitting**: Not implemented. `basalama_worker.py` and the loopback test validate only transport, not hidden-state handoff, layer execution, or a real KV cache. An online worker is not an inference-ready stage.
+- **Multi-PC Stage Splitting**: The Manager's native authenticated stage worker executes model layers; the separate `basalama_worker.py` is only a simulator. Qwen 4 35B NVFP4 has a real two-PC smoke result. Dense Gemma 4 and Qwen 35 candidates have one-PC two-process GPU parity for tested variants, not two-PC acceptance. DeepSeek 1214 is not yet GPU-verified. A connected worker is not an inference-ready stage.
 - **Expert activity monitor**: Engines advertising the detailed lookup table publish per-layer decode lookup counts and current residency over the persistent serve protocol. Basalama accumulates the samples per engine process, independently of when the UI is opened. Qwen4exp implements the capability; other adapters and old engine builds stay explicitly unsupported. Decode lookups are not accepted-token counts and do not measure prompt routing, historical tier hit rates, or remote PC execution.
 
 ### Qwen4Exp expert prediction experiments

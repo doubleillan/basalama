@@ -85,3 +85,14 @@ class BasalamaManagerPresetTest(TestCase):
         self.assertEqual(code, 200, applied)
         self.assertEqual(self.session.load.call_args.kwargs["spec_mode"], "dflash")
         self.assertEqual(self.session.load.call_args.kwargs["mtp"], "dflash-module")
+
+    def test_external_mtp_preset_roundtrips_without_embedded_flag(self):
+        payload = {"model": "sample", "name": "MTP", "spec_mode": "mtp",
+                   "rows": [{**self.local, "draft_model": {"module": "qfn-mtp-module"}}]}
+        code, saved = self.post("presets/save", payload)
+        self.assertEqual(code, 200, saved)
+        self.assertEqual(self.post("presets/apply", {"preset_id": saved["preset"]["id"]})[0], 200)
+        self.assertEqual(self.session.load.call_args.kwargs["spec_mode"], "mtp")
+        self.assertEqual(self.session.load.call_args.kwargs["mtp"], "qfn-mtp-module")
+        self.model["arch"] = "gemma4"
+        self.assertEqual(self.post("presets/save", payload)[0], 400)

@@ -545,7 +545,8 @@ if (document.getElementById('sendStopBtn')) {
     const text=generationMetricsText(message);
     const local=(getCurrentMeta()?.model || '').startsWith('illama/');
     const m = message.generation_metrics || {};
-    const hasDraft = Number.isInteger(m.draft_n) && m.draft_n > 0 && Number.isInteger(m.draft_n_accepted);
+    const hasDraft = Number.isInteger(m.draft_n) && m.draft_n > 0 && Number.isInteger(m.draft_n_accepted) &&
+      m.draft_n_accepted >= 0 && m.draft_n_accepted <= m.draft_n;
     const showCtrl = Boolean(last && local);
 
     if (!host.querySelector('.metrics-main-row')) {
@@ -681,7 +682,7 @@ if (document.getElementById('sendStopBtn')) {
         specTrigger.replaceChildren();
         const tLabel = document.createElement('span');
         tLabel.className = 'metrics-spec-trigger-label';
-        tLabel.textContent = '추측 수락';
+        tLabel.textContent = m.draft_metric_scope === 'aggregate' ? '추측 수락 합계' : '추측 수락';
         const tVal = document.createElement('span');
         tVal.className = 'metrics-spec-trigger-val';
         tVal.textContent = `${pct}%${meanText}`;
@@ -719,7 +720,7 @@ if (document.getElementById('sendStopBtn')) {
         stats.className = 'metrics-spec-stats';
         const specLabel = document.createElement('span');
         specLabel.className = 'metrics-k';
-        specLabel.textContent = '추측 수락';
+        specLabel.textContent = m.draft_metric_scope === 'aggregate' ? '추측 수락 합계' : '추측 수락';
         const specPct = document.createElement('span');
         specPct.className = 'metrics-spec-pct';
         specPct.textContent = `${pct}%`;
@@ -740,6 +741,22 @@ if (document.getElementById('sendStopBtn')) {
           meanVal.className = 'metrics-v';
           meanVal.textContent = `${m.draft_mean_len.toFixed(2)}토큰/스텝`;
           stats.append(sep, meanLabel, meanVal);
+        }
+        if (m.draft_metric_scope === 'aggregate') {
+          const addStat = (label, value) => {
+            const sep = document.createElement('span'), key = document.createElement('span'), val = document.createElement('span');
+            sep.className = 'metrics-sep'; sep.textContent = '·'; sep.setAttribute('aria-hidden', 'true');
+            key.className = 'metrics-k'; key.textContent = label;
+            val.className = 'metrics-v'; val.textContent = value;
+            stats.append(sep, key, val);
+          };
+          if (Number.isInteger(m.draft_n_rejected)) addStat('미수락', numberFormat.format(m.draft_n_rejected));
+          if (Number.isInteger(m.draft_decode_windows) && m.draft_decode_windows > 0) {
+            addStat('전체 디코드 창', numberFormat.format(m.draft_decode_windows));
+            if (Number.isFinite(m.draft_proposed_per_window) && Number.isFinite(m.draft_accepted_per_window)) {
+              addStat('창당 제안 / 수락', `${m.draft_proposed_per_window.toFixed(2)} / ${m.draft_accepted_per_window.toFixed(2)}`);
+            }
+          }
         }
         head.appendChild(stats);
 
@@ -768,7 +785,10 @@ if (document.getElementById('sendStopBtn')) {
             const chip = document.createElement('span');
             chip.className = 'metrics-pos-chip' + (item.pct === 0 ? ' is-zero' : '');
             chip.style.setProperty('--acc', `${item.pct}%`);
-            chip.title = `위치 ${item.pos}: 수락률 ${item.pct}%`;
+            const counts = m.draft_position_counts?.[item.pos - 1];
+            const sample = Number.isInteger(counts?.offered) && Number.isInteger(counts?.accepted)
+              ? ` (${numberFormat.format(counts.accepted)}/${numberFormat.format(counts.offered)})` : '';
+            chip.title = `위치 ${item.pos}: 수락률 ${item.pct}%${sample}`;
             const idxEl = document.createElement('span');
             idxEl.className = 'metrics-pos-idx';
             idxEl.textContent = `#${item.pos}`;
@@ -779,6 +799,12 @@ if (document.getElementById('sendStopBtn')) {
             list.appendChild(chip);
           });
           children.push(list);
+        }
+        if (m.draft_positions_truncated) {
+          const note = document.createElement('small');
+          note.className = 'metrics-k';
+          note.textContent = '위치별 통계는 엔진이 제공한 시작 위치까지만 표시합니다.';
+          children.push(note);
         }
         specRow.replaceChildren(...children);
       };

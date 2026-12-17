@@ -60,6 +60,19 @@ An unknown id, an empty value or no value stops the configure and names the vali
 -DBASALT_MODELS="qwen4exp;deepseek41;qwen35" to load it`. The value is kept in the build folder's cache: to change it, pass the option again (`-DBASALT_MODELS=all` goes back to every
 model).
 
+### Isolating a Basalama candidate
+
+A separate build directory alone does not isolate executables: by default, shipped programs are written to
+the source tree's `bin/`. For an approved candidate build, set
+`-DBASALT_RUNTIME_OUTPUT_DIR=<absolute-candidate-directory>` as well as a separate build directory.
+Use the candidate executable explicitly with Basalama's `--engine` option. Leave the normal
+`bin/` and launcher settings alone. An empty output override retains the existing layout.
+
+A candidate for [DeepSeek split verification](basalama-deepseek-verification.md) includes
+`qwen4exp;qwen35;gemma4;deepseek41` to retain the existing three architecture adapters. The registered
+`basalama_candidate_config` test checks configuration selection and output isolation only. It does
+not configure CUDA, compile, start an executable or test a GPU.
+
 ## Tests
 
 Configure with `-DBUILD_TESTING=ON`, build, and run `ctest --test-dir build`.

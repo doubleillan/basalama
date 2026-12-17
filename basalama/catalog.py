@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .config import BasalamaConfig
-from .gguf_meta import read_gguf_header
+from .gguf_meta import HEADER_SCHEMA, read_gguf_header
 
 NOT_CHAT_ARCHS = {
     "clip",
@@ -39,7 +39,7 @@ def _canon_key(path: Path) -> str:
 
 
 def _walk_gguf_safe(folder: Path) -> list[Path]:
-    """Recursively find *.gguf under `folder`, following junctions safely without cycles or duplicates."""
+    """Find GGUF and native packs, following junctions without cycles or duplicates."""
     found: list[Path] = []
     visited_dirs: set[str] = set()
     visited_files: set[str] = set()
@@ -67,7 +67,7 @@ def _walk_gguf_safe(folder: Path) -> list[Path]:
             elif entry.is_file():
                 if name_cf.endswith(INTERMEDIATE_SUFFIXES):
                     continue
-                if entry.suffix.lower() != ".gguf":
+                if entry.suffix.lower() not in (".gguf", ".basalt"):
                     continue
                 try:
                     fcanon = _canon_key(entry)
@@ -118,9 +118,14 @@ class ModelCatalog:
         cached = self.heads.get(key)
         if cached and cached[0] == stamp:
             head = cached[1]
-            if head is None or head.get("schema") == 1:
+            if head is None or head.get("schema") == HEADER_SCHEMA:
                 return head
-        head = read_gguf_header(path)
+        if path.suffix.lower() == ".basalt":
+            from .deepseek_pack import open_deepseek_pack
+            _, head = open_deepseek_pack(path)
+            head["schema"] = HEADER_SCHEMA
+        else:
+            head = read_gguf_header(path)
         self.heads[key] = [stamp, head]
         return head
 
@@ -152,8 +157,8 @@ class ModelCatalog:
                     continue
                 try:
                     head = self.header(f)
-                except (OSError, struct.error) as exc:
-                    self.warnings.append({"folder": folder.name, "file": str(f), "reason": f"unreadable GGUF header: {exc}"})
+                except (OSError, ValueError, struct.error) as exc:
+                    self.warnings.append({"folder": folder.name, "file": str(f), "reason": f"unreadable model header: {exc}"})
                     continue
                 if not head or not head.get("arch") or head["arch"] in NOT_CHAT_ARCHS:
                     continue
@@ -177,6 +182,8 @@ class ModelCatalog:
                         "engram_embedded": bool(head.get("engram_embedded")),
                         "ple": head.get("ple"),
                         "stage": head.get("stage"),
+                        **({"format": head["format"], "dspark_embedded": head["dspark_embedded"]}
+                           if head.get("format") == "basalt-pack" else {}),
                     }
                 )
 
@@ -184,10 +191,21 @@ class ModelCatalog:
                 continue
 
             if len(candidates) > 1:
-                # Check if segmented DeepSeek-style stages
+                # Physical DeepSeek shards may overlap while the execution cut
+                # stays disjoint. Keep candidates, not a guessed partition.
+                if all(c["arch"] == "deepseek41" for c in candidates):
+                    family_fields = ("metadata_name", "layers", "embedding_length", "expert_count", "context_length")
+                    family = {tuple(c[key] for key in family_fields) for c in candidates}
+                    if len(family) == 1 and all(c.get("stage") for c in candidates):
+                        stages = sorted(candidates, key=lambda c: c["stage"])
+                        chosen = dict(stages[0])
+                        chosen["stage_members"] = [{"path": c["path"], "stage": c["stage"]} for c in stages]
+                        self.models[folder.name] = chosen
+                        continue
+                # Preserve the prior grouping behavior for other segmented models.
                 stages = sorted(candidates, key=lambda c: (c["stage"][0] if c.get("stage") else 999999))
                 segmented = (
-                    all(c.get("stage") for c in stages)
+                    all(c["arch"] != "deepseek41" and c.get("stage") for c in stages)
                     and stages[0]["stage"][0] == 0
                     and all(a["stage"][1] == b["stage"][0] for a, b in zip(stages, stages[1:]))
                 )
@@ -199,7 +217,7 @@ class ModelCatalog:
                     self.warnings.append(
                         {
                             "folder": folder.name,
-                            "reason": "multiple independent GGUF bodies in one folder; explicit registration required",
+                            "reason": "multiple independent model bodies in one folder; explicit registration required",
                             "files": [c["path"] for c in candidates],
                         }
                     )

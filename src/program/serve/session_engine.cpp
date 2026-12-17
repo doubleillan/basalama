@@ -162,6 +162,9 @@ public:
         std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
                     sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1" : " media_cache=1");
         if (sessions_[0]->expert_activity_width() > 0) std::puts("INFO expert_activity=1");
+        std::puts("INFO live_control=1");
+        std::puts("INFO exact_stop_continue=1");
+        std::puts("INFO literal_live_input=1");
         kv_ceiling_note();
         std::printf("READY %lld stop\n", (long long) o.max_context);
         std::fflush(stdout);

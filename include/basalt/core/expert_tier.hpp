@@ -66,6 +66,9 @@ struct ExpertTierSpec {
     std::string path;           ///< the pack
     int fd = -1;                ///< a descriptor of it
     FileRange range;            ///< the experts section
+    /// Optional fragmented source using tier-local layer indices. It owns or retains its descriptors for the tier's lifetime.
+    /// Only the DeepSeek raw IQ adapter is intended to opt in; an empty reader keeps the ordinary pack path.
+    std::function<bool(int, int, ExpertBlobRead&)> expert_spans;
     /// The cards the load received: in gpu-mode peer the cards after the main one are the second cards, each holding a
     /// block of layers, dealt by model::PeerHooks.
     model::GpuCards gpus;
@@ -159,6 +162,9 @@ public:
     static constexpr int kMaxWindow = 8;  ///< rows a Use names (start_cpu_rows / fetch_rows take wider windows)
     static constexpr int kMaxRows = 64;   ///< rows of the widest window the CPU's share quantizes
 
+    // Cold expert pointers stay valid for the lookup. An in-flight read retains the same storage on early return.
+    using ColdBlobStorage = std::vector<std::unique_ptr<uint8_t[]>>;
+
     /// The tier lookup of one layer's routed experts.
     struct Lookup {
         int k = 0;
@@ -170,6 +176,7 @@ public:
         bool fetched[kMaxK] = {};          ///< `dev` or `peer` is being copied in by `fetch`
         bool reading[kMaxK] = {};          ///<  is a RAM place a file read is filling (await_reads)
         bool dropped[kMaxK] = {};          ///< id -1: --route-tail-skip dropped the entry; nothing computes it
+        std::shared_ptr<ColdBlobStorage> cold_blobs{};  ///< only a fragmented source needs a no-slot host fallback
     };
 
     /// The window rows that use one looked-up expert: row i of token tok[i] is `row[i]` of the output rows.
@@ -459,6 +466,7 @@ private:
     /// Gives the file experts of `ids` the RAM places of the layer's least recently used pinned experts outside `ids`
     /// and starts reading them there; `reading[i]` marks those of `ids`.
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
+    bool read_span_misses(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
     uint64_t slot_total() const { return (uint64_t) (base_slots() + (int64_t) n_layers_ * ext_per_layer_); }   ///< slot numbers in use
@@ -579,6 +587,9 @@ private:
     platform::MappedFile file_;             ///< the experts section
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup
+    std::shared_ptr<ColdBlobStorage> cold_inflight_;
+    std::vector<size_t> span_inflight_ram_;     ///< invalidate these slots if an underlying read fails mid-blob
+    bool expert_spans_failed_ = false;     ///< never reuse RAM after a fragmented batch could have written partial bytes
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
     int64_t read_ = 0;                      ///< experts read into the RAM tier
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took

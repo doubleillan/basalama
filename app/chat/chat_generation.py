@@ -1,8 +1,10 @@
 """Server-owned chat work. A disconnected viewer never cancels a producer."""
 import collections
 import copy
+import hashlib
 import json
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -58,13 +60,13 @@ def live_entries(values):
     return entries
 
 
-def merge_messages(messages, generated, index=None):
+def merge_messages(messages, generated, index=None, *, exact=False):
     messages = copy.deepcopy(messages)
     generated = copy.deepcopy(generated)
     if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(messages) and messages[index].get('role') == 'assistant':
         old = messages[index]
         for key, separator in [('content', '\n\n'), ('thinking', '\n\n--- CONTINUE ---\n\n')]:
-            joiner = separator if not thought_only(old) and old.get(key) and generated.get(key) else ''
+            joiner = separator if not exact and not thought_only(old) and old.get(key) and generated.get(key) else ''
             if key == 'thinking':
                 offset = len(old.get(key, '') + joiner)
                 for note in generated.get('live_inputs', []):
@@ -82,12 +84,20 @@ def merge_messages(messages, generated, index=None):
 
 
 class Generation:
-    def __init__(self, store, data, chat):
+    def __init__(self, store, data, chat, *, exact_owner=None, exact_resume=None):
         self.store = store
         self.id = uuid.uuid4().hex
         self.data = copy.deepcopy(data)
         self.chat_id = chat['id']
         self.request_id = str(data.get('request_id') or self.id)[:160]
+        self.exact_owner = exact_owner
+        self.exact_resume = exact_resume
+        self.exact_grant = None
+        self.exact_stop_requested = False
+        self.literal_lock = threading.Lock()
+        self.literal_native_job = None
+        self.literal_notes = {}
+        self.literal_closed = False
         self.condition = threading.Condition(threading.RLock())
         self.cancelled = threading.Event()
         self.state = 'queued'
@@ -132,6 +142,85 @@ class Generation:
             self.messages = request_history(chat, messages, self.data)
             self.chat['model'] = model
         self.store.persist(self)
+
+    def read_literal_receipt(self, snapshot, *, bind=False, closed=False):
+        """Only the owned, locked native iterator may bind a native job to this chat."""
+        with self.literal_lock:
+            self._read_literal_locked(snapshot, bind=bind, closed=closed)
+
+    def _read_literal_locked(self, snapshot, *, bind=False, closed=False):
+        job = snapshot.get('job')
+        if bind and not closed and not self.literal_closed and self.literal_native_job is None and type(job) is int and job > 0:
+            self.literal_native_job = job
+        note = next(reversed(self.literal_notes.values()), None)
+        receipt = snapshot.get('last')
+        if note and note['state'] == 'queued':
+            if (isinstance(receipt, dict) and receipt.get('job') == self.literal_native_job
+                    and receipt.get('edit') == note['edit'] and receipt.get('tokens') == note['total']):
+                state = receipt.get('state')
+                count = receipt.get('committed')
+                if state == 'applied' and type(count) is int and count == note['total']:
+                    note.update(state='applied', committed=count)
+                elif state == 'interrupted' and type(count) is int and 0 <= count < note['total']:
+                    note.update(state='interrupted', committed=count)
+                elif state == 'rejected' and type(count) is int and count == 0:
+                    note.update(state='rejected', committed=0)
+                elif state == 'unconfirmed':
+                    note['state'] = 'unconfirmed'
+            if closed and note['state'] == 'queued':
+                note['state'] = 'unconfirmed'
+        if closed:
+            self.literal_closed = True
+
+    @staticmethod
+    def _public_literal(note):
+        # No text, token IDs, job internals, browser principals or receipts in saved/public Chat data.
+        return {k:note[k] for k in ('id','state','committed','total') if k in note}
+
+    def _literal_available_locked(self, snapshot):
+        latest = next(reversed(self.literal_notes.values()), None)
+        return (self.state == 'running' and not self.cancelled.is_set() and not self.literal_closed
+                and self.literal_native_job is not None and self.literal_native_job == snapshot.get('job')
+                and (not latest or latest['state'] != 'queued')
+                and snapshot.get('available') is True and len(self.literal_notes) < 32)
+
+    def literal_status(self, read):
+        with self.literal_lock:
+            snapshot = read()
+            self._read_literal_locked(snapshot, closed=not self.active)
+            latest = next(reversed(self.literal_notes.values()), None)
+            return {'available': self._literal_available_locked(snapshot),
+                    'last': self._public_literal(latest) if latest else None}
+
+    def submit_literal(self, ident, text, read, submit):
+        # Retain only the digest for safe idempotency; allow no transformed text.
+        digest = hashlib.sha256(text.encode('utf-8')).digest()
+        with self.literal_lock:
+            snapshot = read()
+            self._read_literal_locked(snapshot)
+            old = self.literal_notes.get(ident)
+            if old:
+                if old['digest'] != digest:
+                    raise GenerationConflict('이미 사용한 입력 ID입니다.')
+                return self._public_literal(old)
+            if not self._literal_available_locked(snapshot):
+                raise GenerationConflict('이 생성은 지금 추가 입력을 받지 않습니다.')
+            try:
+                ack = submit(self.literal_native_job, text)
+            except ValueError as exc:
+                raise GenerationConflict('입력을 보내지 못했습니다. 입력은 1~128개 토큰이어야 하며 생성이 살아 있어야 합니다.') from exc
+            except RuntimeError:
+                # The pipe may have accepted some bytes; do not report a rejection or retry.
+                note = {'id': ident, 'digest': digest, 'state': 'unconfirmed'}
+            else:
+                count, edit = (ack.get('tokens'), ack.get('edit')) if isinstance(ack, dict) else (None, None)
+                if (not isinstance(ack, dict) or ack.get('job') != self.literal_native_job or ack.get('state') != 'submitted'
+                        or type(count) is not int or not 1 <= count <= 128 or type(edit) is not int or edit <= 0):
+                    note = {'id': ident, 'digest': digest, 'state': 'unconfirmed'}
+                else:
+                    note = {'id': ident, 'digest': digest, 'state': 'queued', 'edit': edit, 'total': count}
+            self.literal_notes[ident] = note
+            return self._public_literal(note)
 
     def send_input(self, ident, text, deliver):
         if not isinstance(ident, str) or not re.fullmatch('[0-9a-f]{32}', ident):
@@ -184,8 +273,9 @@ class Generation:
         self.events.append((self.sequence, copy.deepcopy(event)))
         self.condition.notify_all()
 
-    def publish(self, event):
-        self.check_cancelled()
+    def publish(self, event, *, native_stop_drain=False):
+        if not native_stop_drain:
+            self.check_cancelled()
         with self.condition:
             if event['type'] == 'progress':
                 self.progress = copy.deepcopy(event)
@@ -235,11 +325,12 @@ class Generation:
                              'math_artifacts': copy.deepcopy(self.artifacts), 'math_tool_results': copy.deepcopy(self.math_results),
                              'generation_metrics':copy.deepcopy(self.metrics), 'live_inputs':self.applied_inputs()}
                 if self.content or self.thinking or self.artifacts or self.active:
-                    messages = merge_messages(messages, generated, self.data.get('append_to_index'))
+                    messages = merge_messages(messages, generated, self.data.get('append_to_index'),
+                                              exact=self.exact_resume is not None)
                 chat['messages'] = messages
             generation = {'id': self.id, 'request_id': self.request_id, 'chat_id': self.chat_id,
                           'state': self.state, 'active': self.active, 'tps_limit': self.tps_limit, 'decode_paused':self.active and self.decode_paused, 'cancel_requested': self.cancelled.is_set(),
-                          'live_input_open':bool(self.active and self.thinking and not self.content and not self.cancelled.is_set()
+                          'live_input_open':bool(self.store.legacy_live_input and self.active and self.thinking and not self.content and not self.cancelled.is_set()
                                                  and self.chat.get('model','').startswith('illama/')),
                           'live_inputs':[{**r, 'state':('missed' if r['state']=='pending' and (not self.active or self.content) else r['state'])} for r in self.inputs.values()],
                           'sequence': self.sequence, 'progress': copy.deepcopy(self.progress), 'error': self.error}
@@ -298,17 +389,18 @@ class Generation:
 
 
 class GenerationStore:
-    def __init__(self, get_chat, persist, producer):
+    def __init__(self, get_chat, persist, producer, *, legacy_live_input=True):
         self.get_chat = get_chat
         self.save = persist
         self.producer = producer
+        self.legacy_live_input = legacy_live_input
         self.lock = threading.RLock()
         self.serial = threading.Lock()
         self.by_id = collections.OrderedDict()
         self.by_chat = {}
         self.cancelled_requests = set()
 
-    def start(self, data):
+    def start(self, data, *, exact_owner=None, exact_resume=None):
         with self.lock:
             chat = self.get_chat(data.get('chat_id'))
             if not chat:
@@ -320,7 +412,7 @@ class GenerationStore:
             old = self.by_chat.get(chat['id'])
             if old and old.active:
                 raise GenerationConflict('이 채팅의 응답을 생성 중입니다. 기존 응답에 다시 연결하십시오.')
-            job = Generation(self, data, chat)
+            job = Generation(self, data, chat, exact_owner=exact_owner, exact_resume=exact_resume)
             if (job.chat_id, job.request_id) in self.cancelled_requests:
                 job.cancelled.set()
             self.by_id[job.id] = job
@@ -344,6 +436,60 @@ class GenerationStore:
                         del self.by_chat[old.chat_id]
         threading.Thread(target=self._run, args=(job,), daemon=True, name='chat-generation-' + job.id[:8]).start()
         return job
+
+    def record_exact_stop(self, job, native_handle):
+        """Bind a successful native STOP to this view, not to client-supplied text."""
+        with self.lock, job.condition:
+            if (job.exact_stop_requested and job.cancelled.is_set() and self.by_chat.get(job.chat_id) is job
+                    and isinstance(native_handle, str) and (job.content or job.thinking)):
+                job.exact_grant = (secrets.token_urlsafe(32), native_handle, time.monotonic() + 300)
+
+    def _bound_exact_stop(self, data, owner, available):
+        job = self.by_chat.get(data.get('chat_id'))
+        if (not job or not job.exact_grant or not job.exact_owner or not owner
+                or not secrets.compare_digest(job.exact_owner, owner)
+                or job.id != data.get('generation_id') or job.request_id != data.get('request_id')
+                or job.state != 'cancelled' or job.chat['model'] != data.get('model')):
+            return None
+        public, private, until = job.exact_grant
+        if time.monotonic() >= until:
+            return None
+        chat = self.get_chat(job.chat_id)
+        if (not chat or chat.get('model') != job.chat['model'] or chat.get('generation', {}).get('id') != job.id
+                or chat.get('messages') != job.view()['chat']['messages'] or not available(job.chat['model'], private)):
+            return None
+        return job, chat, public, private
+
+    def exact_status(self, data, owner, available):
+        with self.lock:
+            found = self._bound_exact_stop(data, owner, available)
+            return {'handle': found[2]} if found else {}
+
+    def start_exact(self, data, owner, available):
+        # Validate and admit under the same lock as normal chat edits and generation.
+        with self.lock:
+            found = self._bound_exact_stop(data, owner, available)
+            supplied = data.get('handle')
+            if not found or not isinstance(supplied, str) or not secrets.compare_digest(found[2], supplied):
+                raise GenerationConflict('정확한 이어쓰기에 사용할 중단 상태가 없습니다. 새 요청은 보내지 않았습니다.')
+            job, chat, _, private = found
+            job.exact_grant = None
+            messages = chat['messages']
+            if not messages or messages[-1]['role'] != 'assistant':
+                raise GenerationConflict('중단한 응답이 변경되었습니다. 새 요청은 보내지 않았습니다.')
+            resume = {'chat_id': job.chat_id, 'model': job.chat['model'], 'messages': messages,
+                      'append_to_index': len(messages) - 1, 'output_ctx': job.data.get('output_ctx', 4096),
+                      'tps_limit': job.tps_limit}
+            return self.start(resume, exact_owner=owner, exact_resume=private)
+
+    def bound_literal(self, data, owner):
+        with self.lock:
+            job = self.by_chat.get(data['chat_id'])
+            if (job and job.exact_owner and secrets.compare_digest(job.exact_owner, owner)
+                    and job.id == data['generation_id'] and job.request_id == data['request_id']
+                    and job.chat.get('model') == data['model']):
+                return job
+            return None
 
     def _run(self, job):
         acquired = False
@@ -384,7 +530,7 @@ class GenerationStore:
         with self.lock:
             return dict(collections.Counter(j.state for j in self.by_id.values()))
 
-    def cancel(self, chat_id, generation_id='', request_id=''):
+    def cancel(self, chat_id, generation_id='', request_id='', *, exact_owner=None):
         with self.lock:
             job = self.by_id.get(generation_id)
             if not job and request_id:
@@ -395,5 +541,9 @@ class GenerationStore:
             if not job or job.chat_id != chat_id:
                 raise ValueError('generation not found')
             if job.active:
+                if (not job.cancelled.is_set() and job.exact_owner and exact_owner
+                        and job.id == generation_id and job.request_id == request_id
+                        and secrets.compare_digest(job.exact_owner, exact_owner)):
+                    job.exact_stop_requested = True
                 job.cancelled.set()
             return job

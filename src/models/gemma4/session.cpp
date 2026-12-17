@@ -91,7 +91,7 @@ struct Shared {
         const Geometry& g = m.geo();
         const int64_t E = g.n_embd, F = m.n_ff_pad();
         int64_t qmax = 0, kmax = 0;
-        for (int l = 0; l < g.n_layers; ++l) {
+        for (int l = m.stage_layout().lo; l < m.stage_layout().hi; ++l) {
             const LayerShape s = g.shape(l);
             qmax = std::max<int64_t>(qmax, (int64_t) s.n_head * s.hd);
             kmax = std::max<int64_t>(kmax, (int64_t) s.n_kv * s.hd);
@@ -139,7 +139,7 @@ struct Shared {
             err = "out of device memory for the forward's scratch";
             return false;
         }
-        if (!main) return true;
+        if (!main || m.stage_layout().split()) return true;
         if (!prompt.init(m, err)) return false;
         owner = &m;
         m.set_prompt(&prompt);
@@ -170,7 +170,7 @@ struct Drafts {
     int pending = 0;
 };
 
-class Session final : public model::BatchSession {
+class Session final : public model::BatchSession, public DenseStageSession {
 public:
     explicit Session(Gemma4Model& m) : m_(m), g_(m.geo()) {}
     ~Session() override {
@@ -189,6 +189,7 @@ public:
             return false;
         }
         bool ok = true;
+        const StageLayout& layout = m_.stage_layout();
         caches_.assign((size_t) g_.n_layers, SegKv{});
         const int eb = kv_elem_bytes(m_.kv_type());
         // with the KV pool the caches come from it as the conversation grows: the full layers' cells side by side in one
@@ -205,7 +206,7 @@ public:
             fixed = (uint8_t*) pooled_.add_fixed(logit_bytes + tap_bytes + 1024, err);
             if (!fixed) return false;
             std::vector<uint64_t> full, ring;
-            for (int l = 0; l < g_.n_layers; ++l) {
+            for (int l = layout.lo; l < layout.hi; ++l) {
                 const LayerShape s = g_.shape(l);
                 const uint64_t cell = (uint64_t) s.n_kv * s.hd * eb;
                 std::vector<uint64_t>& to = s.window > 0 ? ring : full;
@@ -227,7 +228,7 @@ public:
             fixed += (bytes + 255) & ~(size_t) 255;
             return p;
         };
-        for (int l = 0; l < g_.n_layers; ++l) {
+        for (int l = layout.lo; l < layout.hi; ++l) {
             const LayerShape s = g_.shape(l);
             SegKv& c = caches_[(size_t) l];
             c.cap = s.window > 0 ? (int64_t) s.window + kChunk : m_.context();
@@ -245,7 +246,7 @@ public:
                 c.cs = c.vcs = full_cs;
             }
         }
-        logits_ = (float*) (pooled ? carve(logit_bytes) : alloc(logit_bytes, ok));
+        if (layout.head()) logits_ = (float*) (pooled ? carve(logit_bytes) : alloc(logit_bytes, ok));
         if (pooled) {   // what a running slot takes from the pool at least, its window graphs counted in it
             pooled_.set_unmapped(kSessionGraphs);
             m_.set_least(pooled_.least_backing());
@@ -267,10 +268,12 @@ public:
             if (ok && cudaMallocHost((void**) &ds_.lp_h, (size_t) kRows * bk::kLogprobStride * 4) != cudaSuccess) ok = false;
             else if (ok) pinned_.push_back(ds_.lp_h);
         }
-        pick_ = (int32_t*) alloc(4 * 32, ok);
-        lp_ = (float*) alloc((bk::row_logprobs_scratch_floats(kRows, g_.n_vocab) + (size_t) kRows * bk::kLogprobStride) * 4, ok);
-        if (ok && cudaMallocHost((void**) &pick_h_, 4 * 32) != cudaSuccess) ok = false;
-        else if (ok) pinned_.push_back(pick_h_);
+        if (layout.head()) {
+            pick_ = (int32_t*) alloc(4 * 32, ok);
+            lp_ = (float*) alloc((bk::row_logprobs_scratch_floats(kRows, g_.n_vocab) + (size_t) kRows * bk::kLogprobStride) * 4, ok);
+            if (ok && cudaMallocHost((void**) &pick_h_, 4 * 32) != cudaSuccess) ok = false;
+            else if (ok) pinned_.push_back(pick_h_);
+        }
         if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 2 * kBatchRows * 4) != cudaSuccess) ok = false;
         else if (ok) pinned_.push_back(io_h_);
         for (cudaEvent_t& e : stage_ev_)
@@ -288,6 +291,64 @@ public:
             m_.shared() = sh_;
         }
         x_ = sh_.get();
+        return true;
+    }
+
+    bool reset_stage(std::string& err) override {
+        const auto& layout = m_.stage_layout();
+        if (!layout.split() || stage_poisoned_) {
+            err = "stage state is unavailable";
+            return false;
+        }
+        for (int l = layout.lo; l < layout.hi; ++l) {
+            const SegKv& c = caches_[(size_t) l];
+            const size_t n = (size_t) c.cap * cell_bytes(l);
+            if (cudaMemsetAsync(c.k, 0, n, stream_) != cudaSuccess ||
+                (c.v && cudaMemsetAsync(c.v, 0, n, stream_) != cudaSuccess)) {
+                stage_poisoned_ = true;
+                err = "clearing the local stage KV failed";
+                return false;
+            }
+        }
+        if (core::window_sync::host_sync(stream_) != cudaSuccess) {
+            stage_poisoned_ = true;
+            err = "waiting for the local stage KV reset failed";
+            return false;
+        }
+        stage_next_ = 0;
+        return true;
+    }
+
+    bool step_stage(int64_t pos, int32_t token, std::span<float> handoff, int32_t& picked, std::string& err) override {
+        const auto& layout = m_.stage_layout();
+        picked = -1;
+        if (!layout.split() || stage_poisoned_ || pos != stage_next_ || pos >= m_.context() ||
+            token < 0 || token >= g_.n_vocab || handoff.size() != (size_t) g_.n_embd) {
+            err = "invalid stage position, token, or residual geometry";
+            return false;
+        }
+        // Any failure once this token can mutate KV makes the stage unavailable, never retry that token in place.
+        const auto poison = [&](const char* message) {
+            stage_poisoned_ = true;
+            if (err.empty()) err = message;
+            return false;
+        };
+        if (!layout.embedding() && cudaMemcpyAsync(x_->x, handoff.data(), handoff.size_bytes(),
+                                                   cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+            return poison("uploading the layer boundary failed");
+        const int head = layout.head() ? 1 : 0;
+        if (!launch_window(&token, 1, pos, head, err)) return poison("running the stage failed");
+        if (!head) {
+            if (cudaMemcpyAsync(handoff.data(), x_->x, handoff.size_bytes(), cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+                core::window_sync::host_sync(stream_) != cudaSuccess)
+                return poison("reading the front's residual failed");
+        } else {
+            const int32_t* p = draw(model::DecodeRequest{}, 0, 1, err, stream_);
+            if (!p || core::window_sync::host_sync(stream_) != cudaSuccess || p[0] < 0 || p[0] >= g_.n_vocab)
+                return poison("the rear's token pick failed");
+            picked = p[0];
+        }
+        ++stage_next_;
         return true;
     }
 
@@ -934,23 +995,32 @@ private:
     // (and `tap`, when set: the drafter's input), the head over the last `head` rows into `logits` ([head][V], softcapped).
     void body(int rows, int head, int64_t full_keys, float* logits, float* tap) {
         Shared& x = *x_;
+        const StageLayout& layout = m_.stage_layout();
         const int E = g_.n_embd;
         const int64_t F = m_.n_ff_pad();
         const int32_t* tok = x.io;
         const int32_t* pos = x.io + x.R;
         bk::PdlScope pdl(true, true);
-        if (m_.embd_type() == 30) {
-            embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_);
+        const LayerWeights& first = m_.layer(layout.lo);
+        if (layout.embedding()) {
+            if (m_.embd_type() == 30) {
+                embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_);
+            } else {
+                bk::iq_embed_rows(m_.embd_type(), m_.embedding(), m_.embd_row_bytes(), tok, rows, E, x.x, stream_);
+                bk::scale_values(x.x, m_.embed_scale_dev(), (int64_t) rows * E, stream_);
+            }
+            if (first.q.ggml_type != 0) {
+                bk::rms_norm_rows(x.x, first.attn_norm, rows, E, g_.rms_eps, x.xn, stream_);
+            } else {
+                wg::norm_pack(x.x, first.attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+            }
         } else {
-            bk::iq_embed_rows(m_.embd_type(), m_.embedding(), m_.embd_row_bytes(), tok, rows, E, x.x, stream_);
-            bk::scale_values(x.x, m_.embed_scale_dev(), (int64_t) rows * E, stream_);
+            // The caller has copied the front's unnormalized post-FFN residual into x.x.
+            // Use ffn_end's summation order rather than the token embedding's first-layer RMS kernel.
+            const bool ggml = first.q.ggml_type != 0;
+            stage_attn_input(x.x, first.attn_norm, g_.rms_eps, rows, E, ggml ? nullptr : x.act, ggml ? x.xn : nullptr, stream_);
         }
-        if (m_.layer(0).q.ggml_type != 0) {
-            bk::rms_norm_rows(x.x, m_.layer(0).attn_norm, rows, E, g_.rms_eps, x.xn, stream_);
-        } else {
-            wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-        }
-        for (int l = 0; l < g_.n_layers; ++l) {   // a layer starts with its attention's input in x.act (or x.xn for GGML)
+        for (int l = layout.lo; l < layout.hi; ++l) {   // each layer starts in x.act (or x.xn for GGML)
             const LayerWeights& w = m_.layer(l);
             const LayerShape& s = w.sh;
             const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
@@ -1044,15 +1114,16 @@ private:
                 if (off) ex.merge(l, rows, x.ids, x.ex_rows, stream_);
                 fe.experts = x.ex_rows, fe.weights = x.rw, fe.k = g_.n_used, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
             }
-            if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
+            if (l + 1 < layout.hi) {   // the next layer's attention input, or the final norm
                 fe.next_w = m_.layer(l + 1).attn_norm;
                 if (m_.layer(l + 1).q.ggml_type != 0) fe.xn = x.xn;
                 else fe.act = x.act;
-            } else {
+            } else if (layout.head()) {
                 fe.next_w = m_.output_norm(), fe.xn = x.xn;
             }
             ffn_end(fe, rows, E, stream_);
         }
+        if (!layout.head()) return;   // the front hands off raw x.x, not logits or x.xn
         if (tap) cudaMemcpyAsync(tap, x.xn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
         if (head <= 0) return;
         const Mat& hm = m_.head();
@@ -1228,6 +1299,8 @@ private:
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;
+    int64_t stage_next_ = 0;
+    bool stage_poisoned_ = false;
     std::vector<int32_t> hist_;
     bool stale_ = false;
     float* d_bias_ = nullptr;
@@ -1245,8 +1318,22 @@ private:
 }  // namespace
 
 std::unique_ptr<model::ModelSession> make_session(Gemma4Model& model, std::string& err) {
+    if (model.stage_layout().split()) {
+        err = "a native layer subset cannot use the full-model session";
+        return nullptr;
+    }
     auto s = std::make_unique<Session>(model);
     if (!s->init(err)) return nullptr;
+    return s;
+}
+
+std::unique_ptr<DenseStageSession> make_stage_session(Gemma4Model& model, std::string& err) {
+    if (!model.stage_layout().split()) {
+        err = "a dense stage needs a layer subset";
+        return nullptr;
+    }
+    auto s = std::make_unique<Session>(model);
+    if (!s->init(err) || !s->reset_stage(err)) return nullptr;
     return s;
 }
 

@@ -29,6 +29,16 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         bool parsed = true;
         if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--model") o.model = next("--model");
+        else if (a == "--network-stage" || a == "--network-cut") {
+            const std::string arch = adapter ? adapter->arch() : "";
+            if (arch != "qwen35" && arch != "gemma4" && arch != "deepseek41") return 2;
+            const std::string value = next(a.c_str());
+            int n = 0;
+            const auto last = value.data() + value.size();
+            const auto r = std::from_chars(value.data(), last, n);
+            if (r.ec != std::errc{} || r.ptr != last || n < 1 || n > (a == "--network-stage" ? 2 : 1024)) return 2;
+            if (!core::diagnostics().exp.emplace(a.substr(2), n).second) return 2;
+        }
         else if (a == "--tokens") {
             if (have_tokens) { basalt::log::error("basalt", "supply one token input only"); return 2; }
             std::string e;
@@ -273,6 +283,8 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
     basalt::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
     if (o.serve && o.ram_reserve_mib == 0 && !o.gpu_plan)
         basalt::log::warn("basalt", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");
+    if (adapter && std::string(adapter->arch()) != "qwen4exp" &&
+        (core::exp_flag("network-stage") != 0) != (core::exp_flag("network-cut") != 0)) return 2;
     // a served start runs --max-running slots; 1 given is the same as unset (flag_rules.hpp): a pooled start runs one slot
     // over the KV pool, any other its solo session; a model of one slot has no slot flags
     if (adapter != nullptr && adapter->max_slots() > 1)

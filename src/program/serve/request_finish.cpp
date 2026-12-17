@@ -112,6 +112,26 @@ Flow Request::complete() {
     if (yielded_at < 0 && runtime_.admit_slot < 0)
         if (const std::string sum = runtime_.gaps.take_request_summary(slot_b < 0 ? 0 : slot_b); !sum.empty()) basalt::log::raw_text(sum);
     if (!ram_out && yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
+    const bool exact_stop_eligible = !live_input_mutated && !ram_out && !cancelled && !runtime_.stdin_lost.load() && !exact_emitted.empty() &&
+        runtime_.live_control.cancelled() && std::strcmp(finish, "cancel") == 0;
+    // A resume handle cannot outlive a failed adaptive refill. Keep normal
+    // DONE/settle ordering unchanged, but verify this request first.
+    const bool settle_before_done = exact_stop_eligible || runtime_.exact_resume;
+    if (settle_before_done && !tiers_settle()) {
+        std::puts("ERR an adaptive refill failed");
+        return Flow::error;
+    }
+    if (exact_stop_eligible) {
+        const auto id = runtime_.live_control.id();
+        const auto original = req_reply > 0 && req_reply < n ? (size_t) req_reply : ids32.size();
+        if (runtime_.exact_stop.capture({id, runtime_.exact_epoch, slot_b, want_cvec}, true,
+                                        runtime_.live_ok && runtime_.live_imgs.empty(),
+                                        ids32, exact_emitted, runtime_.live, original)) {
+            std::printf("EXACT_STOP %llu %zu %zu %zu %d\n", (unsigned long long) id,
+                        original, exact_emitted.size(), runtime_.exact_stop.committed_tokens(),
+                        runtime_.exact_stop.next_input());
+        }
+    }
     if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld\n",
                 (long long) produced_n,
                 (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
@@ -120,7 +140,7 @@ Flow Request::complete() {
                 (long long) dc.offloaded, (long long) windows);
     std::fflush(stdout);
     // Drain the main adaptive pipeline once the reply is out. A peer refill can still own an unpublished slot.
-    if (!tiers_settle()) {
+    if (!settle_before_done && !tiers_settle()) {
         std::printf("ERR an adaptive refill failed\n");
         return Flow::error;
     }

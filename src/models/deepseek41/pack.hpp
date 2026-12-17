@@ -7,10 +7,13 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace basalt::models::deepseek41 {
+
+class GgufExpertStream;
 
 struct Geometry {
     int n_layers = 0, n_embd = 0, n_vocab = 0;
@@ -76,6 +79,7 @@ struct Pack {
     std::map<std::string, TensorRef> tensors;
     std::vector<ExpertLayer> experts;
     core::FileRange experts_range;
+    std::shared_ptr<const GgufExpertStream> raw_experts;  ///< only an explicit and validated `meta.experts_gguf`
     EngramInfo engram;
     core::FileRange vision;   ///< the vision/mmproj section (empty when the pack carries none)
     core::FileRange dspark;   ///< the dspark/gguf section (empty when the pack carries none)

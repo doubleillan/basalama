@@ -23,15 +23,6 @@ Plan plan_context_f(int64_t requested, int64_t native, uint64_t free_bytes, cons
     return plan_context(requested, native, free_bytes, ratios, basalt::models::deepseek41::CacheFormat::Fp8);
 }
 
-// ops_kernels.cpp's layer role: the kv source whose compressed rows a layer reads.
-int kv_source(int il) {
-    if (il < 2) return -1;
-    if (il < 8) return 2;
-    if (il < 14) return 8;
-    if (il < 20) return 14;
-    return 20;
-}
-
 /// True when a cut at `cut` leaves every card only the caches its own layers read.
 bool cut_reads_own_caches(int cut, int n_layers) {
     for (int l = cut; l < n_layers; ++l)
@@ -72,6 +63,38 @@ int main() {
         for (int cut : split_cuts(n)) CHECK(cut_reads_own_caches(cut, n));
     // a cut between the cache layers is not one: layers 21.. would read layer 20's caches on the other card
     CHECK(!cut_reads_own_caches(21, 40) && !cut_reads_own_caches(7, 40) && !cut_reads_own_caches(15, 40));
+
+    // 1214 cut-20: each compressed owner belongs to exactly one endpoint, even if files overlap.
+    std::vector<int> geometry(40, 1);
+    std::fill_n(geometry.begin(), 20, 2);
+    geometry[0] = geometry[1] = 0;
+    const auto front = plan_stage_caches(geometry, 0, 20);
+    const auto rear = plan_stage_caches(geometry, 20, 40);
+    CHECK(front && front->cache_owners == std::vector<int>({2, 8, 14}) &&
+          front->index_owners == std::vector<int>({2, 8, 14}) && front->ratios == std::vector<int>({2, 2, 2}));
+    CHECK(rear && rear->cache_owners == std::vector<int>({20}) &&
+          rear->index_owners == std::vector<int>({20, 24, 28, 32, 36}) && rear->ratios == std::vector<int>({1}));
+    CHECK(front && rear && cache_bytes(kNative, front->ratios, F8) + cache_bytes(kNative, rear->ratios, F8) ==
+          cache_bytes(kNative, ratios, F8));
+    CHECK(!plan_stage_caches(geometry, 21, 40) && !plan_stage_caches(geometry, 19, 40) &&
+          !plan_stage_caches(geometry, 0, 41));
+    geometry[24] = 0;  // a dependent query cannot use a disabled source or a different ratio
+    CHECK(!plan_stage_caches(geometry, 20, 40));
+    geometry[24] = 1;
+    geometry[26] = 2;
+    CHECK(!plan_stage_caches(geometry, 20, 40));
+
+    const auto wide = plan_stage_caches(geometry, 0, 31, true);
+    CHECK(!wide);  // the corrupted dependent ratio remains a hard error
+    geometry[26] = 1;
+    const auto wide_front = plan_stage_caches(geometry, 0, 31, true);
+    const auto narrow_rear = plan_stage_caches(geometry, 31, 40, true);
+    CHECK(wide_front && wide_front->replica == -1 && wide_front->cache_owners == std::vector<int>({2, 8, 14, 20}));
+    CHECK(narrow_rear && narrow_rear->replica == 20 && narrow_rear->cache_owners.empty() &&
+          narrow_rear->index_owners == std::vector<int>({32, 36}) && narrow_rear->ratios == std::vector<int>({1}));
+    CHECK(narrow_rear && cache_bytes(1000, narrow_rear->ratios, F16) == cache_rows(1000, 1) * 1280);
+    CHECK(!plan_stage_caches(geometry, 31, 40) && !plan_stage_caches(geometry, 30, 40, true) &&
+          !plan_stage_caches(geometry, 31, 39, true));
 
     // the drafter's card: the two placements' expert slots per layer decide, the head card wins ties
     constexpr uint64_t M = 1ull << 20;

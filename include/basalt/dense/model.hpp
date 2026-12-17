@@ -159,12 +159,14 @@ struct Options {
     /// The layers this card holds and runs, [layer_begin, layer_end) (layer_end 0: to the last); its sessions keep the cells
     /// and recurrent state of those layers only.
     int layer_begin = 0, layer_end = 0;
+    bool network_stage = false;  ///< external BF16 handoff, head on the final range
     core::FileRange mmproj;             ///< the vision projector (vision/mmproj)
     std::string arch;                   ///< the architecture name, for messages
 };
 
 class Model;
 void destroy(Model* m);
+int serve_stage(Model& m);
 struct ModelDeleter {
     void operator()(Model* m) const { destroy(m); }
 };

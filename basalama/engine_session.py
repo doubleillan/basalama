@@ -9,6 +9,7 @@ import math
 import os
 import queue
 import re
+import secrets
 import subprocess
 import threading
 import time
@@ -25,6 +26,8 @@ from .expert_activity import ExpertActivity
 from .modules import apply as apply_modules
 from .modules import basalt_expert_profile
 from .modules import view as view_modules
+from .native_spec_metrics import DraftPositions
+from .native_thinking import DEEPSEEK_ARCH, local_thinking_wire
 from .reference_loader import open_model_reference
 from .runner import _build_env, default_expert_profile
 
@@ -79,7 +82,7 @@ def _apply_done_timings(parts: list[str], timings: dict[str, Any]) -> None:
     if len(parts) >= 8:
         try:
             accepted, offered = int(parts[6]), int(parts[7])
-            if offered and 0 <= accepted <= min(offered, generated):
+            if offered and 0 <= accepted <= offered:
                 timings.update(draft_n_accepted=accepted, draft_n=offered)
                 if len(parts) >= 17 and (windows := int(parts[16])) > 0:
                     timings["draft_verif_steps"] = windows
@@ -98,6 +101,90 @@ def _load_basalt_tokenizer(gguf_path: Path):
     return basalt_tok.Tokenizer.from_gguf(str(gguf_path))
 
 
+def deepseek_text_messages(messages, *, think=None, continue_final=None):
+    """Validate and normalize the text-only DeepSeek session request."""
+    clean = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            raise ValueError("Each DeepSeek message must be an object.")
+        role = msg.get("role")
+        if role == "developer":
+            role = "system"
+        if role not in ("system", "user", "assistant"):
+            raise ValueError("This DeepSeek path supports system, user and assistant text messages.")
+        if msg.get("images") or msg.get("tool_calls"):
+            raise ValueError("This DeepSeek path supports text only, without tool calls or images.")
+        content = msg.get("content")
+        if isinstance(content, list):
+            if any(not isinstance(item, dict) or item.get("type") != "text"
+                   or not isinstance(item.get("text"), str) for item in content):
+                raise ValueError("This DeepSeek path supports only text content blocks.")
+            content = "\n\n".join(item["text"] for item in content)
+        reasoning = msg.get("reasoning_content") or msg.get("thinking") or ""
+        if (content is not None and not isinstance(content, str)) or not isinstance(reasoning, str):
+            raise ValueError("DeepSeek message content and reasoning must be text.")
+        clean.append({"role": role, "content": content or "", "reasoning_content": reasoning})
+    if continue_final is not None:
+        if continue_final not in ("content", "reasoning_content") or not clean or clean[-1]["role"] != "assistant":
+            raise ValueError("DeepSeek continuation requires a final assistant message.")
+        if continue_final == "reasoning_content" and (think is False or clean[-1]["content"]):
+            raise ValueError("DeepSeek reasoning continuation requires an unfinished reasoning-only message.")
+        clean[-1]["wo_eos"] = True
+    return clean
+
+
+def _deepseek_text_prompt(messages, *, think=None, continue_final=None,
+                          add_generation_prompt=True, control_tokens=None):
+    from serve.frontend import mark_think_literals, unmark_think_literals
+    from serve.models.deepseek41 import DeepSeek41, DeepseekTemplate, THINK_END
+
+    effort = local_thinking_wire({"think": think}, arch=DEEPSEEK_ARCH)
+    clean = deepseek_text_messages(messages, think=effort, continue_final=continue_final)
+    literals = None
+    if control_tokens is not None:
+        literals = DeepSeek41().literal_tags(control_tokens)
+        clean, _, _ = mark_think_literals(clean, None, literals)
+    prompt = DeepseekTemplate().render(clean, add_generation_prompt=add_generation_prompt,
+                                       enable_thinking=(effort is not False),
+                                       reasoning_effort=None if effort is False else effort)
+    if continue_final == "reasoning_content":
+        if not prompt.endswith(THINK_END):
+            raise ValueError("DeepSeek prompt has no reasoning boundary to continue.")
+        prompt = prompt[:-len(THINK_END)]
+    if literals is not None:
+        return unmark_think_literals(prompt, literals)
+    return prompt, []
+
+
+def native_stop_ids(tokenizer, arch: str) -> set[int]:
+    if arch == DEEPSEEK_ARCH:
+        from serve.models.deepseek41 import EOS
+        endings = (EOS,)
+    else:
+        endings = ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<turn|>", "<eos>")
+    return {tokenizer.special_tokens[s] if s in tokenizer.special_tokens else tokenizer.ids[s]
+            for s in endings if s in tokenizer.special_tokens or s in tokenizer.ids}
+
+
+def tokenize_chat_prompt(tokenizer, messages, *, think=None, continue_final=None, arch=""):
+    """Return native prompt IDs and whether the generation starts inside reasoning."""
+    if arch == DEEPSEEK_ARCH:
+        from serve.models.deepseek41_encoding import ASSISTANT_SP_TOKEN, thinking_start_token
+        prompt, plain = _deepseek_text_prompt(messages, think=think, continue_final=continue_final,
+                                              add_generation_prompt=(continue_final is None),
+                                              control_tokens=tuple(tokenizer.special_tokens))
+        in_think = (continue_final == "reasoning_content" or
+                    (continue_final is None and prompt.endswith(ASSISTANT_SP_TOKEN + thinking_start_token)
+                     and bool(messages) and messages[-1].get("role") in ("user", "system", "developer")))
+        args = {"plain": plain} if plain else {}
+        return tokenizer.encode(prompt, parse_special=True, **args), in_think
+
+    prompt = format_chatml_prompt(messages, think=think, continue_final=continue_final,
+                                  add_generation_prompt=(continue_final is None), arch=arch)
+    return (tokenizer.encode(prompt, parse_special=True),
+            prompt.rstrip().endswith("<think>") or continue_final == "reasoning_content")
+
+
 def format_chatml_prompt(
     messages: list[dict[str, Any]],
     *,
@@ -106,7 +193,11 @@ def format_chatml_prompt(
     add_generation_prompt: bool = True,
     arch: str = "",
 ) -> str:
-    """Format OpenAI-style messages into ChatML (Qwen) or Gemma 4 turn format."""
+    """Format OpenAI-style messages using the selected model's turn format."""
+    if arch == DEEPSEEK_ARCH:
+        prompt, _ = _deepseek_text_prompt(messages, think=think, continue_final=continue_final,
+                                         add_generation_prompt=add_generation_prompt)
+        return prompt
     if arch == "gemma4":
         parts = ["<bos>"]
         for msg in messages:
@@ -198,6 +289,7 @@ def resolve_basalt_kv(arch: str, kv_k: str, kv_v: Optional[str] = None) -> str:
                 "(지원 비대칭 조합: K=int8+V=q4_0, K=int8+V=q5_1)"
             )
     allowed_by_arch = {
+        DEEPSEEK_ARCH: {"fp16", "fp8"},
         "gemma4": {"fp16", "fp8"},
         "qwen35": {"fp16", "int8", "nvfp4", "k8v5"},
         "qwen35moe": {"fp16", "int8", "nvfp4", "k8v5"},
@@ -292,6 +384,28 @@ class _ThinkStreamSplitter:
         return 0
 
 
+@dataclass(frozen=True)
+class _DecodeTextCheckpoint:
+    """The bytes/tag parser state at a native token boundary, before either flushes."""
+
+    utf8_state: tuple[bytes, int]
+    in_think: bool
+    saw_think_close: bool
+    pending_tag: str
+
+    @classmethod
+    def capture(cls, decoder: codecs.IncrementalDecoder, splitter: _ThinkStreamSplitter) -> "_DecodeTextCheckpoint":
+        return cls(decoder.getstate(), splitter.in_think, splitter.saw_think_close, splitter.buf)
+
+    def restore(self) -> tuple[codecs.IncrementalDecoder, _ThinkStreamSplitter]:
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        decoder.setstate(self.utf8_state)
+        splitter = _ThinkStreamSplitter(self.in_think)
+        splitter.saw_think_close = self.saw_think_close
+        splitter.buf = self.pending_tag
+        return decoder, splitter
+
+
 @dataclass
 class LoadedState:
     model_id: str
@@ -304,6 +418,18 @@ class LoadedState:
     ready_line: str
     engine_exe: str
     execution_signature: tuple[Any, ...]
+
+
+@dataclass(frozen=True)
+class _ExactNativeCheckpoint:
+    handle: str
+    process: subprocess.Popen[str]
+    signature: tuple[Any, ...]
+    model_id: str
+    native_id: int
+    original_prompt_n: int
+    token_ids: tuple[int, ...]
+    text: _DecodeTextCheckpoint
 
 
 class BasalamaEngineSession:
@@ -332,6 +458,20 @@ class BasalamaEngineSession:
         # Live runtime controls (zero overhead when paused=False and live_tps_limit=None)
         self._pause_event = threading.Event()
         self._pause_event.set()  # set = running, cleared = paused
+        self._control_lock = threading.Lock()
+        self._native_live_control = False
+        self._native_exact_continue = False
+        self._native_literal_input = False
+        self._input_ready = False
+        self._input_last: Optional[dict[str, Any]] = None
+        self._next_input_edit = 0
+        self._exact_record: Optional[_ExactNativeCheckpoint] = None
+        self._next_control_id = 0
+        self._control_id: Optional[int] = None
+        self._native_pause_wanted = False
+        self._native_paused = False
+        self._native_inference_phase = "idle"
+        self._request_tps_limit: Optional[float] = None
         self.live_tps_limit: Optional[float] = None
         self.active_modules: dict[str, str] = {}
         self.spec_mode: str = "off"
@@ -348,24 +488,175 @@ class BasalamaEngineSession:
         return {**payload, "model": st["model"]}
 
     def set_paused(self, paused: bool) -> dict[str, Any]:
-        if paused:
-            self._pause_event.clear()
-        else:
-            self._pause_event.set()
-        return {"paused": not self._pause_event.is_set(), "scope": "output", "inference_paused": False}
+        with self._control_lock:
+            proc = self._proc
+            if self._native_live_control and proc is not None and proc.poll() is None:
+                if self._control_id is None or not proc.stdin:
+                    return {"accepted": False, "paused": False, "scope": "inference",
+                            "inference_paused": False, "error": "No active inference request."}
+                try:
+                    proc.stdin.write(f"CONTROL {self._control_id} {'PAUSE' if paused else 'RESUME'}\n")
+                    proc.stdin.flush()
+                except (OSError, ValueError):
+                    return {"accepted": False, "paused": self._native_pause_wanted, "scope": "inference",
+                            "inference_paused": self._native_paused, "error": "Engine control pipe is closed."}
+                self._native_pause_wanted = bool(paused)
+                return {"accepted": True, "paused": self._native_pause_wanted, "scope": "inference",
+                        "inference_paused": self._native_paused,
+                        "inference_phase": self._native_inference_phase,
+                        "pending": self._native_pause_wanted != self._native_paused}
+            if paused:
+                self._pause_event.clear()
+            else:
+                self._pause_event.set()
+            return {"paused": not self._pause_event.is_set(), "scope": "output", "inference_paused": False}
+
+    def _control_state(self, proc: subprocess.Popen[str], line: str) -> None:
+        fields = line.split()
+        if len(fields) != 3 or len(fields[1]) > 20 or not fields[1].isdigit() or fields[2] not in ("paused", "running"):
+            return
+        with self._control_lock:
+            if self._proc is proc and self._control_id == int(fields[1]):
+                self._native_paused = fields[2] == "paused"
+                self._native_inference_phase = "decode_paused" if self._native_paused else "decode"
+
+    def _literal_input_frame(self, proc: subprocess.Popen[str], line: str) -> None:
+        fields = line.split()
+        if len(fields) not in (2, 7) or any(not x.isascii() or not x.isdecimal() or len(x) > 20
+                                            for x in (fields[1:2] if len(fields) == 2 else
+                                                      [fields[i] for i in (1, 2, 4, 5)])):
+            return
+        job = int(fields[1])
+        with self._control_lock:
+            if self._proc is not proc or self._control_id != job or not self._native_literal_input:
+                return
+            if fields[0] == "CONTROL_INPUT_READY" and len(fields) == 2:
+                self._input_ready = True
+            elif fields[0] == "CONTROL_INPUT_CLOSED" and len(fields) == 2:
+                self._input_ready = False
+            elif fields[0] == "CONTROL_INPUT" and len(fields) == 7:
+                edit, state, committed, total, detail = int(fields[2]), fields[3], int(fields[4]), int(fields[5]), fields[6]
+                if not self._input_last or self._input_last.get("state") != "submitted" or self._input_last["edit"] != edit:
+                    return
+                expected = self._input_last["tokens"]
+                valid = ((state == "applied" and total == committed == expected)
+                         or (state == "interrupted" and total == expected and 0 <= committed < total)
+                         or (state == "rejected" and committed == 0 and total in (0, expected)))
+                if valid:
+                    self._input_last = {**self._input_last, "state": state, "committed": committed, "detail": detail}
+
+    def literal_live_input_state(self) -> dict[str, Any]:
+        """Private local adapter state; the caller must also bind the job to its chat."""
+        with self._control_lock:
+            live = (self._native_literal_input and self._input_ready and self._control_id is not None
+                    and self._proc is not None and self._proc.poll() is None)
+            status = dict(self._input_last) if self._input_last else None
+            return {"available": live and (status is None or status["state"] != "submitted"),
+                    "job": self._control_id if live else None, "last": status}
+
+    def submit_literal_live_input(self, job: int, text: str, *, force: bool = False) -> dict[str, Any]:
+        """Submit literal text, without templates. A native commit receipt is success, not this write."""
+        if not isinstance(text, str) or not text or len(text) > 4096:
+            raise ValueError("Live input must be nonempty and no longer than 4 KiB of UTF-8.")
+        try:
+            encoded_length = len(text.encode("utf-8"))
+        except UnicodeError as exc:
+            raise ValueError("Live input must be valid UTF-8.") from exc
+        if encoded_length > 4096:
+            raise ValueError("Live input must be nonempty and no longer than 4 KiB of UTF-8.")
+        with self._control_lock:
+            proc, tokenizer = self._proc, self._tokenizer
+            if (not self._native_literal_input or not self._input_ready or job != self._control_id
+                    or self._control_id is None or proc is None or proc.poll() is not None or not tokenizer):
+                raise ValueError("This generation is not accepting literal input.")
+        ids = tokenizer.encode(text, parse_special=False, plain=[(0, len(text))])
+        if not 1 <= len(ids) <= 128 or any(type(i) is not int or not 0 <= i <= 2147483647 for i in ids):
+            raise ValueError("Live input must produce 1–128 valid token IDs.")
+        with self._control_lock:
+            if (proc is not self._proc or tokenizer is not self._tokenizer or job != self._control_id
+                    or not self._input_ready or proc.poll() is not None or proc.stdin is None):
+                raise ValueError("This generation ended before the input could be submitted.")
+            if any(i in self._eos_ids for i in ids):
+                raise ValueError("Live input cannot contain a native stop token.")
+            if self._input_last and self._input_last["state"] == "submitted":
+                raise ValueError("Another literal input is still pending.")
+            self._next_input_edit += 1
+            edit = self._next_input_edit
+            self._input_last = {"job": job, "edit": edit, "state": "submitted", "tokens": len(ids)}
+            try:
+                wire = ",".join(map(str, ids))
+                proc.stdin.write(f"CONTROL {job} {'FORCE' if force else 'INPUT'} {edit} {wire}\n")
+                proc.stdin.flush()
+            except (OSError, ValueError) as exc:
+                self._input_last["state"] = "unconfirmed"
+                raise RuntimeError("Engine input pipe is closed; a commit was not confirmed.") from exc
+            return dict(self._input_last)
+
+    def _clear_live_job(self) -> None:
+        with self._control_lock:
+            self._control_id = None
+            self._native_pause_wanted = self._native_paused = False
+            self._native_inference_phase = "idle"
+            self._request_tps_limit = None
+            self._input_ready = False
+            if self._input_last and self._input_last["state"] == "submitted":
+                self._input_last["state"] = "unconfirmed"
+
+    @staticmethod
+    def _rate_limit(tps: Optional[float]) -> Optional[float]:
+        if tps is None:
+            return None
+        value = float(tps)
+        if value == 0:
+            return None
+        if not 0.01 <= value <= 10000:
+            raise ValueError("TPS limit must be 0 (disabled), or from 0.01 to 10000.")
+        return value
 
     def set_tps_limit(self, tps: Optional[float]) -> dict[str, Any]:
-        self.live_tps_limit = float(tps) if tps and float(tps) > 0 else None
-        return {"tps_limit": self.live_tps_limit}
+        with self._control_lock:
+            try:
+                requested = self._rate_limit(tps)
+            except (TypeError, ValueError, OverflowError) as exc:
+                return {"accepted": False, "tps_limit": self.live_tps_limit, "error": str(exc)}
+            proc = self._proc
+            native = self._native_live_control and proc is not None and proc.poll() is None
+            active = native and self._control_id is not None
+            effective = requested if requested is not None else self._request_tps_limit
+            if active and proc is not None:
+                if not proc.stdin:
+                    return {"accepted": False, "tps_limit": self.live_tps_limit, "error": "No engine control pipe."}
+                try:
+                    proc.stdin.write(f"CONTROL {self._control_id} RATE {effective or 0}\n")
+                    proc.stdin.flush()
+                except (OSError, ValueError):
+                    return {"accepted": False, "tps_limit": self.live_tps_limit, "error": "Engine control pipe is closed."}
+            self.live_tps_limit = requested
+            return {"accepted": True, "tps_limit": requested, "scope": "decode_windows" if native else "output",
+                    "active": active, "effective_tps_limit": effective}
 
     def inject_live_input(self, text: str) -> dict[str, Any]:
         return {"accepted": False, "supported": False,
-                "error": "Basalt does not support injecting text into an active generation."}
+                "error": "Live input requires a supported local Chat generation; this public endpoint cannot bind to it."}
 
     def reload_config(self, config: BasalamaConfig, catalog: ModelCatalog) -> None:
         with self._lock:
             self.config = config
             self.catalog = catalog
+
+    @contextmanager
+    def reserve_idle_engine(self, *, require_unloaded: bool = True):
+        """Reserve the local execution lifecycle for an opt-in split test."""
+        if not self._gen_lock.acquire(blocking=False):
+            raise RuntimeError("이 PC의 Basalama 엔진이 사용 중입니다.")
+        try:
+            with self._lock:
+                if require_unloaded and self._proc is not None and self._proc.poll() is None:
+                    raise RuntimeError("분산 테스트 전에 이 PC의 단독 실행 모델을 내려야 합니다.")
+                config, catalog = self.config, self.catalog
+            yield config, catalog
+        finally:
+            self._gen_lock.release()
 
     @contextmanager
     def _loading(self, model_id: str):
@@ -397,6 +688,11 @@ class BasalamaEngineSession:
                 self.state = None
                 self.phase = "error"
                 self.last_error = "엔진이 종료됐습니다. " + "\n".join(self._log_tail[-3:])
+            with self._control_lock:
+                native_control = alive and self._native_live_control
+                inference_paused = native_control and self._native_paused
+                inference_phase = self._native_inference_phase if native_control else None
+                pause_wanted = self._native_pause_wanted if native_control else not self._pause_event.is_set()
             return {
                 "service": "basalama",
                 "online": True,
@@ -408,7 +704,11 @@ class BasalamaEngineSession:
                 "kv": self.state.kv if self.state and alive else "",
                 "load_s": round(self.state.load_s, 2) if self.state and alive else 0.0,
                 "engine_exe": self.state.engine_exe if self.state and alive else (str(self.config.default_engine_exe) if self.config.default_engine_exe else ""),
-                "paused": not self._pause_event.is_set(),
+                "paused": pause_wanted,
+                "inference_control_supported": native_control,
+                "inference_paused": inference_paused,
+                "inference_phase": inference_phase,
+                "inference_pause_pending": native_control and pause_wanted != inference_paused,
                 "tps_limit": self.live_tps_limit,
                 "spec_mode": self.spec_mode,
                 "active_modules": dict(self.active_modules),
@@ -419,12 +719,12 @@ class BasalamaEngineSession:
         finally:
             self._lock.release()
 
-    def pick_default_engram(self, model: dict[str, Any]) -> Optional[str]:
+    def pick_default_engram(self, model: dict[str, Any], *, catalog: Optional[ModelCatalog] = None) -> Optional[str]:
         """Return explicit user selection if set, or single compatible engram if unambiguous."""
         sel = self.module_selections.get(model["id"], {}).get("engram-module")
         if sel:
             return sel
-        mv = view_modules(self.catalog, model)
+        mv = view_modules(self.catalog if catalog is None else catalog, model)
         compat = [row for row in mv["engram"] if row["compatibility"] == "compatible"]
         if len(compat) == 1:
             return compat[0]["id"]
@@ -462,17 +762,31 @@ class BasalamaEngineSession:
             )
             eff_ctx = int(context or saved_all.get("context") or 16384)
             if spec_mode is None:
-                eff_spec = "lookup" if saved_all.get("draft") is True else "off"
+                if model["arch"] == DEEPSEEK_ARCH and model.get("dspark_embedded"):
+                    eff_spec = "dspark" if saved_all.get("dspark") is True else "off"
+                else:
+                    eff_spec = "lookup" if saved_all.get("draft") is True else "off"
             else:
                 eff_spec = str(spec_mode).strip().lower()
             if eff_spec == "dflash2":
                 eff_spec = "dflash"
-            if eff_spec not in ("off", "lookup", "mtp", "dflash"):
+            if eff_spec not in ("off", "lookup", "mtp", "dflash", "dspark"):
                 raise ValueError(f"지원하지 않는 추측 디코딩 모드: {eff_spec}")
+            native_deepseek = model["arch"] == DEEPSEEK_ARCH
+            if native_deepseek and model.get("format") != "basalt-pack":
+                raise ValueError("DeepSeek 단독 실행에는 전체 .basalt 팩이 필요합니다. GGUF 레이어 조각은 분산 실행 전용입니다.")
+            if eff_spec == "dspark" and not (native_deepseek and model.get("dspark_embedded") is True):
+                raise ValueError("DSpark에는 드래프터가 내장된 DeepSeek .basalt 팩이 필요합니다.")
+            if native_deepseek and eff_spec == "mtp":
+                raise ValueError("DeepSeek Basalt 팩의 네이티브 초안 모드는 DSpark입니다.")
+            if native_deepseek and model.get("dspark_embedded") and eff_spec == "lookup":
+                raise ValueError("DSpark 내장 팩은 lookup 단독을 지원하지 않습니다. DSpark와 lookup을 함께 켜거나 둘 다 끄세요.")
 
             draft_max_raw = saved_all.get("draft-max")
             draft_max = 4 if draft_max_raw in (None, "") else int(draft_max_raw)
             has_draft_selection = mtp_sel not in (None, "", "none")
+            if eff_spec == "dspark" and (has_draft_selection or not 2 <= draft_max <= 8):
+                raise ValueError("내장 DSpark는 외부 초안 모듈 없이 2~8개의 검증 단계를 지원합니다.")
             if eff_spec == "dflash":
                 if model["arch"] != "qwen4exp":
                     raise ValueError("외부 DFlash2 모듈은 현재 Qwen4Exp 단독 실행만 지원합니다.")
@@ -481,15 +795,20 @@ class BasalamaEngineSession:
                 if draft_max < 2:
                     raise ValueError("DFlash2를 사용하려면 draft-max가 2 이상이어야 합니다.")
             if eff_spec == "mtp" and has_draft_selection:
-                raise ValueError("외부 MTP 모듈은 아직 지원되지 않습니다. 외부 DFlash2는 dflash 모드를 선택하세요.")
+                if model["arch"] != "qwen4exp":
+                    raise ValueError("외부 MTP 모듈은 현재 Qwen Flash Next 단독 실행만 지원합니다.")
+                if draft_max < 2:
+                    raise ValueError("MTP를 사용하려면 draft-max가 2 이상이어야 합니다.")
 
             opts = {
                 "engram-module": engram_sel,
                 "mmproj-module": mmproj_sel,
-                "mtp-module": mtp_sel if eff_spec == "dflash" else None,
+                "mtp-module": mtp_sel if eff_spec in ("dflash", "mtp") else None,
                 "rank-module": rank_sel,
             }
             applied = apply_modules(self.catalog, model, opts, allow_unchecked=False)
+            if applied.get("mtp_path"):
+                applied["draft_kind"] = eff_spec
             engram_path = applied.get("engram_path") or ""
             engine_exe = self.config.default_engine_exe
             if not engine_exe or not engine_exe.is_file():
@@ -500,13 +819,15 @@ class BasalamaEngineSession:
                 if applied.get("rank_path")
                 else default_expert_profile(model["arch"], model.get("layers"), model.get("expert_count"))
             )
-            spec_n = draft_max if eff_spec in ("mtp", "dflash", "lookup") else 0
+            # One decode row and no draft; the native exact/live path explicitly requires spec=1.
+            spec_n = draft_max if eff_spec in ("mtp", "dflash", "lookup", "dspark") else 1
+            dspark_lookup = eff_spec == "dspark" and saved_all.get("draft") is not False
             prefill_b = int(saved_all.get("batch") or 512) if model["arch"] == "qwen4exp" else None
             pool_workers = int(saved_all["threads"]) if prefill_b is not None and saved_all.get("threads") else None
             adaptive_expert_warm = model["arch"] == "qwen4exp" and saved_all.get("expert-prediction") is True
             signature = (
                 model["id"], applied["path"], str(engine_exe.resolve()), engram_path, eff_ctx, eff_kv,
-                eff_spec, spec_n, prefill_b, pool_workers, adaptive_expert_warm, str(profile or ""),
+                eff_spec, spec_n, prefill_b, pool_workers, adaptive_expert_warm, str(profile or ""), dspark_lookup,
                 str(applied.get("mmproj_path") or ""), str(applied.get("mtp_path") or ""),
             )
 
@@ -528,7 +849,11 @@ class BasalamaEngineSession:
             proc = reader = None
             try:
                 t0 = time.monotonic()
-                tok = _load_basalt_tokenizer(Path(applied["path"]))
+                if native_deepseek:
+                    from .deepseek_pack import load_pack_tokenizer
+                    tok = load_pack_tokenizer(Path(applied["path"]))
+                else:
+                    tok = _load_basalt_tokenizer(Path(applied["path"]))
                 self._stage("가중치 변환 및 참조 데이터 준비")
                 ref = stack.enter_context(open_model_reference(applied, engram_path or None, self.config.cache_dir))
 
@@ -548,11 +873,17 @@ class BasalamaEngineSession:
                     "--grammar",
                     "on",
                 ]
+                if native_deepseek:
+                    if eff_spec == "dspark" and not ref.dspark_mounted:
+                        raise RuntimeError("DeepSeek 팩에서 내장 DSpark를 확인하지 못했습니다.")
+                    cmd.extend(["--suffix-draft", "3" if eff_spec == "lookup" or dspark_lookup else "0"])
                 if eff_spec == "dflash":
                     if not ref.dflash2_mounted:
                         raise RuntimeError("선택한 DFlash2 모듈이 엔진 참조에 마운트되지 않았습니다.")
                     cmd.extend(["--drafter", "dflash2"])
                 elif eff_spec == "mtp" and model["arch"] == "qwen4exp":
+                    if has_draft_selection and not ref.mtp_mounted:
+                        raise RuntimeError("선택한 MTP 모듈이 엔진 참조에 마운트되지 않았습니다.")
                     # Do not silently auto-fall back to another drafter.
                     cmd.extend(["--drafter", "mtp"])
                 if prefill_b is not None:
@@ -581,6 +912,9 @@ class BasalamaEngineSession:
                 log_tail: list[str] = []
                 expert_activity = ExpertActivity()
                 expert_capability = threading.Event()
+                live_control_capability = threading.Event()
+                exact_continue_capability = threading.Event()
+                literal_input_capability = threading.Event()
 
                 def _drain() -> None:
                     assert proc.stdout is not None
@@ -588,11 +922,29 @@ class BasalamaEngineSession:
                     try:
                         for line in proc.stdout:
                             clean = line.rstrip("\r\n")
+                            if clean == "INFO live_control=1":
+                                live_control_capability.set()
+                                continue
+                            if clean == "INFO exact_stop_continue=1":
+                                exact_continue_capability.set()
+                                continue
+                            if clean == "INFO literal_live_input=1":
+                                literal_input_capability.set()
+                                continue
+                            if clean.startswith(("CONTROL_INPUT_READY ", "CONTROL_INPUT_CLOSED ", "CONTROL_INPUT ")):
+                                self._literal_input_frame(proc, clean)
+                                continue
+                            if clean.startswith("CONTROL_STATE "):
+                                self._control_state(proc, clean)
+                                continue
                             if clean.startswith("EXPERT_ACTIVITY "):
                                 expert_activity.feed(clean)
                                 continue
                             if clean == "INFO expert_activity=1":
                                 expert_capability.set()
+                                continue
+                            if clean.startswith("XSLOT "):
+                                msg_q.put(clean)
                                 continue
                             log_tail.append(clean)
                             if len(log_tail) > 200:
@@ -604,7 +956,7 @@ class BasalamaEngineSession:
                                     self._stage(f"엔진 가중치 로드 {pct}%" if pct < 100 else "엔진 초기화")
                             if loading and "streaming from read-only GGUF" in clean:
                                 self._stage("SSD 전문가 가중치를 GPU 캐시에 적재")
-                            if clean.startswith(("READY", "T ", "DONE", "ERR")):
+                            if clean.startswith(("READY", "T ", "DONE", "ERR", "EXACT_STOP ", "EXACT_REUSED ")):
                                 loading = False
                                 msg_q.put(clean)
                     finally:
@@ -634,25 +986,26 @@ class BasalamaEngineSession:
                 ref.release_ram_mappings()
 
                 load_s = time.monotonic() - t0
-                eos_ids: set[int] = set()
-                for special in ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<turn|>", "<eos>"):
-                    if special in tok.special_tokens:
-                        eos_ids.add(tok.special_tokens[special])
-                    elif special in tok.ids:
-                        eos_ids.add(tok.ids[special])
+                eos_ids = native_stop_ids(tok, model["arch"])
 
                 self._stack = stack
                 self._proc = proc
                 self._messages = msg_q
                 self._log_tail = log_tail
                 self._expert_activity = expert_activity if expert_capability.is_set() else None
+                with self._control_lock:
+                    self._native_live_control = live_control_capability.is_set()
+                    self._native_exact_continue = self._native_live_control and exact_continue_capability.is_set()
+                    self._native_literal_input = self._native_live_control and literal_input_capability.is_set()
+                    if self._native_live_control:
+                        self._pause_event.set()
                 self._tokenizer = tok
                 self._eos_ids = eos_ids
                 self.state = LoadedState(
                     model_id=model["id"],
                     arch=model["arch"],
                     model_path=applied["path"],
-                    engram_path=engram_path,
+                    engram_path=str(ref.engram_path) if native_deepseek and ref.engram_path else engram_path,
                     context=eff_ctx,
                     kv=eff_kv,
                     load_s=load_s,
@@ -712,6 +1065,13 @@ class BasalamaEngineSession:
             self.active_modules = {}
             self.last_error = self.last_request_error = ""
             self._pause_event.set()
+            self._clear_live_job()
+            self._exact_record = None
+            with self._control_lock:
+                self._native_live_control = False
+                self._native_exact_continue = False
+                self._native_literal_input = False
+                self._input_last = None
             try:
                 if proc is not None:
                     self._close_process(proc)
@@ -721,13 +1081,71 @@ class BasalamaEngineSession:
             return self.status()
 
     def cancel_active(self) -> None:
-        proc = self._proc
-        if proc is not None and proc.poll() is None and proc.stdin:
+        with self._control_lock:
+            proc = self._proc
+            self._pause_event.set()
+            if proc is not None and proc.poll() is None and proc.stdin:
+                try:
+                    if self._native_live_control:
+                        if self._control_id is None:
+                            return
+                        proc.stdin.write(f"CONTROL {self._control_id} STOP\n")
+                    else:
+                        proc.stdin.write("STOP\n")
+                    proc.stdin.flush()
+                except (OSError, ValueError):
+                    pass
+
+    def _finish_abandoned_stream(self, timeout: float = 30.0) -> None:
+        """Do not lend the engine pipe to a new request with old T/DONE queued."""
+        self.cancel_active()
+        messages, proc = self._messages, self._proc
+        if messages is None or proc is None:
+            return
+        until = time.monotonic() + timeout
+        while proc.poll() is None:
+            left = until - time.monotonic()
+            if left <= 0:
+                break
             try:
-                proc.stdin.write("STOP\n")
-                proc.stdin.flush()
-            except OSError:
-                pass
+                line = messages.get(timeout=min(left, 0.1))
+            except queue.Empty:
+                continue
+            if line == "EOF" or line.startswith(("DONE", "ERR")):
+                return
+        # Bounded stop failed or the process exited. Make a later request
+        # reload instead of mixing native output from two generations.
+        self.unload()
+
+    def _exact_supported_locked(self, model_id: Optional[str]) -> bool:
+        return bool(self._native_exact_continue and self.spec_mode == "off" and self.state and self._proc
+                    and self._proc.poll() is None and (model_id is None or self.state.model_id == model_id))
+
+    def _exact_match_locked(self, model_id: Optional[str], handle: str) -> Optional[_ExactNativeCheckpoint]:
+        prior = self._exact_record
+        if (self._exact_supported_locked(model_id) and prior and self._proc is prior.process
+                and prior.handle == handle and self.state.execution_signature == prior.signature
+                and self.state.model_id == prior.model_id):
+            return prior
+        return None
+
+    def exact_capture_supported(self, model_id: str) -> bool:
+        """Report capability only for an idle resident native decode session."""
+        if not self._gen_lock.acquire(blocking=False):
+            return False
+        try:
+            return self.phase == "ready" and self._exact_supported_locked(model_id)
+        finally:
+            self._gen_lock.release()
+
+    def exact_resume_available(self, model_id: str, handle: str) -> bool:
+        """Private readiness for an opaque handle already held by an app principal."""
+        if not self._gen_lock.acquire(blocking=False):
+            return False
+        try:
+            return self.phase == "ready" and self._exact_match_locked(model_id, handle) is not None
+        finally:
+            self._gen_lock.release()
 
     def stream_chat(
         self,
@@ -747,10 +1165,29 @@ class BasalamaEngineSession:
         grammar: Optional[dict[str, Any]] = None,
         tps_limit: Optional[float] = None,
         cancel_event: Optional[threading.Event] = None,
+        _capture_exact: bool = False,
+        _exact_continue: Optional[str] = None,
+        _literal_live_input: bool = False,
     ) -> Iterator[dict[str, Any]]:
-        """Stream token deltas from the resident Basalt engine."""
+        """Stream the resident engine, with private opt-in exact solo stop/continue.
+
+        _capture_exact asks the native engine to attest a deliberate stop.
+        A matching _exact_continue uses only that one-shot handle, never text
+        replay. Only the in-process local app invokes these private parameters;
+        the OpenAI-compatible API cannot use them.
+        """
         with self._gen_lock:
-            if model_id:
+            prior = None
+            if _exact_continue is not None:
+                # Never autoload, tokenize user text or fall back to a new request.
+                prior = self._exact_match_locked(model_id, _exact_continue)
+                if prior is None:
+                    raise ValueError("Exact continuation no longer matches the resident model or request.")
+                if (messages or stop or continue_final is not None or grammar is not None or think is not None
+                        or temperature != 0 or any(v is not None for v in (top_p, top_k, min_p, repeat_penalty, seed))
+                        or self.spec_mode != "off"):
+                    raise ValueError("Exact continuation cannot change the prompt, sampling or decode mode.")
+            elif model_id:
                 if not self.state or self.state.model_id != model_id or not self._proc or self._proc.poll() is not None:
                     self.load(model_id)
             if not self.state or not self._proc or self._proc.poll() is not None or not self._tokenizer or not self._messages:
@@ -758,18 +1195,33 @@ class BasalamaEngineSession:
 
             self.last_request_error = ""
             self.phase = "generating"
+            submitted = terminal = False
             try:
-                prompt_text = format_chatml_prompt(
-                    messages,
-                    think=False if grammar else think,
-                    continue_final=continue_final,
-                    add_generation_prompt=(continue_final is None),
-                    arch=self.state.arch,
-                )
-                prompt_ids = self._tokenizer.encode(prompt_text, parse_special=True)
+                if prior:
+                    prompt_ids = prior.token_ids
+                    utf8_dec, splitter = prior.text.restore()
+                else:
+                    prompt_ids, starts_in_think = tokenize_chat_prompt(
+                        self._tokenizer, messages, think=False if grammar else think,
+                        continue_final=continue_final, arch=self.state.arch,
+                    )
+                    utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                    splitter = _ThinkStreamSplitter(starts_in_think=starts_in_think)
                 if not prompt_ids:
                     raise ValueError("프롬프트 토큰이 비어 있습니다.")
 
+                capture_exact = bool(prior or (
+                    _capture_exact and self._native_exact_continue and self.spec_mode == "off"
+                    and (temperature is None or temperature == 0)
+                    and not stop and not grammar and continue_final is None
+                    and all(v is None for v in (top_p, top_k, min_p, repeat_penalty, seed))
+                ))
+                literal_live_input = (
+                    not prior and _literal_live_input and self._native_literal_input and self.spec_mode == "off"
+                    and (temperature is None or temperature == 0)
+                    and not stop and not grammar and continue_final is None
+                    and all(v is None for v in (top_p, top_k, min_p, repeat_penalty, seed))
+                )
                 # Build GEN command
                 opts: list[str] = []
                 if temperature is not None:
@@ -784,19 +1236,42 @@ class BasalamaEngineSession:
                     opts.append(f"repeat_penalty={float(repeat_penalty)}")
                 if seed is not None:
                     opts.append(f"seed={int(seed)}")
+                if capture_exact:
+                    opts.append("capture_exact=1")
+                if literal_live_input:
+                    opts.append("live_input=1")
 
-                n_new = max(1, min(int(max_tokens or 1024), self.state.context - len(prompt_ids) - 1))
+                room = self.state.context - len(prompt_ids) - (8 if capture_exact else 1)
+                if capture_exact and room < 1:
+                    raise ValueError("Exact continuation has no room in the resident context.")
+                n_new = max(1, min(int(max_tokens or 1024), room))
                 ids_csv = ",".join(str(x) for x in prompt_ids)
                 opt_str = (" " + " ".join(opts)) if opts else ""
-                cmd_line = f"GEN {n_new}{opt_str}{engine_key(grammar)} {ids_csv}\n"
-
-                assert self._proc.stdin is not None
-                self._proc.stdin.write(cmd_line)
-                self._proc.stdin.flush()
-
-                utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
-                starts_in_think = prompt_text.rstrip().endswith("<think>") or (continue_final == "reasoning_content")
-                splitter = _ThinkStreamSplitter(starts_in_think=starts_in_think)
+                command_args = f"{n_new}{opt_str}{engine_key(grammar)} {ids_csv}\n"
+                with self._control_lock:
+                    native_control = self._native_live_control
+                    job = None
+                    self._input_ready = False
+                    self._input_last = None
+                    self._request_tps_limit = self._rate_limit(tps_limit)
+                    if native_control:
+                        self._next_control_id += 1
+                        self._control_id = self._next_control_id
+                        job = self._control_id
+                        self._native_inference_phase = "pre_decode"
+                        command = f"CGEN {job} "
+                        if prior:
+                            command = f"CCONT {job} "
+                            command_args = f"{prior.native_id} {n_new} {ids_csv}\n"
+                    else:
+                        command = "GEN "
+                    assert self._proc.stdin is not None
+                    effective_tps = self.live_tps_limit if self.live_tps_limit is not None else self._request_tps_limit
+                    initial_rate = f"CONTROL {self._control_id} RATE {effective_tps}\n" if native_control and effective_tps else ""
+                    submitted = True
+                    self._exact_record = None
+                    self._proc.stdin.write(command + command_args + initial_rate)
+                    self._proc.stdin.flush()
 
                 t0 = time.monotonic()
                 first_t: Optional[float] = None
@@ -805,6 +1280,11 @@ class BasalamaEngineSession:
                 stop_sent = False
                 stop_seqs = [s for s in (stop or []) if isinstance(s, str) and s]
                 acc_text = ""
+                draft_positions = DraftPositions()
+                exact_ids: list[int] = []
+                exact_stop_frame: Optional[list[str]] = None
+                exact_invalid = False
+                exact_ack = not prior
 
                 while True:
                     if cancel_event and cancel_event.is_set() and not stop_sent:
@@ -820,22 +1300,28 @@ class BasalamaEngineSession:
                         continue
 
                     if msg.startswith("T "):
+                        if not exact_ack:
+                            raise RuntimeError("Native engine emitted tokens without validating the exact KV prefix.")
                         m = _T_RE.match(msg)
                         if not m:
                             continue
                         tid = int(m.group(1))
                         if tid in self._eos_ids:
+                            exact_invalid = True
                             if not stop_sent:
                                 self.cancel_active()
                                 stop_sent = True
                             continue
+                        if capture_exact:
+                            exact_ids.append(tid)
 
                         if first_t is None:
                             first_t = time.monotonic()
                         gen_count += 1
 
-                        # Pause delivery only; the native engine may keep generating.
-                        while not self._pause_event.is_set():
+                        # Old binaries have no source-level pause. Deliberately
+                        # retain only their output pacing semantics here.
+                        while not native_control and not self._pause_event.is_set():
                             if cancel_event and cancel_event.is_set():
                                 break
                             time.sleep(0.05)
@@ -853,32 +1339,61 @@ class BasalamaEngineSession:
                                 yield {"reasoning": r_delta, "content": c_delta}
 
                         # Optional TPS pacing (zero overhead when unset)
-                        eff_tps = self.live_tps_limit if self.live_tps_limit is not None else tps_limit
-                        if eff_tps and eff_tps > 0 and first_t is not None:
+                        eff_tps = self.live_tps_limit if self.live_tps_limit is not None else self._request_tps_limit
+                        if not native_control and eff_tps and first_t is not None:
                             target_elapsed = gen_count / float(eff_tps)
                             actual_elapsed = time.monotonic() - first_t
                             if target_elapsed > actual_elapsed:
                                 time.sleep(min(target_elapsed - actual_elapsed, 0.5))
 
+                    elif msg.startswith("EXACT_REUSED ") and prior:
+                        if exact_ack or msg.split() != ["EXACT_REUSED", str(len(prompt_ids) - 1)]:
+                            raise RuntimeError("Native engine did not confirm the expected exact KV prefix.")
+                        exact_ack = True
+
+                    elif msg.startswith("EXACT_STOP ") and capture_exact:
+                        if exact_stop_frame is not None:
+                            exact_invalid = True  # duplicate evidence invalidates capture
+                        exact_stop_frame = msg.split()
+
+                    elif msg.startswith("XSLOT "):
+                        draft_positions.feed(msg)
+
                     elif msg.startswith("DONE"):
-                        tail_str = utf8_dec.decode(b"", final=True)
-                        if tail_str:
-                            r_d, c_d = ("", tail_str) if grammar else splitter.feed(tail_str)
-                            if r_d or c_d:
-                                yield {"reasoning": r_d, "content": c_d}
-                        r_f, c_f = splitter.flush()
-                        if r_f or c_f:
-                            yield {"reasoning": r_f, "content": c_f}
+                        terminal = True
+                        self._clear_live_job()
+                        if not exact_ack:
+                            raise RuntimeError("Native engine ended without validating the exact KV prefix.")
+                        parts = msg.split()
+                        original = prior.original_prompt_n if prior else len(prompt_ids)
+                        handle = None
+                        if (job and exact_ids and not exact_invalid and len(parts) >= 6 and parts[5] == "cancel"
+                                and parts[1] == str(len(exact_ids)) and parts[2] == str(len(prompt_ids))
+                                and exact_stop_frame == ["EXACT_STOP", str(job), str(original), str(len(exact_ids)),
+                                                         str(len(prompt_ids) + len(exact_ids) - 1), str(exact_ids[-1])]):
+                            handle = secrets.token_urlsafe(24)
+                            self._exact_record = _ExactNativeCheckpoint(
+                                handle, self._proc, self.state.execution_signature, self.state.model_id, job, original,
+                                tuple(prompt_ids) + tuple(exact_ids), _DecodeTextCheckpoint.capture(utf8_dec, splitter),
+                            )
+                        else:
+                            tail_str = utf8_dec.decode(b"", final=True)
+                            if tail_str:
+                                r_d, c_d = ("", tail_str) if grammar else splitter.feed(tail_str)
+                                if r_d or c_d:
+                                    yield {"reasoning": r_d, "content": c_d}
+                            r_f, c_f = splitter.flush()
+                            if r_f or c_f:
+                                yield {"reasoning": r_f, "content": c_f}
 
                         t1 = time.monotonic()
                         if first_t is None:
                             first_t = t1
                         decode_s = max(t1 - first_t, 1e-6)
                         tps = (gen_count - 1) / decode_s if gen_count > 1 else (gen_count / decode_s if gen_count else 0.0)
-                        parts = msg.split()
                         if len(parts) >= 6 and finish_reason != "cancelled":
                             raw_fr = parts[5]
-                            finish_reason = "length" if raw_fr == "length" else "stop"
+                            finish_reason = {"length": "length", "cancel": "cancelled"}.get(raw_fr, "stop")
                         timings = {
                             "prompt_n": len(prompt_ids),
                             "prompt_ms": round((first_t - t0) * 1000.0, 2),
@@ -887,6 +1402,7 @@ class BasalamaEngineSession:
                             "predicted_per_second": round(tps, 2),
                         }
                         _apply_done_timings(parts, timings)
+                        draft_positions.update(timings)
                         yield {
                             "done": True,
                             "finish_reason": finish_reason,
@@ -896,14 +1412,19 @@ class BasalamaEngineSession:
                                 "total_tokens": len(prompt_ids) + gen_count,
                             },
                             "timings": timings,
+                            **({"exact_continue": handle} if handle else {}),
                         }
                         break
                     elif msg == "EOF" or msg.startswith("ERR"):
+                        terminal = True
                         raise RuntimeError(f"엔진 생성 오류: {msg}")
             except Exception as exc:
                 self.last_request_error = str(exc) or type(exc).__name__
                 raise
             finally:
+                if submitted and not terminal:
+                    self._finish_abandoned_stream()
+                self._clear_live_job()
                 if self.state and self._proc and self._proc.poll() is None:
                     self.phase = "ready"
                 else:

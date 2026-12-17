@@ -7,20 +7,30 @@ import math
 import os
 import struct
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .engine_session import _load_basalt_tokenizer, format_chatml_prompt
-from .modules import apply as apply_modules
+from .engine_session import _load_basalt_tokenizer, format_chatml_prompt, native_stop_ids, tokenize_chat_prompt
+from .modules import apply as apply_modules, basalt_expert_profile
 from .native_stage import Coordinator, NativeStage, Peer, StageError, validate_peer_description
 from .reference_loader import open_model_reference
 from .runner import default_expert_profile
 
 from .stage_link import Endpoint, probe, read_settings
+from .stage_trace import mark
+from . import stage_model
 
 _MAX_PROMPT_CHARS = 16000
 _MAX_NEW = 128
+_DEEPSEEK_RANK = "deepseek41-1214-radiance-decode-40x384.prof"
+
+
+def split_capabilities():
+    """The authenticated stage pipe implements plain greedy text only."""
+    return {"decode": "greedy", "stream": False, "speculative": False, "vision": False,
+            "live_pause": False, "exact_resume": False, "live_input": False,
+            "thinking_budget": False, "expert_telemetry": False}
 
 
 def _integer(value, lo: int, hi: int, name: str) -> int:
@@ -38,6 +48,8 @@ class NativeSplitSettings:
     context: int
     key: bytes = field(repr=False)
     resident_budget_gib: float | None = None
+    stage_pair: tuple[str, str] | None = None
+    expert_profile: Path | None = None
 
     @classmethod
     def from_file(cls, path: Path) -> NativeSplitSettings:
@@ -49,7 +61,7 @@ class NativeSplitSettings:
             endpoint = Endpoint(row["host"], row["port"], key.encode())
             return cls(None, endpoint.host, endpoint.port, 0, 0, endpoint.key)
         required = {"model", "host", "port", "cut", "context"}
-        if not isinstance(row, dict) or not required <= row.keys() or row.keys() - (required | {"resident_budget_gib"}):
+        if not isinstance(row, dict) or not required <= row.keys() or row.keys() - (required | {"resident_budget_gib", "stage_pair", "expert_profile"}):
             raise ValueError("분산 실행 설정에 model, host, port, cut, context를 지정하십시오.")
         model = row["model"]
         if not isinstance(model, str) or not model.strip() or len(model) > 256:
@@ -58,9 +70,18 @@ class NativeSplitSettings:
         budget = row.get("resident_budget_gib")
         if budget is not None and (type(budget) not in (int, float) or not 0 < budget <= 1024 or not math.isfinite(budget)):
             raise ValueError("resident_budget_gib는 0보다 크고 1024 이하이어야 합니다.")
+        pair = row.get("stage_pair")
+        if pair is not None and (not isinstance(pair, list) or len(pair) != 2 or
+                any(not isinstance(h, str) or len(h) != 64 or any(c not in "0123456789abcdef" for c in h) for h in pair)):
+            raise ValueError("stage_pair requires two SHA-256 digests")
+        profile = row.get("expert_profile")
+        if profile is not None and (not isinstance(profile, str) or not profile.strip() or
+                                    "\0" in profile or not Path(profile).is_absolute()):
+            raise ValueError("expert_profile에 로컬 파일의 절대 경로를 지정하십시오.")
         return cls(model, endpoint.host, endpoint.port,
                    _integer(row["cut"], 2, 1023, "cut"), _integer(row["context"], 64, 131072, "context"),
-                   endpoint.key, budget)
+                   endpoint.key, budget, tuple(pair) if pair else None,
+                   Path(profile) if profile is not None else None)
 
 
 def _sampled_model_id(path: Path) -> str:
@@ -75,18 +96,96 @@ def _sampled_model_id(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _stage_candidates(members, rear, cut):
+    """A local DeepSeek file may contain more layers than its runtime role owns."""
+    from .deepseek_handoff import MODEL_LAYERS
+    begin, end = (cut, MODEL_LAYERS) if rear else (0, cut)
+    candidates = []
+    for item in members:
+        bounds = item.get("stage")
+        if not isinstance(bounds, (tuple, list)) or len(bounds) != 2:
+            continue
+        low, high = bounds
+        if (type(low) is int and type(high) is int and
+                0 <= low <= begin < end <= high <= MODEL_LAYERS):
+            candidates.append((high - low, item["path"]))
+    return [path for _, path in sorted(candidates)]
+
+
+def stage_engine_options(command, model, settings, layers, cache, *, legacy, rear):
+    """Use local, validated expert ranks and preserve the existing Qwen path."""
+    arch = model["arch"]
+    experts = model.get("expert_count")
+    if settings.expert_profile is not None and arch not in {"deepseek41", "qwen4exp"}:
+        raise ValueError("이 분산 경로는 전문가 순위 파일을 사용하지 않습니다.")
+    selected = settings.expert_profile
+    if selected is None and arch == "deepseek41":
+        source = Path(model["path"]).resolve().with_name(_DEEPSEEK_RANK)
+        if source.is_file():
+            selected = source
+    if selected is not None:
+        profile = basalt_expert_profile(selected, cache, layers, experts or 0)
+    elif arch == "deepseek41" or (legacy and not rear):
+        profile = default_expert_profile(arch, layers, experts)
+    else:
+        profile = None
+    if profile is not None:
+        if profile.is_file():
+            command += ["--expert-profile", str(profile)]
+        elif selected is not None:
+            raise ValueError("지정한 전문가 순위 파일을 읽을 수 없습니다.")
+    if settings.resident_budget_gib is not None:
+        if legacy:
+            command.append("--resident-experts")
+        command += ["--resident-budget-gib", str(settings.resident_budget_gib)]
+
+
+@contextmanager
+def _split_session(native, peer, model_id, layers, cut):
+    coordinator = Coordinator(native, peer, model_id, layers, cut)
+    try:
+        yield coordinator
+    except BaseException:
+        try:
+            coordinator.reset(release=True)
+        except (StageError, ValueError, OSError):
+            # Keep the original failure visible; worker ownership remains
+            # protected by the lease if a release couldn't be confirmed.
+            mark("peer_release", "failed")
+        raise
+    else:
+        coordinator.reset(release=True)
+
+
 class ManagerNativeSplit:
     def __init__(self, session, settings: NativeSplitSettings):
         self.session = session
         self.settings = settings
 
-    def _model(self, catalog):
+    def _model(self, catalog, *, rear=False):
         catalog.refresh()
         model = catalog.get(self.settings.model)
-        if not model or model.get("arch") != "qwen4exp" or model.get("stage_members"):
-            raise ValueError("이 테스트에는 전체 Qwen4Exp GGUF 모델이 필요합니다.")
+        if not model:
+            raise ValueError("Configured stage model not found")
+        if model.get("stage_members"):
+            if model["arch"] != "deepseek41":
+                raise ValueError("Unsupported segmented model")
+            candidates = _stage_candidates(model["stage_members"], rear, self.settings.cut)
+            if not candidates:
+                raise ValueError("Missing local DeepSeek stage")
+            for path in candidates:
+                local = dict(model, path=path)
+                try:
+                    spec = stage_model.contract(local, self.settings, rear)
+                except stage_model.StageSourceMismatch:
+                    continue
+                return local, spec.layers, spec.identity, spec
+            raise stage_model.StageSourceMismatch("No local DeepSeek stage matches the pinned digest")
+        if model["arch"] != "qwen4exp":
+            spec = stage_model.contract(model, self.settings, rear)
+            return model, spec.layers, spec.identity, spec
         layers = _integer(model.get("layers"), self.settings.cut + 1, 1024, "layers")
-        return model, layers, _sampled_model_id(Path(model["path"]))
+        return model, layers, _sampled_model_id(Path(model["path"])), None
 
     def _peer(self, timeout=5):
         return Peer((self.settings.host, self.settings.port), self.settings.key, timeout=timeout)
@@ -109,25 +208,26 @@ class ManagerNativeSplit:
             raise StageError("작업기 프로토콜 버전이 일치하지 않습니다.")
         return peer, row
 
-    def _describe(self, peer, layers, model_id, *, row=None):
+    def _describe(self, peer, layers, model_id, *, row=None, spec=None):
         s = self.settings
         if row is None:
             row = peer.call({"op": "describe"})
         try:
-            validate_peer_description(row, model=model_id, layers=layers, cut=s.cut, context=s.context)
+            validate_peer_description(row, model=model_id, layers=layers, cut=s.cut, context=s.context, width=spec.width if spec else None)
         except StageError as exc:
             raise StageError("후단 모델·레이어 범위·컨텍스트가 일치하지 않습니다.") from exc
         # Return only fields checked above; do not echo arbitrary worker data
         # or the stage authentication key to the Manager.
         return {"rear_ready": True, "model": s.model, "front": [0, s.cut],
-                "rear": [s.cut, layers], "context": s.context}
+                "rear": [s.cut, layers], "context": s.context, "executed_layers": False,
+                "capabilities": split_capabilities()}
 
     def check(self):
         with ExitStack() as resources:
             peer, row = self._preflight(resources)
             _, catalog = resources.enter_context(self.session.reserve_idle_engine(require_unloaded=False))
-            _, layers, model_id = self._model(catalog)
-            return self._describe(peer, layers, model_id, row=row)
+            _, layers, model_id, spec = self._model(catalog)
+            return self._describe(peer, layers, model_id, row=row, spec=spec)
 
     def generate(self, prompt, count):
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > _MAX_PROMPT_CHARS:
@@ -137,43 +237,54 @@ class ManagerNativeSplit:
         with ExitStack() as resources:
             peer, row = self._preflight(resources)
             config, catalog = resources.enter_context(self.session.reserve_idle_engine())
-            model, layers, model_id = self._model(catalog)
-            ready = self._describe(peer, layers, model_id, row=row)
-            applied = apply_modules(catalog, model,
-                                    {"engram-module": self.session.pick_default_engram(model, catalog=catalog)},
-                                    allow_unchecked=False)
-            engram = applied.get("engram_path")
-            if not engram:
-                raise ValueError("앞단에 사용할 호환 Engram 모듈을 선택하십시오.")
+            model, layers, model_id, spec = self._model(catalog)
+            ready = self._describe(peer, layers, model_id, row=row, spec=spec)
+            applied, engram = model, None
+            if spec is None:
+                applied = apply_modules(catalog, model,
+                                        {"engram-module": self.session.pick_default_engram(model, catalog=catalog)},
+                                        allow_unchecked=False)
+                engram = applied.get("engram_path")
+                if not engram:
+                    raise ValueError("앞단에 사용할 호환 Engram 모듈을 선택하십시오.")
             engine = config.default_engine_exe
             if engine is None or not engine.is_file():
                 raise ValueError("Basalt 엔진 실행 파일이 없습니다.")
             tok = _load_basalt_tokenizer(Path(applied["path"]))
-            prefix = "<|im_start|>user\n"
-            text = format_chatml_prompt([{"role": "user", "content": prompt}], think=False, arch=model["arch"])
-            tokens = tok.encode(text, parse_special=True, plain=[(len(prefix), len(prefix) + len(prompt))])
+            arch = model["arch"]
+            messages = [{"role": "user", "content": prompt}]
+            if arch == "deepseek41":
+                tokens, _ = tokenize_chat_prompt(tok, messages, think=False, arch=arch)
+                stop = native_stop_ids(tok, arch)
+                if not stop:
+                    raise ValueError("DeepSeek 토크나이저에 EOS가 없습니다.")
+            else:
+                prefix = "<bos><|turn>user\n" if arch == "gemma4" else "<|im_start|>user\n"
+                endings = ("<turn|>", "<eos>") if arch == "gemma4" else ("<|im_end|>", "<|endoftext|>")
+                text = format_chatml_prompt(messages, think=False, arch=arch)
+                tokens = tok.encode(text, parse_special=True, plain=[(len(prefix), len(prefix) + len(prompt))])
+                stop = set()
+                for word in endings:
+                    eos = tok.encode(word, parse_special=True)
+                    if len(eos) == 1:
+                        stop.add(eos[0])
             if not tokens or len(tokens) + count - 1 > s.context:
                 raise ValueError("입력과 출력 토큰이 설정된 컨텍스트를 초과합니다.")
-            stop = set()
-            for word in ("<|im_end|>", "<|endoftext|>"):
-                eos = tok.encode(word, parse_special=True)
-                if len(eos) == 1:
-                    stop.add(eos[0])
-            ref = resources.enter_context(open_model_reference(applied, engram, config.cache_dir / "native-manager"))
-            cmd = [str(engine.resolve()), "--model", str(ref.manifest_path), "--kv", "fp16", "--max-context", str(s.context),
-                   "--max-new", str(count), "--serve", "--spec", "1", "--adapt-every", "0",
-                   "--exp", "network-stage=1", "--exp", f"network-cut={s.cut}"]
-            profile = default_expert_profile(model["arch"], layers, model.get("expert_count"))
-            if profile and profile.is_file():
-                cmd += ["--expert-profile", str(profile)]
-            if s.resident_budget_gib is not None:
-                cmd += ["--resident-experts", "--resident-budget-gib", str(s.resident_budget_gib)]
+            cache = config.cache_dir / "native-manager"
+            if arch == "deepseek41":
+                manifest = resources.enter_context(stage_model.deepseek_manifest(model, cache, False, spec=spec))
+            else:
+                manifest = resources.enter_context(open_model_reference(applied, engram, cache)).manifest_path
+            cmd = stage_model.command(engine, manifest, s, False, count, legacy=spec is None)
+            stage_engine_options(cmd, model, s, layers, cache, legacy=spec is None, rear=False)
             native = NativeStage(cmd, 1, timeout=900)
             resources.callback(native.close)
+            if spec:
+                stage_model.check_shape(native, s, spec, False)
             peer.timeout = 130
-            coordinator = Coordinator(native, peer, model_id, layers, s.cut)
-            resources.callback(coordinator.reset, release=True)
+            coordinator = resources.enter_context(_split_session(native, peer, model_id, layers, s.cut))
             begin = time.perf_counter()
             output = [token for token in coordinator.generate(tokens, count, stop) if token not in stop]
-            return {**ready, "executed_layers": True, "prompt_tokens": len(tokens), "output_tokens": len(output),
+            return {**ready, "executed_layers": True, "executed_steps": coordinator.pos,
+                    "prompt_tokens": len(tokens), "output_tokens": len(output),
                     "elapsed_s": round(time.perf_counter() - begin, 3), "text": tok.decode(output)}
