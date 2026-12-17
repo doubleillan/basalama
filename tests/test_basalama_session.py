@@ -103,6 +103,25 @@ for line in sys.stdin:
         cmd = self.popen.call_args.args[0]
         self.assertEqual([cmd[cmd.index(flag) + 1] for flag in ("--prefill", "--pool-workers", "--spec")], ["256", "6", "5"])
 
+    def test_expert_prediction_is_opt_in_and_reloads_only_supported_engine(self):
+        saved = {}
+        self.s.saved_settings_getter = lambda _model: saved
+        self.s.load("qwen4exp", engram="fixture-ple")
+        self.assertNotIn("expert-prediction=1", self.popen.call_args.args[0])
+        saved["expert-prediction"] = True
+        self.s.load("qwen4exp", engram="fixture-ple")
+        cmd = self.popen.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--exp") + 1], "expert-prediction=1")
+        self.s.load("qwen4exp", engram="fixture-ple")
+        self.assertEqual(len(self.workers), 2)
+        saved["expert-prediction"] = False
+        self.s.load("qwen4exp", engram="fixture-ple")
+        self.assertNotIn("expert-prediction=1", self.popen.call_args.args[0])
+        self.assertEqual(len(self.workers), 3)
+        saved["expert-prediction"] = True
+        self.s.load("gemma4")
+        self.assertNotIn("expert-prediction=1", self.popen.call_args.args[0])
+
     def test_status_during_reference_conversion(self):
         entered, release = threading.Event(), threading.Event()
         def hold(*args):

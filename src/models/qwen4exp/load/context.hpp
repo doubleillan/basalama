@@ -27,6 +27,7 @@ struct Context {
     const basalt::core::PackFiles* pack_files = nullptr;
     const basalt::core::ExpertFiles* expert_files = nullptr;
     std::string external_ple;
+    bool omit_ple_for_rear_stage = false;
     bool* split_want = nullptr;
     std::vector<int64_t>* split_at = nullptr;
     std::vector<int>* split_devs = nullptr;

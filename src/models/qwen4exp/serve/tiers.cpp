@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/serve/usage_counts.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
+#include <span>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -189,6 +190,92 @@ bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, si
     return swap_ranker_.by_layer(input, promote_load, cap, saturation, swaps);
 }
 
+void Engine::init_vram_hints() {
+    if (hint_init_attempted_) return;
+    hint_init_attempted_ = true;
+    if (basalt::core::exp_flag("expert-vram-prestage") != 1.0 || all_experts_resident || multi_gpu ||
+        peer.valid() || !xpeers.empty() || !adapt_fast || drive.d.usage.empty() || srcp != &src || !src.complement_ready()) return;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    for (int l = 0; l < g.n_layers; ++l) {
+        if (lay.has_per_expert(l)) return;  // this experiment is only for immutable fixed-size GPU blobs
+        hint_bytes_ = std::max(hint_bytes_, (size_t) lay.blob_bytes(l));
+    }
+    constexpr size_t MB = 1024 * 1024;
+    size_t free = 0, total = 0;
+    if (!hint_bytes_ || hint_bytes_ > 8 * MB || cudaMemGetInfo(&free, &total) != cudaSuccess ||
+        free < 128 * MB + kVramHints * hint_bytes_) return;
+    if (cudaStreamCreateWithFlags(&hint_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    for (auto& s : vram_hints_) {
+        if (cudaHostAlloc((void**) &s.host, hint_bytes_, cudaHostAllocDefault) != cudaSuccess ||
+            cudaMalloc((void**) &s.device, hint_bytes_) != cudaSuccess ||
+            cudaEventCreateWithFlags(&s.ready, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            free_vram_hints();
+            return;
+        }
+    }
+    basalt::log::info("basalt serve", "adaptive VRAM pre-stage enabled: %zu bytes reserved", hint_bytes_ * kVramHints);
+}
+
+void Engine::free_vram_hints() {
+    if (!hint_stream_) return;
+    (void) cudaStreamSynchronize(hint_stream_);
+    for (auto& s : vram_hints_) {
+        if (s.ready) (void) cudaEventDestroy(s.ready);
+        if (s.device) (void) cudaFree(s.device);
+        if (s.host) (void) cudaFreeHost(s.host);
+        s = {};
+    }
+    (void) cudaStreamDestroy(hint_stream_);
+    hint_stream_ = nullptr;
+    basalt::log::info("basalt serve", "adaptive VRAM pre-stage: %llu/%llu copies consumed, budget %d",
+                     (unsigned long long) hint_used_, (unsigned long long) hint_total_, hint_budget_);
+}
+
+void Engine::stage_vram_hints(std::span<const Swap> predicted, uint64_t round) {
+    if (!hint_stream_ || hint_round_ == round || predicted.empty()) return;
+    hint_round_ = round;
+    // Called between rounds, or just after a new round's eviction copies are queued. Unconsumed H2D can still be
+    // in flight: do not wait or touch its bytes. Its older round key makes it ineligible.
+    std::size_t next = 0;
+    int issued = 0;
+    for (auto& s : vram_hints_) {
+        if (issued == hint_budget_) break;
+        if (s.key.round == UINT64_MAX || (s.in_flight && cudaEventQuery(s.ready) != cudaSuccess)) continue;
+        s.in_flight = false;
+        s.key = {};
+        while (next < predicted.size()) {
+            const Swap& x = predicted[next++];
+            const size_t in = (size_t) x.layer * g.n_expert + x.in;
+            if (host_res[in] >= 0 || drive.d.usage[in] <= 0) continue;
+            const uint8_t* b = src.resident_blob(x.layer, x.in);
+            const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_size(x.layer, x.in);
+            if (!b || !bytes || bytes > hint_bytes_) continue;
+            std::memcpy(s.host, b, bytes);
+            if (cudaMemcpyAsync(s.device, s.host, bytes, cudaMemcpyHostToDevice, hint_stream_) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return;
+            }
+            // On failure the event does not protect this allocation. Retire it until teardown.
+            s.in_flight = true;
+            if (cudaEventRecord(s.ready, hint_stream_) != cudaSuccess) {
+                (void) cudaGetLastError();
+                s.key = {UINT64_MAX, -1, -1, 0};
+                return;
+            }
+            s.key = {round, x.layer, x.in, bytes};
+            ++issued;
+            ++hint_total_;
+            ++hint_tested_;
+            break;
+        }
+        if (next == predicted.size()) break;
+    }
+}
+
 // When the next round_begin starts a round, its ranking is made here, while the host waits on the lone slot's
 // drafts; xq_round takes it if its arguments and the tables it read are unchanged by then.
 void Engine::rank_ahead() {
@@ -203,6 +290,11 @@ void Engine::rank_ahead() {
     ahead_in_.take(input);
     ahead_sat_ = rank_swaps(input, ahead_across_, base, ahead_cap_, ahead_satn_, ahead_swaps_);
     ahead_ready_ = true;
+    // Pre-stage only when the already launched draft offers a usable overlap window.
+    if (!ahead_swaps_.empty() && !xq_unsettled) {
+        init_vram_hints();
+        stage_vram_hints(ahead_swaps_, (uint64_t) ba_win + 1);
+    }
 }
 
 bool Engine::adapt() {
@@ -334,6 +426,7 @@ bool Engine::xq_round() {
         xq_saturated = rank_swaps(input, xq_across, base, cap, saturation, ranked_swaps_);
     }
     ahead_ready_ = false;
+    xq_hint_round_ = (uint64_t) ba_win;
     const auto& swaps = ranked_swaps_;
     xq.clear();
     size_t n_noplace = 0;
@@ -468,6 +561,20 @@ bool Engine::xq_advance(bool wait) {
             res_upload();
             ver.dm_fence(adapt_stream);
         }
+        if (hint_stream_) {
+            for (XSwap& x : xq) {
+                if (x.p2p) continue;
+                const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_size(x.layer, x.in);
+                for (int i = 0; i < kVramHints; ++i) {
+                    const auto& s = vram_hints_[i];
+                    if (s.key.matches(xq_hint_round_, x.layer, x.in, bytes) &&
+                        cudaEventQuery(s.ready) == cudaSuccess) {
+                        x.scratch = i;
+                        break;
+                    }
+                }
+            }
+        }
         bool deferred = false, p2p = false;
         for (const XSwap& x : xq) {   // stream order keeps each behind its slot's eviction copy
             std::string perr;
@@ -519,14 +626,15 @@ bool Engine::xq_advance(bool wait) {
                 for (size_t k = 0; k < ord.size(); ++k) {
                     const uint32_t idx = ord[k];
                     const XSwap& x = xq[idx];
-                    const uint8_t* b = srcp->blob(x.layer, x.in);
+                    const uint8_t* b = x.scratch >= 0 ? vram_hints_[x.scratch].device : srcp->blob(x.layer, x.in);
                     const size_t bytes = (size_t) lay2.blob_size(x.layer, x.in);
+                    const auto kind = x.scratch >= 0 ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
                     if (b == nullptr || cudaMemcpyAsync(xcache.device_slot(x.slot), b, bytes,
-                                                        cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
+                                                        kind, adapt_stream) != cudaSuccess) {
                         xq_copy_ok[idx] = 0;
                         basalt::log::warn("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",
                                      (int) x.layer, (int) x.slot, cudaGetErrorString(cudaGetLastError()));
-                    } else if (timing) {
+                    } else if (timing && x.scratch < 0) {
                         copied += bytes;
                     }
                     if (pw != nullptr && (k + 1 == ord.size() || xq[ord[k + 1]].layer != x.layer) &&
@@ -543,7 +651,7 @@ bool Engine::xq_advance(bool wait) {
             };
             // a copy from pageable RAM holds the calling thread until the copy runs, and a window launched ahead of it
             // waits for that thread to serve its rings: such a round's copies are queued here, before the window
-            if (std::all_of(xq.begin(), xq.end(), [&](const XSwap& x) { return x.p2p || srcp->pinned(x.layer, x.in); }))
+            if (std::all_of(xq.begin(), xq.end(), [&](const XSwap& x) { return x.p2p || x.scratch >= 0 || srcp->pinned(x.layer, x.in); }))
                 ver.set_post_launch(std::move(copies));
             else
                 copies();
@@ -563,6 +671,7 @@ bool Engine::xq_advance(bool wait) {
         const bool ok = i >= xq_copy_ok.size() || xq_copy_ok[i] != 0;
         if (!ok) continue;
         host_res[(size_t) x.layer * g.n_expert + x.in] = x.slot;
+        if (x.scratch >= 0) { ++hint_hits_; ++hint_used_; }
         if (x.xchg && !x.p2p) {
             if (nowait) xq_spare_released.emplace_back(x.layer, x.in);
             else src.spare_release(x.layer, x.in);
@@ -589,6 +698,10 @@ bool Engine::xq_advance(bool wait) {
     }
     xq.clear();
     xq_copy_ok.clear();
+    if (hint_tested_ >= 16) {
+        hint_budget_ = basalt::core::expert_prediction_budget(hint_budget_, hint_hits_, hint_tested_, kVramHints);
+        hint_hits_ = hint_tested_ = 0;
+    }
     xq_word_failed = false;
     xq_stage = 0;
     return true;

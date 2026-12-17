@@ -20,7 +20,7 @@ int vision(Context& context) {
     // three buffers are the only allocation.
     // the hash and the table's per-head bias read the same head ranges
     // (a pack without per-layer embeddings, Qwen4-MoE's default, has no PLE tensors and wires none)
-    const bool has_ple = wt.find("blk.1.ple_key.weight") != nullptr;
+    const bool has_ple = !context.omit_ple_for_rear_stage && wt.find("blk.1.ple_key.weight") != nullptr;
     basalt::kernels::PleConsts ple_consts;
     if (has_ple) {
         std::string perr;

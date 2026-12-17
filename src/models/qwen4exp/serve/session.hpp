@@ -103,6 +103,8 @@ public:
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
+    int expert_activity_width() const override;
+    bool expert_activity(std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
 
     /// A new request in the slot: its drafter's length rule and draft share start over.

@@ -278,7 +278,7 @@ int sessions(Context& context) {
             basalt::log::error("basalt generate", "zeroing the session state failed");
             return 1;
         }
-        if (wt.find("blk.1.ple_key.weight") != nullptr) {
+        if (!context.omit_ple_for_rear_stage && wt.find("blk.1.ple_key.weight") != nullptr) {
             if (!ss.ple.ready()) {
                 basalt::log::error("basalt generate", "the PLE run is not ready after construction");
                 return 1;

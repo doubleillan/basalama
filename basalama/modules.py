@@ -339,6 +339,14 @@ def check_mtp_compatibility(model: dict[str, Any], module_row: dict[str, Any]) -
     if d_embd and b_embd:
         if d_embd != b_embd:
             return "incompatible", f"DFlash embedding_length({d_embd}) != 본체({b_embd})"
+        if model.get("arch") == "qwen4exp":
+            from .draft_reference import check_qwen4_dflash2
+
+            try:
+                check_qwen4_dflash2(p, Path(model["path"]))
+            except (OSError, KeyError, ValueError, struct.error, SystemExit) as exc:
+                return "incompatible", f"Qwen4Exp DFlash2 파일 확인 실패: {exc}"
+            return "compatible", "Qwen4Exp DFlash2 단독 실행용: 토크나이저 및 텐서 형식 일치"
         return "unchecked", f"DFlash embedding_length({d_embd}) 일치하나 실행 호환은 미확인"
     return "unchecked", "명시적 바인딩 또는 호환 메타데이터가 부족합니다."
 

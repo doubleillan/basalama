@@ -123,6 +123,26 @@ public:
         return s + "\n";
     }
 
+    /// EXPERT_ACTIVITY <experts per layer> <layer-major homes> <pair:count,... or ->.
+    static std::string expert_activity_line(int width, const std::vector<uint8_t>& homes,
+                                            const std::vector<uint32_t>& routed) {
+        if (width <= 0 || homes.empty() || homes.size() != routed.size() ||
+            homes.size() % (size_t) width != 0) return {};
+        std::string s = "EXPERT_ACTIVITY " + std::to_string(width) + " ";
+        s.reserve(s.size() + homes.size() * 2);
+        for (uint8_t h : homes) s += (char) ('0' + h);
+        s += ' ';
+        bool first = true;
+        for (size_t i = 0; i < routed.size(); ++i) {
+            if (routed[i] == 0) continue;
+            if (!first) s += ',';
+            first = false;
+            s += std::to_string(i) + ':' + std::to_string(routed[i]);
+        }
+        if (first) s += '-';
+        return s + '\n';
+    }
+
 private:
     SlotTally& at(int slot) {
         if (slot < 0) slot = 0;

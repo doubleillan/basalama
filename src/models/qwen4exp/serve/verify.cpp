@@ -45,6 +45,8 @@ int Engine::init_verify() {
         return 1;
     }
 
+    if (!init_network_stage()) return 1;
+
     vh.d_res = thits.d_res;
     vh.h_res = host_res.empty() ? nullptr : host_res.data();
     vh.cache_base = thits.cache_base;

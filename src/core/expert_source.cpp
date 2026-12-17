@@ -346,6 +346,9 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
             layer_blob_bytes_ = std::move(layer_blob_bytes);
             expert_bytes_ = std::move(expert_bytes);
             expert_off_ = std::move(expert_off);
+            // The ring contains assembled copies. Reclaim only the read-only GGUF payload, never the ring.
+            const basalt::TensorInfo start{};
+            basalt::platform::ram_guard_reclaim_view(gguf_->tensor_data(start), payload);
             return true;
         } catch (const std::exception& ex) {
             err = std::string("FileExpertSource: ") + ex.what();
@@ -506,6 +509,7 @@ bool plan_cache_slots(LoadPlan& plan, ExpertSource& src, ExpertCache& cache, int
         cudaGetDevice(&prev_dev);
         cudaSetDevice(device);
         std::vector<uint8_t> stage((size_t) lay.max_blob);
+        uint64_t since_check = 0;
         for (int64_t i = 0; i < n; ++i) {
             const auto [layer, expert] = pairs[i];
             uint8_t* dst = cache.device_slot(slots[i]);
@@ -521,7 +525,16 @@ bool plan_cache_slots(LoadPlan& plan, ExpertSource& src, ExpertCache& cache, int
                 err = "streaming GGUF expert upload failed at " + std::to_string(layer) + "/" + std::to_string(expert);
                 return false;
             }
+            since_check += bytes;
+            if (since_check >= (512ull << 20)) {
+                since_check = 0;
+                const uint64_t available = basalt::platform::available_memory();
+                if (available && available < basalt::platform::ram_reserve() + (4ull << 30))
+                    basalt::platform::ram_guard_reclaim_now();
+            }
         }
+        // Uploaded pages can be faulted back from the file. Leave room for the remaining load and warmup.
+        if (n > 0) basalt::platform::ram_guard_reclaim_now();
         cudaSetDevice(prev_dev);
         cache.note_filled(n);
         return true;
@@ -948,7 +961,8 @@ bool FileExpertSource::plan_cache_complement(
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
             if (offsets[index] == kNoComplement) continue;
             const uint64_t blob_bytes = blob_bytes_at(layer, expert);
-            if (offsets[index] > bytes || blob_bytes > bytes - offsets[index] || mapped_blob(layer, expert) == nullptr) {
+            if (offsets[index] > bytes || blob_bytes > bytes - offsets[index] ||
+                (!gguf_ && mapped_blob(layer, expert) == nullptr)) {
                 err = "FileExpertSource: invalid blob bounds while building the cache complement";
                 release();
                 return false;
@@ -974,7 +988,12 @@ bool FileExpertSource::plan_cache_complement(
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
             if (offsets[index] == kNoComplement) continue;
             if (gguf_) {
-                assemble_gguf_blob(layer, expert, (uint8_t*) host + offsets[index]);
+                // GGUF experts are assembled from separate gate, up and down tensors; there is no mapped blob.
+                if (!assemble_gguf_blob(layer, expert, (uint8_t*) host + offsets[index])) {
+                    err = "FileExpertSource: cannot assemble a GGUF expert for the cache complement";
+                    release();
+                    return false;
+                }
                 read_bytes += blob_bytes_at(layer, expert);
                 continue;
             }

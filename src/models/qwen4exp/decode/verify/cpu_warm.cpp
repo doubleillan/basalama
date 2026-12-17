@@ -1,4 +1,5 @@
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/expert_prediction.hpp"
 #include "cpu_warm.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -104,7 +105,21 @@ void warm_select(CpuWarm& c) {
     int best = -1;
     for (int e = 0; e < NE; ++e)
         if (score[e] > 0.0f && (best < 0 || score[e] > score[best])) best = e;
-    c.blob = best >= 0 ? c.src->resident_blob(c.layer, best) : nullptr;
+    if (!c.adaptive) {
+        c.blob = best >= 0 ? c.src->resident_blob(c.layer, best) : nullptr;
+        return;
+    }
+    for (int i = 0; i < c.budget && best >= 0; ++i) {
+        const auto* blob = c.src->resident_blob(c.layer, best);
+        if (blob) {
+            c.hint_ids[c.pending] = best;
+            c.hint_blobs[c.pending++] = blob;
+        }
+        score[best] = 0.0f;
+        best = -1;
+        for (int e = 0; e < NE; ++e)
+            if (score[e] > 0.0f && (best < 0 || score[e] > score[best])) best = e;
+    }
 }
 
 void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
@@ -121,21 +136,51 @@ void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
     }
     // this worker's share of the blob, one load per line: the gate and up rows first (computed first), then the down
     // rows, so a read the doorbell cuts short has warmed the start of the computation
-    if (c.blob == nullptr) return;
+    if (c.adaptive && c.pending == 0) return;
+    if (!c.adaptive && c.blob == nullptr) return;
     uint64_t x = 0;
-    for (int part = 0; part < 2; ++part) {
-        const size_t r0 = part == 0 ? 0 : c.down_off, r1 = part == 0 ? c.down_off : c.bytes;
-        const size_t per = ((r1 - r0 + (size_t) W - 1) / (size_t) W + 63) & ~(size_t) 63;
-        const size_t b0 = std::min(r1, r0 + per * (size_t) w), b1 = std::min(r1, b0 + per);
-        for (size_t o = b0; o < b1; o += 4096) {
-            if (stop.load(std::memory_order_relaxed)) { part = 2; break; }
-            const uint8_t* p = c.blob + o;
-            const size_t n = std::min<size_t>(4096, b1 - o);
-            for (size_t q = 0; q + 8 <= n; q += 64) x += *(const volatile uint64_t*) (p + q);
+    for (int hint = 0; hint < (c.adaptive ? c.pending : 1); ++hint) {
+        const auto* blob = c.adaptive ? c.hint_blobs[hint] : c.blob;
+        bool touched = false;
+        for (int part = 0; part < 2; ++part) {
+            const size_t r0 = part == 0 ? 0 : c.down_off, r1 = part == 0 ? c.down_off : c.bytes;
+            const size_t per = ((r1 - r0 + (size_t) W - 1) / (size_t) W + 63) & ~(size_t) 63;
+            const size_t b0 = std::min(r1, r0 + per * (size_t) w), b1 = std::min(r1, b0 + per);
+            for (size_t o = b0; o < b1; o += 4096) {
+                if (stop.load(std::memory_order_relaxed)) { part = 2; break; }
+                const uint8_t* p = blob + o;
+                touched = true;
+                const size_t n = std::min<size_t>(4096, b1 - o);
+                for (size_t q = 0; q + 8 <= n; q += 64) x += *(const volatile uint64_t*) (p + q);
+            }
         }
+        if (c.adaptive && touched) c.attempted.fetch_or(1u << hint, std::memory_order_relaxed);
+        if (stop.load(std::memory_order_relaxed)) break;
     }
     if (x == 0x9e3779b97f4a7c15ull) c.sink.fetch_add(x, std::memory_order_relaxed);   // keeps the loads
 }
+
+void observe_warm(CpuWarm& c, int layer, const int32_t* ids, const int32_t* kinds, int count) {
+    if (layer != c.layer) return;
+    const unsigned read = c.attempted.load(std::memory_order_relaxed);
+    for (int i = 0; i < c.pending; ++i) {
+        if (!(read & (1u << i))) continue;
+        ++c.tested;
+        ++c.total_tested;
+        for (int j = 0; j < count; ++j) {
+            if (kinds[j] == -1 && ids[j] == c.hint_ids[i]) {
+                ++c.hits;
+                ++c.total_hits;
+                break;
+            }
+        }
+    }
+    if (c.tested >= 16) {
+        c.budget = basalt::core::expert_prediction_budget(c.budget, c.hits, c.tested, CpuWarm::kMaxHints);
+        c.tested = c.hits = 0;
+    }
+}
+
 
 // Every layer's BF16 router [n_expert x n_embd] with one scale per 32 values, read once: as int8 codes for the peer's
 // warm-up (`q8`, `s8`) and as 4-bit codes in CpuWarm's layout for the CPU pool's (`q4`, `s4`); either may be null.  A

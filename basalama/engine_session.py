@@ -17,13 +17,41 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
+from serve.api.grammar import engine_key, grammar_spec
+
 from .catalog import ModelCatalog
 from .config import BasalamaConfig
+from .expert_activity import ExpertActivity
 from .modules import apply as apply_modules
 from .modules import basalt_expert_profile
 from .modules import view as view_modules
 from .reference_loader import open_model_reference
 from .runner import _build_env, default_expert_profile
+
+
+def response_grammar(response_format: Any) -> dict | None:
+    """Validate the API's response format before handing it to the native grammar guard."""
+    if response_format is None:
+        return None
+    if not isinstance(response_format, dict):
+        raise ValueError("response_format must be an object")
+    kind = response_format.get("type")
+    if kind == "text":
+        return None
+    if kind == "json_schema":
+        spec = response_format.get("json_schema")
+        if not isinstance(spec, dict) or not isinstance(spec.get("schema"), (dict, bool)):
+            raise ValueError("response_format.json_schema.schema must be a JSON Schema object or boolean")
+    elif kind != "json_object":
+        raise ValueError("response_format.type must be text, json_object or json_schema")
+    grammar = grammar_spec(True, None, None, None, response_format)
+    if grammar:
+        # The lightweight adapter decodes structured content verbatim, without the
+        # full Basalt server's reasoning-channel parser. Do not open a reasoning phase.
+        grammar["think"] = False
+    # Fail before starting an SSE response for values that JSON cannot represent.
+    engine_key(grammar)
+    return grammar
 
 
 def _apply_done_timings(parts: list[str], timings: dict[str, Any]) -> None:
@@ -293,6 +321,7 @@ class BasalamaEngineSession:
         self._messages: Optional[queue.Queue[str]] = None
         self._log_tail: list[str] = []
         self._tokenizer = None
+        self._expert_activity: Optional[ExpertActivity] = None
         self._eos_ids: set[int] = set()
         self._stop_tokens: set[int] = set()
         self.state: Optional[LoadedState] = None
@@ -304,27 +333,34 @@ class BasalamaEngineSession:
         self._pause_event = threading.Event()
         self._pause_event.set()  # set = running, cleared = paused
         self.live_tps_limit: Optional[float] = None
-        self.pending_live_input: Optional[str] = None
         self.active_modules: dict[str, str] = {}
         self.spec_mode: str = "off"
         self.saved_settings_getter = None
+
+    def expert_activity(self) -> dict[str, Any]:
+        st = self.status()
+        activity = self._expert_activity
+        if not st.get("loaded") or activity is None:
+            return {"supported": False, "live": False, "source": "unavailable", "layers": []}
+        payload = activity.view()
+        if self._expert_activity is not activity or self.state is None or self.state.model_id != st["model"]:
+            return {"supported": False, "live": False, "source": "unavailable", "layers": []}
+        return {**payload, "model": st["model"]}
 
     def set_paused(self, paused: bool) -> dict[str, Any]:
         if paused:
             self._pause_event.clear()
         else:
             self._pause_event.set()
-        return {"paused": not self._pause_event.is_set()}
+        return {"paused": not self._pause_event.is_set(), "scope": "output", "inference_paused": False}
 
     def set_tps_limit(self, tps: Optional[float]) -> dict[str, Any]:
         self.live_tps_limit = float(tps) if tps and float(tps) > 0 else None
         return {"tps_limit": self.live_tps_limit}
 
     def inject_live_input(self, text: str) -> dict[str, Any]:
-        self.pending_live_input = str(text)
-        self._pause_event.set()
-        self.cancel_active()
-        return {"accepted": True, "text": self.pending_live_input}
+        return {"accepted": False, "supported": False,
+                "error": "Basalt does not support injecting text into an active generation."}
 
     def reload_config(self, config: BasalamaConfig, catalog: ModelCatalog) -> None:
         with self._lock:
@@ -428,12 +464,29 @@ class BasalamaEngineSession:
             if spec_mode is None:
                 eff_spec = "lookup" if saved_all.get("draft") is True else "off"
             else:
-                eff_spec = str(spec_mode)
+                eff_spec = str(spec_mode).strip().lower()
+            if eff_spec == "dflash2":
+                eff_spec = "dflash"
+            if eff_spec not in ("off", "lookup", "mtp", "dflash"):
+                raise ValueError(f"지원하지 않는 추측 디코딩 모드: {eff_spec}")
+
+            draft_max_raw = saved_all.get("draft-max")
+            draft_max = 4 if draft_max_raw in (None, "") else int(draft_max_raw)
+            has_draft_selection = mtp_sel not in (None, "", "none")
+            if eff_spec == "dflash":
+                if model["arch"] != "qwen4exp":
+                    raise ValueError("외부 DFlash2 모듈은 현재 Qwen4Exp 단독 실행만 지원합니다.")
+                if not has_draft_selection:
+                    raise ValueError("DFlash2를 사용하려면 호환되는 외부 DFlash2 모듈을 선택하세요.")
+                if draft_max < 2:
+                    raise ValueError("DFlash2를 사용하려면 draft-max가 2 이상이어야 합니다.")
+            if eff_spec == "mtp" and has_draft_selection:
+                raise ValueError("외부 MTP 모듈은 아직 지원되지 않습니다. 외부 DFlash2는 dflash 모드를 선택하세요.")
 
             opts = {
                 "engram-module": engram_sel,
                 "mmproj-module": mmproj_sel,
-                "mtp-module": mtp_sel,
+                "mtp-module": mtp_sel if eff_spec == "dflash" else None,
                 "rank-module": rank_sel,
             }
             applied = apply_modules(self.catalog, model, opts, allow_unchecked=False)
@@ -447,13 +500,13 @@ class BasalamaEngineSession:
                 if applied.get("rank_path")
                 else default_expert_profile(model["arch"], model.get("layers"), model.get("expert_count"))
             )
-            draft_max = int(saved_all.get("draft-max") or 4)
             spec_n = draft_max if eff_spec in ("mtp", "dflash", "lookup") else 0
             prefill_b = int(saved_all.get("batch") or 512) if model["arch"] == "qwen4exp" else None
             pool_workers = int(saved_all["threads"]) if prefill_b is not None and saved_all.get("threads") else None
+            adaptive_expert_warm = model["arch"] == "qwen4exp" and saved_all.get("expert-prediction") is True
             signature = (
                 model["id"], applied["path"], str(engine_exe.resolve()), engram_path, eff_ctx, eff_kv,
-                eff_spec, spec_n, prefill_b, pool_workers, str(profile or ""),
+                eff_spec, spec_n, prefill_b, pool_workers, adaptive_expert_warm, str(profile or ""),
                 str(applied.get("mmproj_path") or ""), str(applied.get("mtp_path") or ""),
             )
 
@@ -492,11 +545,22 @@ class BasalamaEngineSession:
                     "--kv",
                     eff_kv,
                     "--serve",
+                    "--grammar",
+                    "on",
                 ]
+                if eff_spec == "dflash":
+                    if not ref.dflash2_mounted:
+                        raise RuntimeError("선택한 DFlash2 모듈이 엔진 참조에 마운트되지 않았습니다.")
+                    cmd.extend(["--drafter", "dflash2"])
+                elif eff_spec == "mtp" and model["arch"] == "qwen4exp":
+                    # Do not silently auto-fall back to another drafter.
+                    cmd.extend(["--drafter", "mtp"])
                 if prefill_b is not None:
                     cmd.extend(["--prefill", str(prefill_b), "--stats"])
                     if pool_workers is not None:
                         cmd.extend(["--pool-workers", str(pool_workers)])
+                if adaptive_expert_warm:
+                    cmd.extend(["--exp", "expert-prediction=1"])
                 if applied.get("mmproj_path"):
                     cmd.append("--vision-external")
                 if profile and profile.is_file():
@@ -515,6 +579,8 @@ class BasalamaEngineSession:
                 )
                 msg_q: queue.Queue[str] = queue.Queue()
                 log_tail: list[str] = []
+                expert_activity = ExpertActivity()
+                expert_capability = threading.Event()
 
                 def _drain() -> None:
                     assert proc.stdout is not None
@@ -522,6 +588,12 @@ class BasalamaEngineSession:
                     try:
                         for line in proc.stdout:
                             clean = line.rstrip("\r\n")
+                            if clean.startswith("EXPERT_ACTIVITY "):
+                                expert_activity.feed(clean)
+                                continue
+                            if clean == "INFO expert_activity=1":
+                                expert_capability.set()
+                                continue
                             log_tail.append(clean)
                             if len(log_tail) > 200:
                                 del log_tail[:100]
@@ -555,6 +627,10 @@ class BasalamaEngineSession:
                     elif "RAM ran out" in cause:
                         hint = "시스템 RAM이 부족합니다. 다른 작업의 메모리 사용량을 확인하세요."
                     raise RuntimeError(f"{model_id} (CTX {eff_ctx}, KV {eff_kv}) READY 실패: {ready}\n{detail}\n{hint}".strip())
+                if expert_capability.is_set():
+                    assert proc.stdin is not None
+                    proc.stdin.write("EXPERT_ACTIVITY\n")
+                    proc.stdin.flush()
                 ref.release_ram_mappings()
 
                 load_s = time.monotonic() - t0
@@ -569,6 +645,7 @@ class BasalamaEngineSession:
                 self._proc = proc
                 self._messages = msg_q
                 self._log_tail = log_tail
+                self._expert_activity = expert_activity if expert_capability.is_set() else None
                 self._tokenizer = tok
                 self._eos_ids = eos_ids
                 self.state = LoadedState(
@@ -631,6 +708,7 @@ class BasalamaEngineSession:
             proc, stack = self._proc, self._stack
             self._proc = self._stack = self._messages = self._tokenizer = self.state = None
             self.phase = "idle"
+            self._expert_activity = None
             self.active_modules = {}
             self.last_error = self.last_request_error = ""
             self._pause_event.set()
@@ -666,6 +744,7 @@ class BasalamaEngineSession:
         stop: Optional[list[str]] = None,
         think: Optional[Any] = None,
         continue_final: Optional[str] = None,
+        grammar: Optional[dict[str, Any]] = None,
         tps_limit: Optional[float] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> Iterator[dict[str, Any]]:
@@ -682,7 +761,7 @@ class BasalamaEngineSession:
             try:
                 prompt_text = format_chatml_prompt(
                     messages,
-                    think=think,
+                    think=False if grammar else think,
                     continue_final=continue_final,
                     add_generation_prompt=(continue_final is None),
                     arch=self.state.arch,
@@ -709,7 +788,7 @@ class BasalamaEngineSession:
                 n_new = max(1, min(int(max_tokens or 1024), self.state.context - len(prompt_ids) - 1))
                 ids_csv = ",".join(str(x) for x in prompt_ids)
                 opt_str = (" " + " ".join(opts)) if opts else ""
-                cmd_line = f"GEN {n_new}{opt_str} {ids_csv}\n"
+                cmd_line = f"GEN {n_new}{opt_str}{engine_key(grammar)} {ids_csv}\n"
 
                 assert self._proc.stdin is not None
                 self._proc.stdin.write(cmd_line)
@@ -755,7 +834,7 @@ class BasalamaEngineSession:
                             first_t = time.monotonic()
                         gen_count += 1
 
-                        # Honor live pause cleanly without dropping KV state or connection
+                        # Pause delivery only; the native engine may keep generating.
                         while not self._pause_event.is_set():
                             if cancel_event and cancel_event.is_set():
                                 break
@@ -763,7 +842,7 @@ class BasalamaEngineSession:
 
                         piece = utf8_dec.decode(self._tokenizer.token_bytes(tid), final=False)
                         if piece:
-                            r_delta, c_delta = splitter.feed(piece)
+                            r_delta, c_delta = ("", piece) if grammar else splitter.feed(piece)
                             acc_text += c_delta
                             if stop_seqs and any(s in acc_text for s in stop_seqs):
                                 if not stop_sent:
@@ -784,7 +863,7 @@ class BasalamaEngineSession:
                     elif msg.startswith("DONE"):
                         tail_str = utf8_dec.decode(b"", final=True)
                         if tail_str:
-                            r_d, c_d = splitter.feed(tail_str)
+                            r_d, c_d = ("", tail_str) if grammar else splitter.feed(tail_str)
                             if r_d or c_d:
                                 yield {"reasoning": r_d, "content": c_d}
                         r_f, c_f = splitter.flush()

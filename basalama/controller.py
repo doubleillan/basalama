@@ -220,6 +220,7 @@ class BasalamaController:
             "dspark": False,
             "draft_max": 16,
             "kv_v": True,
+            "expert_prediction": model.get("arch") == "qwen4exp",
             "context_length": model.get("context_length"),
             "kv_types": arch_kv_types,
             "loaded": bool(st.get("loaded") and st.get("model") == model["id"]),

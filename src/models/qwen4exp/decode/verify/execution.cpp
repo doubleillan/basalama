@@ -100,6 +100,28 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     return true;
 }
 
+bool Verifier::run_external(int32_t token, int64_t pos, PoolMultiFn pool, void* user, int32_t* out,
+                            std::string& err) {
+    if (next_ || (lb_ == 0 && le_ >= g_->n_layers) || !h_flag_) {
+        err = "verify: external run requires one partitioned stage";
+        return false;
+    }
+    if (lb_ > 0) {
+        // The caller copied the exact network frame into the pinned handoff. This process owns its flag.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        basalt::platform::store_fence();
+        *(volatile uint32_t*) (h_flag_ + 12) = 1;
+    }
+    if (!run_begin(1, &token, pos, err)) return false;
+    if (!run_serve(pool, user, err)) {
+        release_gpu_waits(5000);
+        (void) peer_released();
+        return false;
+    }
+    if (!run_end(out, err)) return false;
+    return commit(1, err) && wait_commit(err);
+}
+
 // The window's staging and launch, and the flags that need no host service.
 bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after) {
     using namespace basalt::kernels;
@@ -317,6 +339,10 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         progress_at("verify window: the CPU experts of layer", l);
         if (tail_on()) {   // the ring's own rows and tiers: the pool computes the CPU's entries only
             const basalt::kernels::DmRing& R = dm_->h_ring[k];
+            if (dm_->warm && dm_->warm->adaptive && k > 0) {
+                warm_pool_->idle_stop();
+                observe_warm(*dm_->warm, (int) l, R.ids, R.kind, (int) std::min<int64_t>((int64_t) n * ss.k, kDmCap));
+            }
             sink_.ext_kind = R.kind;
             if (pool != nullptr)
                 pool(user, dm_->h_x + (size_t) k * dm_->x_stride, R.ids, n, ss.k, h_ymiss_, l);
@@ -364,6 +390,10 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             w.arrive.store(0, std::memory_order_relaxed);
             w.ready.store(0, std::memory_order_relaxed);
             w.blob = nullptr;
+            if (w.adaptive) {
+                w.pending = 0;
+                w.attempted.store(0, std::memory_order_relaxed);
+            }
             warm_pool_->idle_start(&warm_job, &w);
         }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();

@@ -22,4 +22,17 @@ This table separates **Discovery** (catalog/header inspection), **Load** (refere
 - **Generation metrics**: The Basalt `DONE` frame supplies engine-side prefill/decode timing and speculative proposals/acceptances to the chat UI and both response formats. An engine-level draft count is not proof that an external MTP or DFlash module selected in the GUI was attached.
 - **Zero NVFP4 Impact**: All GGML native paths (`qwen4exp`, `qwen35`, `gemma4`) branch cleanly on tensor type and leave existing NVFP4/FP8 CUDA kernels and decode graphs untouched.
 - **LoRA**: Basalt 0.7.3 C++ engine does not include a runtime LoRA adapter loader.
-- **Multi-PC Stage Splitting**: Verified via **single-PC loopback simulation** (`tests/test_basalama_phase2_4.py`). Physical multi-PC verification requires two networked hosts running `basalama_worker.py`.
+- **Multi-PC Stage Splitting**: Not implemented. `basalama_worker.py` and the loopback test validate only transport, not hidden-state handoff, layer execution, or a real KV cache. An online worker is not an inference-ready stage.
+- **Expert activity monitor**: Engines advertising the detailed lookup table publish per-layer decode lookup counts and current residency over the persistent serve protocol. Basalama accumulates the samples per engine process, independently of when the UI is opened. Qwen4exp implements the capability; other adapters and old engine builds stay explicitly unsupported. Decode lookups are not accepted-token counts and do not measure prompt routing, historical tier hit rates, or remote PC execution.
+
+### Qwen4Exp expert prediction experiments
+
+The RAM-cache experiment warms up to four RAM-resident experts for the next
+layer and adjusts its budget using actual routed CPU demand. Disabled, the engine
+keeps its original single-hint warm-up.
+
+The single-GPU VRAM experiment stages fixed-layout RAM blobs only while a draft
+is already running. There is no scratch allocation or extra transfer without drafts. It does not affect routing or promotion order. The regular
+promotion uses a staged blob only if its round, layer, expert and byte size
+match and the copy is already complete. The scratch allocation never appears
+in the active residency map. SSD, peer-GPU and cross-PC paths are not covered.

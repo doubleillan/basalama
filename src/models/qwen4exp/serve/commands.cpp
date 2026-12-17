@@ -39,11 +39,21 @@ basalt::program::serve::LookupCounts Engine::lookup_counts() {
 
 // an expert's home as the start's tier report (report_expert_tiers) counts it: a card's cache, the peer tier, RAM, the file
 bool Engine::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
+    std::vector<uint8_t> pair_home;
+    std::vector<uint32_t> lookups;
+    if (!expert_activity(pair_home, lookups)) return false;
+    total = (int64_t) pair_home.size();
+    basalt::core::expert_map_build(pair_home, lookups, homes, routed);
+    return true;
+}
+
+bool Engine::expert_activity(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups) {
+    if (g.n_expert <= 0) return false;
     basalt::core::ExpertMapTally& m = drive.d.map;
     if (!m.is_open()) m.open((int) g.n_layers, (int) g.n_expert);
-    total = m.total();
+    const int64_t total = m.total();
     const bool ram_ok = srcp == &src && src.complement_ready(), arena = srcp != &src;
-    std::vector<uint8_t> pair_home((size_t) total);
+    pair_home.resize((size_t) total);
     for (int l = 0; l < (int) g.n_layers; ++l)
         for (int e = 0; e < (int) g.n_expert; ++e) {
             const int64_t p = (int64_t) l * g.n_expert + e;
@@ -55,7 +65,6 @@ bool Engine::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector
                                                : arena || (ram_ok && src.has_resident(l, e)) ? basalt::core::ExpertHome::Ram
                                                                                              : basalt::core::ExpertHome::File);
         }
-    std::vector<uint32_t> lookups;
     m.take(lookups);
     // the zero-doorbell windows plan on the device and never show the host their routing: their counts come from the
     // plan kernels' tally, the lookups since the last map added to the host's own
@@ -66,7 +75,6 @@ bool Engine::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector
         }
         tally_prev_.swap(tally_now_);
     }
-    basalt::core::expert_map_build(pair_home, lookups, homes, routed);
     return true;
 }
 
@@ -156,6 +164,7 @@ Engine::~Engine() {
     {
         const basalt::core::OnDevice on0(0);
         if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);
+        free_vram_hints();
         (void) cudaDeviceSynchronize();
         for (cudaEvent_t event : loan_return_.events) cudaEventDestroy(event);
         if (loan_return_.stream != nullptr) cudaStreamDestroy(loan_return_.stream);

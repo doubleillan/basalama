@@ -1,5 +1,6 @@
 // src/program/serve/commands.cpp - scheduling and protocol command dispatch.
 #include "state.hpp"
+#include "basalt/core/expert_map.hpp"
 #include "sleep_order.hpp"
 #include "trace_reply.hpp"
 #include "../cli/tokens.hpp"
@@ -135,7 +136,16 @@ void Runtime::stats_tick(bool force) {
     int64_t total = 0;
     std::vector<uint8_t> homes;
     std::vector<uint32_t> routed;
-    if (expert_map(total, homes, routed)) out += ConsoleStats::map_line("experts", total, homes, routed);
+    int width = 0;
+    std::vector<uint8_t> pair_homes;
+    std::vector<uint32_t> pair_routes;
+    if (expert_activity_on_ && expert_activity(width, pair_homes, pair_routes)) {
+        total = (int64_t) pair_homes.size();
+        out += ConsoleStats::expert_activity_line(width, pair_homes, pair_routes);
+        basalt::core::expert_map_build(pair_homes, pair_routes, homes, routed);
+        out += ConsoleStats::map_line("experts", total, homes, routed);
+    }
+    else if (expert_map(total, homes, routed)) out += ConsoleStats::map_line("experts", total, homes, routed);
     else if (weight_map(total, homes, routed)) out += ConsoleStats::map_line("weights", total, homes, routed);
     std::string cards;
     for (const CardFacts& c : card_facts()) {
@@ -303,8 +313,9 @@ Flow Runtime::dispatch() {
         asleep = sleep_or_wake(steps, line == "SLEEP");
         return Flow::next;
     }
-    if (line == "STATS") {   // the server's console: XSLOT and XMAP lines from now on (console_stats.hpp)
+    if (line == "STATS" || line == "EXPERT_ACTIVITY") {   // the server's console: XSLOT and XMAP lines from now on (console_stats.hpp)
         stats.on = true;
+        if (line == "EXPERT_ACTIVITY") expert_activity_on_ = true;
         stats_tick(true);
         if (!batch_on()) stats_peer_slots();
         return Flow::next;

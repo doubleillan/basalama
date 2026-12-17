@@ -114,7 +114,7 @@ class ClusterCoordinator:
         total_layers: int,
         retries: int = 2,
     ) -> dict[str, Any]:
-        """Execute a stage-by-stage state propagation check with KV hash verification and retry recovery."""
+        """Exercise transport and retries with synthetic state; no model, activations or KV cache."""
         plan = self.validate_stage_plan(total_layers)
         if not plan["valid"]:
             raise ValueError(plan["reason"])
@@ -145,6 +145,8 @@ class ClusterCoordinator:
                     )
                     with _OPENER.open(req, timeout=5.0) as resp:
                         out = json.loads(resp.read().decode("utf-8"))
+                    if out.get("simulation") is not True or out.get("executes_layers") is not False:
+                        raise RuntimeError("시뮬레이션 전용 스테이지 응답이 아닙니다.")
                     if out.get("kv_sig") != kv_sig:
                         raise RuntimeError("KV 상태 서명 불일치")
                     state_hash = out["out_state"]
@@ -169,6 +171,8 @@ class ClusterCoordinator:
         return {
             "ok": True,
             "session_id": session_id,
+            "simulation": True,
+            "executes_layers": False,
             "kv_sig": kv_sig,
             "final_state": state_hash,
             "stages": stage_reports,

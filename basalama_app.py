@@ -67,6 +67,56 @@ def _pc_web_memory(controller: BasalamaController) -> dict[str, Any]:
     }
 
 
+def _manager_preset_row(model: dict[str, Any], modules: dict[str, Any]) -> list[dict[str, Any]]:
+    layers = model.get("layers")
+    if not isinstance(layers, int) or isinstance(layers, bool) or layers < 1:
+        return []
+    row: dict[str, Any] = {"pc": "local", "model": model["id"], "start": 0, "end": layers,
+                           "memory": "gpu", "gpu": 0}
+    for key, field in (("mmproj-module", "projector"), ("mtp-module", "draft_model")):
+        if modules.get(key):
+            value = modules[key]
+            row[field] = "none" if value == "none" else {"module": value}
+    if "engram-module" in modules:
+        value = modules["engram-module"]
+        row["engram"] = [value] if value and value != "none" else []
+    if modules.get("rank-module"):
+        row["expert_rank"] = modules["rank-module"]
+    return [row]
+
+
+def _manager_preset_modules(model: dict[str, Any], rows: Any) -> dict[str, str]:
+    expected = _manager_preset_row(model, {})
+    error = "현재 프리셋은 이 PC의 GPU 0에서 한 모델의 모든 레이어를 실행하는 구성만 지원합니다."
+    if not isinstance(rows, list) or len(rows) != 1 or not expected or not isinstance(rows[0], dict):
+        raise ValueError(error)
+    row = rows[0]
+    if any(type(row.get(k)) is not type(v) or row[k] != v for k, v in expected[0].items()):
+        raise ValueError(error)
+    if row.get("structure", "auto") != "auto" or row.get("expert_placement", True) is not True:
+        raise ValueError("모델 구조와 전문가 배치를 개별 프리셋에서 바꾸는 기능은 아직 지원하지 않습니다.")
+    result: dict[str, str] = {}
+    for key, field in (("mmproj-module", "projector"), ("mtp-module", "draft_model")):
+        if field in row:
+            value = row[field]
+            if value == "none":
+                result[key] = value
+            elif isinstance(value, dict) and isinstance(value.get("module"), str) and value["module"]:
+                result[key] = value["module"]
+            else:
+                raise ValueError("선택한 모듈 형식은 아직 지원하지 않습니다.")
+    if "expert_rank" in row:
+        if not isinstance(row["expert_rank"], str) or not row["expert_rank"]:
+            raise ValueError("전문가 랭크 선택을 확인하십시오.")
+        result["rank-module"] = row["expert_rank"]
+    if "engram" in row:
+        values = row["engram"]
+        if not isinstance(values, list) or len(values) > 1 or any(not isinstance(v, str) or not v for v in values):
+            raise ValueError("현재 프리셋은 외부 Engram 경로를 하나만 지원합니다.")
+        result["engram-module"] = values[0] if values else "none"
+    return result
+
+
 def _pc_web_profile(controller: BasalamaController) -> dict[str, Any]:
     models_dict = controller.catalog.refresh()
     lib = module_library(controller.catalog)
@@ -106,7 +156,7 @@ def _pc_web_profile(controller: BasalamaController) -> dict[str, Any]:
         "rank_modules": lib.get("rank", []),
         "mtp_modules": lib.get("mtp", []),
         "mmproj_modules": lib.get("mmproj", []),
-        "presets": controller.presets.list_presets(),
+        "presets": [{**preset, "base_model": preset["model_id"]} for preset in controller.presets.list_presets() if preset.get("model_id")],
         "active": bool(st.get("loaded")),
         "loaded_model": st.get("model") or "",
         "memory": _pc_web_memory(controller),
@@ -117,22 +167,20 @@ def _pc_web_profile(controller: BasalamaController) -> dict[str, Any]:
             "local_execution_loop": 1,
             "preset_resources": 1,
             "profile_layout_transaction": True,
-            "target_layout": True,
-            "free_layer_order": True,
-            "chimera_presets": True,
-            "stage_transport_version": 2,
+            "target_layout": False,
+            "free_layer_order": False,
+            "chimera_presets": False,
+            "local_full_model_presets": True,
             "model_references": 1,
             "preset_settings": 1,
             "vision_embeddings": 1,
-            "runtime_residency": 1,
+            "runtime_residency": 0,
         },
     }
 
 
 def make_unified_handler(chat_mod: Any, controller: BasalamaController):
     csrf_token = "basalama-local-csrf"
-    lru_policy = {"win": 4, "min_miss": 2, "cpu_first": True}
-    pc_exec_saved: dict[str, dict[str, Any]] = {}
 
     class BasalamaUnifiedHandler(chat_mod.Handler):
         def _send_manager_json(self, obj: Any, status: int = 200) -> None:
@@ -202,6 +250,7 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController):
                             "back": {"phase": "idle", "model": ""},
                             "session": {"active": bool(st.get("loaded")), "model": st.get("model") or "", "phase": phase},
                             "paths": controller.paths_info(),
+                            "capabilities": {"pc_exec_settings": False, "global_lru_policy": False},
                             "status": st,
                         }
                     )
@@ -248,12 +297,14 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController):
                                     "id": n["id"],
                                     "name": n["name"],
                                     "online": bool(n.get("online")),
+                                    "stage_backend": w.get("stage_backend"),
+                                    "executes_layers": w.get("executes_layers") is True,
                                     "error": n.get("error") or "",
                                     "memory": {"ram": w.get("ram", {}), "gpus": w.get("gpus", [])} if n.get("online") else None,
                                     "residency": None,
                                 }
                             )
-                        self._send_manager_json({"pcs": [local_pc] + remote_pcs, "pc_exec": pc_exec_saved})
+                        self._send_manager_json({"pcs": [local_pc] + remote_pcs, "pc_exec": {"supported": False}})
                         return True
                     if sub == "/api/profile/info":
                         self._send_manager_json(_pc_web_profile(controller))
@@ -263,36 +314,57 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController):
                         return True
                     if sub == "/api/layout/info":
                         mid = str(body.get("model") or "")
-                        m = controller.catalog.get(mid)
-                        layers = int(m.get("layers") or 0) if m else 0
                         preset = controller.presets.get(mid)
-                        rows = preset.get("rows") if preset and preset.get("rows") else ([{"pc": "local", "model": mid, "start": 0, "end": layers}] if m else [])
-                        self._send_manager_json({"model": mid, "layers": layers, "rows": rows, "profile": _pc_web_profile(controller)})
+                        m = controller.catalog.get(preset["model_id"] if preset else mid)
+                        layers = int(m.get("layers") or 0) if m else 0
+                        rows = _manager_preset_row(m, (preset or {}).get("modules") or {}) if m else []
+                        pcs = [{"id": "local", "name": socket.gethostname() + " (이 PC)"}]
+                        self._send_manager_json({"model": mid, "layers": layers, "rows": rows, "pcs": pcs})
                         return True
                     if sub == "/api/engram/list":
                         lib = module_library(controller.catalog)
                         self._send_manager_json({"assets": lib.get("engram", [])})
                         return True
                     if sub == "/api/presets/save":
-                        rec = controller.presets.save(
-                            {
-                                "id": body.get("preset_id") or body.get("id"),
-                                "name": body.get("name"),
-                                "model_id": body.get("model") or body.get("model_id"),
-                                "modules": body.get("modules") or {},
-                                "kv": body.get("kv") or "fp16",
-                                "context": body.get("context") or 16384,
-                                "spec_mode": body.get("spec_mode") or "off",
-                            }
-                        )
+                        pid = body.get("preset_id") or body.get("id")
+                        prior = controller.presets.get(pid) if pid else None
+                        mid = str(body.get("model") or body.get("model_id") or "")
+                        model = controller.catalog.get(mid)
+                        if not model:
+                            raise ValueError("선택한 모델을 찾을 수 없습니다.")
+                        same = prior if prior and prior.get("model_id") == mid else {}
+                        defaults = controller.get_saved_model_settings(mid)
+                        modules = _manager_preset_modules(model, body.get("rows"))
+                        spec_mode = str(body.get("spec_mode") or same.get("spec_mode") or
+                                        ("lookup" if defaults.get("draft") is True else "off"))
+                        if spec_mode not in {"off", "lookup", "mtp", "dflash", "dflash2"}:
+                            raise ValueError("추측 디코딩 모드를 확인하십시오.")
+                        if spec_mode in {"dflash", "dflash2"}:
+                            if model.get("arch") != "qwen4exp":
+                                raise ValueError("현재 이 런타임에서 DFlash2는 Qwen4 모델만 지원합니다.")
+                            if modules.get("mtp-module") in (None, "none"):
+                                raise ValueError("DFlash2 모듈을 명시적으로 선택하십시오.")
+                        elif modules.get("mtp-module") not in (None, "none"):
+                            raise ValueError("외부 추측 모듈을 사용하려면 DFlash2 모드를 선택하십시오.")
+                        if spec_mode == "mtp" and not model.get("mtp"):
+                            raise ValueError("이 모델에는 내장 MTP가 없습니다.")
+                        rec = controller.presets.save({
+                            **same, "id": pid, "name": body.get("name"), "model_id": mid,
+                            "modules": modules,
+                            "kv": same.get("kv") or defaults.get("kv-cache") or "fp16",
+                            "context": same.get("context") or defaults.get("context") or 16384,
+                            "spec_mode": spec_mode,
+                        })
                         rec["base_model"] = rec["model_id"]
-                        rec["rows"] = body.get("rows") or []
+                        rec["rows"] = _manager_preset_row(model, modules)
                         self._send_manager_json({"ok": True, "preset": rec, "profile": _pc_web_profile(controller)})
                         return True
                     if sub == "/api/presets/delete":
                         pid = str(body.get("preset_id") or body.get("id") or "")
-                        controller.presets.delete(pid)
-                        self._send_manager_json({"ok": True, "profile": _pc_web_profile(controller)})
+                        preset = controller.presets.get(pid)
+                        if not preset or not controller.presets.delete(pid):
+                            raise ValueError("프리셋을 찾을 수 없습니다.")
+                        self._send_manager_json({"ok": True, "name": preset["name"], "profile": _pc_web_profile(controller)})
                         return True
                     if sub == "/api/presets/apply":
                         pid = str(body.get("preset_id") or body.get("id") or "")
@@ -334,29 +406,39 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController):
                     if sub == "/api/worker/pairing":
                         self._send_manager_json({"name": socket.gethostname(), "url": f"http://127.0.0.1:19542"})
                         return True
-                    if sub == "/api/pc-exec-settings":
-                        pc_key = str(body.get("pc") or "local")
-                        pc_exec_saved[pc_key] = dict(body.get("values") or {})
-                        self._send_manager_json({"ok": True, "pc_exec": pc_exec_saved})
-                        return True
-                    if sub == "/api/residency/lru-policy":
-                        if "win" in body:
-                            lru_policy["win"] = int(body["win"])
-                        if "min_miss" in body:
-                            lru_policy["min_miss"] = int(body["min_miss"])
-                        if "cpu_first" in body:
-                            lru_policy["cpu_first"] = bool(body["cpu_first"])
-                        self._send_manager_json(dict(lru_policy))
+                    if sub in ("/api/pc-exec-settings", "/api/residency/lru-policy"):
+                        self._send_manager_json({"ok": False, "supported": False, "error": "현재 Basalama 런타임에 이 설정이 연결되어 있지 않습니다."}, 501)
                         return True
                     if sub == "/api/residency/save-preset":
                         st = controller.session.status()
                         if not st.get("loaded"):
                             raise ValueError("적재된 모델이 없습니다.")
-                        rec = controller.presets.save({"name": body.get("name"), "model_id": st["model"], "kv": st["kv"], "context": st["context"]})
+                        lib = module_library(controller.catalog)
+                        rec = controller.presets.save({
+                            "name": body.get("name"), "model_id": st["model"],
+                            "kv": st["kv"], "context": st["context"],
+                            "spec_mode": st.get("spec_mode") or "off",
+                            "modules": {
+                                f"{kind}-module": matches[0]["id"]
+                                for kind, label in (st.get("active_modules") or {}).items()
+                                if (matches := [r for r in lib.get(kind, [])
+                                                if r.get("label") == label]) and len(matches) == 1
+                            },
+                        })
                         self._send_manager_json({"ok": True, "preset": rec})
                         return True
-                    if sub in ("/api/residency/expert-activity", "/api/residency/rank-order", "/api/residency/slot-limits", "/api/residency/move-experts", "/api/residency/move-component"):
-                        self._send_manager_json({"ok": True, "supported": False, "note": "Basalt 런타임에서 전문가 수동 이동/실시간 트레이스는 추후 지원 예정입니다."})
+                    if sub == "/api/residency/expert-activity":
+                        pc = str(body.get("pc") or "local")
+                        payload = controller.session.expert_activity() if pc in ("local", "all") else {
+                            "supported": False, "live": False, "source": "unavailable", "layers": []
+                        }
+                        self._send_manager_json(payload)
+                        return True
+                    if sub == "/api/residency/rank-order" or (sub == "/api/residency/slot-limits" and "limits" not in body):
+                        self._send_manager_json({"ok": True, "supported": False, "note": "이 적재 정보는 아직 조회할 수 없습니다."})
+                        return True
+                    if sub in ("/api/residency/slot-limits", "/api/residency/move-experts", "/api/residency/move-component"):
+                        self._send_manager_json({"ok": False, "supported": False, "error": "Basalama의 수동 적재 조작은 아직 지원하지 않습니다."}, 501)
                         return True
                     self._send_manager_json({"error": f"Unknown manager POST route: {sub}"}, 404)
                     return True

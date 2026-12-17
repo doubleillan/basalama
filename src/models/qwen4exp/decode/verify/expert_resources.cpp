@@ -256,6 +256,7 @@ bool Verifier::dm_init(std::string& err) {
     }
     if (cpu_warm && codes_ok) {
         CpuWarm* w = new CpuWarm;
+        w->adaptive = exp_flag("expert-prediction") == 1.0;
         w->rq = std::move(rq4_h);
         w->rs = std::move(rs4_h);
         w->n_expert = (int) g.n_expert; w->n_embd = (int) N; w->k = (int) K; w->src = warm_src_;
@@ -285,6 +286,10 @@ void Verifier::dm_free() {
     gs_free();
     if (d->warm != nullptr) {
         warm_pool_->idle_stop();
+        if (d->warm->adaptive && d->warm->total_tested)
+            basalt::log::info("basalt verify", "adaptive expert warm-up: %llu/%llu hints used, budget %d",
+                             (unsigned long long) d->warm->total_hits,
+                             (unsigned long long) d->warm->total_tested, d->warm->budget);
         delete d->warm;
     }
     if (d->pdev >= 0) {

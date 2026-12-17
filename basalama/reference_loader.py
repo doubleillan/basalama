@@ -181,12 +181,13 @@ def _quantize_bf16_to_i8_into(
 class ReferenceSession:
     manifest_path: Path
     model_path: Path
-    engram_path: Path
+    engram_path: Path | None
     dense_bytes: int
     hc8_bytes: int
     manifest_bytes: int
     tag: str
     _release_cb: Optional[Any] = None
+    dflash2_mounted: bool = False
 
     def release_ram_mappings(self) -> None:
         if callable(self._release_cb):
@@ -195,11 +196,34 @@ class ReferenceSession:
             cb()
 
 
+def _qwen4_engram_reference(
+    engram_path: str | Path | None, rear_stage_cut: int | None, n_layers: int,
+) -> tuple[Path | None, dict[str, str | int]]:
+    if rear_stage_cut is not None:
+        if type(rear_stage_cut) is not int or not 2 <= rear_stage_cut < n_layers:
+            raise ValueError("Qwen4Exp rear-stage cut must exclude layer 1 and leave at least one layer.")
+        if engram_path:
+            raise ValueError("Qwen4Exp rear-stage omission cannot also specify an Engram module.")
+        return None, {"ple_omitted_rear_cut": rear_stage_cut}
+    if not engram_path:
+        raise ValueError("qwen4exp 모델은 호환되는 Engram 모듈이 필요합니다.")
+    from model_sections import GGUFFile
+
+    engram = Path(engram_path).resolve(strict=True)
+    table = GGUFFile(engram)
+    if len(table.tensors) != 1 or table.tensors[0].name != "per_layer_token_embd.weight":
+        raise ValueError(f"engram GGUF must contain single per_layer_token_embd.weight tensor: {engram}")
+    return engram, {"engram": str(engram)}
+
+
 @contextmanager
 def open_qwen4exp_reference(
     model_path: str | Path,
-    engram_path: str | Path,
+    engram_path: str | Path | None,
     cache_dir: str | Path,
+    *,
+    draft_path: str | Path | None = None,
+    rear_stage_cut: int | None = None,
 ) -> Iterator[ReferenceSession]:
     """Create anonymous RAM mappings + temporary .basalt manifest for a qwen4exp NVFP4 GGUF + Q8_0 engram."""
     _ensure_basalt_tools_on_path()
@@ -209,17 +233,16 @@ def open_qwen4exp_reference(
     from model_file import ModelFile, ModelWriter  # type: ignore
 
     base = Path(model_path).resolve(strict=True)
-    engram = Path(engram_path).resolve(strict=True)
+    if rear_stage_cut is not None and draft_path:
+        raise ValueError("Qwen4Exp split rear-stage references do not support DFlash2.")
     work_dir = Path(cache_dir).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
 
     source_model = sections.SourceModel([base])
-    table = sections.GGUFFile(engram)
-    if len(table.tensors) != 1 or table.tensors[0].name != "per_layer_token_embd.weight":
-        raise ValueError(f"engram GGUF must contain single per_layer_token_embd.weight tensor: {engram}")
-
     arch = sections.QWEN
     kv = {k: v for k, v in source_model.files[0].metadata.items() if not k.startswith("illama.")}
+    n_layers = int(kv.get("qwen4exp.block_count") or 0) - int(kv.get("qwen4exp.nextn_predict_layers") or 0)
+    engram, ple_ref = _qwen4_engram_reference(engram_path, rear_stage_cut, n_layers)
     arch.split_source(source_model, kv)
     dense = sections.Dense(source_model, True, arch)
     expert = sections.Experts(source_model)
@@ -293,9 +316,9 @@ def open_qwen4exp_reference(
         hc_map.write(hc_bytes)
         del hc_bytes
 
-        illama_ref: dict[str, str] = {
+        illama_ref: dict[str, str | int] = {
             "model": str(base),
-            "engram": str(engram),
+            **ple_ref,
             "dense": f"basalt-ram:{dense_len}:{tag}-dense",
             "hc8": f"basalt-ram:{hc_len}:{tag}-hc",
         }
@@ -378,6 +401,14 @@ def open_qwen4exp_reference(
             wr.add_bytes("experts.layout", sections.nvfp4_layout_text(expert.n_expert, expert_offset, layout_rows))
         else:
             wr.add_bytes("experts.layout", expert.layout_text())
+        if draft_path:
+            from .draft_reference import add_qwen4_dflash2
+
+            try:
+                meta["dflash2"] = add_qwen4_dflash2(wr, Path(draft_path).resolve(strict=True), kv)
+            except BaseException:
+                wr.f.close()
+                raise
         wr.add_bytes("meta", json.dumps(meta, separators=(",", ":")).encode("utf-8"))
         wr.close()
 
@@ -387,7 +418,7 @@ def open_qwen4exp_reference(
 
         manifest_size = manifest.stat().st_size
         del check, wr, meta, extra_meta, tensor_refs, served, expert_names, scale_names, kv
-        del dense_index, dense, expert, source_model, table, bf16_projs
+        del dense_index, dense, expert, source_model, bf16_projs
         gc.collect()
 
         def _release_maps() -> None:
@@ -409,6 +440,7 @@ def open_qwen4exp_reference(
             manifest_bytes=manifest_size,
             tag=tag,
             _release_cb=_release_maps,
+            dflash2_mounted=bool(draft_path),
         )
     finally:
         try:
@@ -914,13 +946,21 @@ def open_model_reference(
     model_info: dict,
     engram_path: Optional[str | Path],
     cache_dir: str | Path,
+    *,
+    rear_stage_cut: int | None = None,
 ) -> Iterator[ReferenceSession]:
     """Unified architecture-aware reference loader dispatcher (never modifies common decode loops)."""
     arch = str(model_info.get("arch") or "")
+    draft_path = model_info.get("mtp_path")
+    if draft_path and arch != "qwen4exp":
+        raise ValueError(f"Basalama cannot mount an external draft module for {arch} yet.")
+    if rear_stage_cut is not None and arch != "qwen4exp":
+        raise ValueError(f"PLE omission is not supported for {arch}.")
     if arch == "qwen4exp":
-        if not engram_path:
+        if not engram_path and rear_stage_cut is None:
             raise ValueError("qwen4exp 모델은 호환되는 Engram 모듈이 필요합니다.")
-        with open_qwen4exp_reference(model_info["path"], engram_path, cache_dir) as ref:
+        with open_qwen4exp_reference(model_info["path"], engram_path, cache_dir, draft_path=draft_path,
+                                     rear_stage_cut=rear_stage_cut) as ref:
             yield ref
     elif arch == "gemma4":
         with open_gemma4_reference(model_info["path"], cache_dir) as ref:

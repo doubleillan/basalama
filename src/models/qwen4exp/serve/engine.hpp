@@ -21,6 +21,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/draft_cum.hpp"
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/expert_prediction.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/core/conversation_memory.hpp"
 #include "basalt/core/conversation_store.hpp"
@@ -171,6 +172,7 @@ public:
     void at_exit();
     basalt::program::serve::LookupCounts lookup_counts();
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed);
+    bool expert_activity(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups);
     std::vector<uint32_t> tally_now_, tally_prev_;   ///< expert_map: the zero-doorbell windows' routed counts, now and at the last map
     int serve();
     int init();
@@ -278,6 +280,13 @@ private:
     SplitDrive split_drive_b{};
     basalt::core::Verifier ver_b{};   // pipelined windows: the second chain over the same sessions (stage 0)
     std::vector<float*> hand_hosts{};
+    // Opt-in, single-sequence cross-process execution. No local fast-path dispatch uses these.
+    int network_stage_ = 0;
+    int network_cut_ = 0;
+    float* network_hand_host_ = nullptr;
+    size_t network_hand_bytes_ = 0;
+    bool init_network_stage();
+    int network_stage_loop();
     float* hb_host{};
     int n_stages{};
     bool pipe_batch_on{};   ///< chain B for batch windows: ver_b and stages[0]->ver_b, no pair (the batch excludes the solo pipe)
@@ -319,7 +328,31 @@ private:
     std::vector<uint8_t> xq_taken_;
     bool adapt_fast{};
     float fast_decay{};
-    struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; };
+    struct XSwap {
+        int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p;
+        int scratch = -1;
+    };
+    // One round's candidates, never addressable by an inference kernel. Do not recycle until both DMA streams
+    // have let go of them. Owning the pinned host bytes avoids lending a FileExpertSource span to the copy engine.
+    static constexpr int kVramHints = 4;
+    struct VramHint {
+        uint8_t* host{};
+        uint8_t* device{};
+        cudaEvent_t ready{};
+        basalt::core::ExpertTransferKey key{};
+        bool in_flight{};
+    };
+    std::array<VramHint, kVramHints> vram_hints_{};
+    cudaStream_t hint_stream_{};
+    size_t hint_bytes_{};
+    bool hint_init_attempted_{};
+    int hint_budget_{1}, hint_tested_{}, hint_hits_{};
+    uint64_t hint_total_{}, hint_used_{};
+    uint64_t hint_round_{}, xq_hint_round_{};
+    void stage_vram_hints(std::span<const Swap> predicted, uint64_t round);
+    void init_vram_hints();
+    void free_vram_hints();
+
     bool peer_excl{};
     bool xq_across{};
     std::vector<XSwap> xq{};

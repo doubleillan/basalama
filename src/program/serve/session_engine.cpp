@@ -161,6 +161,7 @@ public:
         if (o.vision_in_engine && sessions_[0]->reads_patches()) std::printf("%s\n", basalt::vision::video_line().c_str());
         std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
                     sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1" : " media_cache=1");
+        if (sessions_[0]->expert_activity_width() > 0) std::puts("INFO expert_activity=1");
         kv_ceiling_note();
         std::printf("READY %lld stop\n", (long long) o.max_context);
         std::fflush(stdout);
@@ -533,6 +534,10 @@ public:
     }
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         return sessions_[0]->expert_map(total, homes, routed);
+    }
+    bool expert_activity(int& width, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
+        width = sessions_[0]->expert_activity_width();
+        return width > 0 && sessions_[0]->expert_activity(homes, routed);
     }
     bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         return sessions_[0]->weight_map(total, homes, routed);

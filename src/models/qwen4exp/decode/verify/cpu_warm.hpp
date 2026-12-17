@@ -31,11 +31,20 @@ struct CpuWarm {
     alignas(64) std::atomic<int> arrive{0};
     alignas(64) std::atomic<int> ready{0};
     const uint8_t* blob = nullptr;                    ///< the expert to read, or null
+    static constexpr int kMaxHints = 4;
+    bool adaptive = false;
+    int budget = 1, pending = 0, hits = 0, tested = 0;
+    uint64_t total_hits = 0, total_tested = 0;
+    int hint_ids[kMaxHints] = {};
+    const uint8_t* hint_blobs[kMaxHints] = {};
+    std::atomic<unsigned> attempted{0};
+
     std::atomic<uint64_t> sink{0};
 };
 
 namespace verify_detail {
 void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop);
+void observe_warm(CpuWarm& c, int layer, const int32_t* ids, const int32_t* kinds, int count);
 bool router_codes(const WeightTable& wt, const ModelGeometry& g, std::vector<int8_t>* q8, std::vector<float>* s8,
                   std::vector<uint8_t>* q4, std::vector<float>* s4);
 bool warm_router(const std::vector<int8_t>& q, const std::vector<float>& sc, int8_t** rq, float** rs);

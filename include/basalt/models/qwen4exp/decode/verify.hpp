@@ -240,6 +240,8 @@ public:
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    // One network-stage token. The caller owns the mapped handoff and has already filled its input.
+    bool run_external(int32_t token, int64_t pos, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Row `t` of the last window's head logits (n_vocab floats) to the host, every one exact. Valid after run().
     bool copy_logits(int t, float* host) const;
     /// Rows t0..t0+n of the last window's head: picks[t]'s log probability and the row's `top` likeliest tokens,
@@ -316,7 +318,17 @@ public:
     /// and `final_R` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
     /// floats per token in a hand-off buffer
-    static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
+    struct HandoffLayout {
+        int64_t residual, pending_output, injection;
+        constexpr int64_t pending_offset() const { return residual; }
+        constexpr int64_t injection_offset() const { return residual + pending_output; }
+        constexpr int64_t floats() const { return injection_offset() + injection; }
+    };
+    /// Native local split boundary: three contiguous FP32 spans [R][bo][inj], the same for send and receive.
+    static constexpr HandoffLayout handoff_layout(int64_t rows, int64_t hc, int64_t hidden) {
+        return {rows * hc * hidden, rows * hidden, rows * hc};
+    }
+    static int64_t handoff_floats(const ModelGeometry& g) { return handoff_layout(1, g.hc, g.n_embd).floats(); }
     /// The 8-bit copies of every layer's hyper-connection matrices (and the head's) on the current device, from the
     /// model file's table, their bytes copied in `reads`' pass; called before the expert cache takes the free memory.
     /// False with `err` when a matrix this device holds has no copy in the table or no VRAM for it.

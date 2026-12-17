@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Peer worker node for basalama multi-PC stage splitting (also used for single-PC loopback simulation)."""
+"""Transport fixture: never runs model layers or owns a live KV cache."""
 
 from __future__ import annotations
 
@@ -40,6 +40,8 @@ def make_worker_server(name: str, host: str = "127.0.0.1", port: int = 19542) ->
                 self._send_json(
                     {
                         "service": "basalama-worker",
+                        "stage_backend": "simulation",
+                        "executes_layers": False,
                         "name": name,
                         "online": True,
                         "sessions": n_sess,
@@ -63,7 +65,8 @@ def make_worker_server(name: str, host: str = "127.0.0.1", port: int = 19542) ->
                 out_state = hashlib.sha256(f"{in_state}:{lo}-{hi}:{kv_sig}".encode("ascii")).hexdigest()[:16]
                 with lock:
                     kv_sessions[sid] = {"range": [lo, hi], "kv_sig": kv_sig, "out_state": out_state}
-                self._send_json({"ok": True, "name": name, "kv_sig": kv_sig, "out_state": out_state})
+                self._send_json({"ok": True, "simulation": True, "executes_layers": False,
+                                 "name": name, "kv_sig": kv_sig, "out_state": out_state})
                 return
             if path == "/worker/reset":
                 sid = str(body.get("session_id") or "")

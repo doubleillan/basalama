@@ -1,0 +1,87 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from basalama.presets import PresetStore
+from basalama_app import make_unified_handler
+
+
+class BasalamaManagerPresetTest(TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = PresetStore(Path(tmp.name) / "presets.json")
+        self.model = {"id": "sample", "arch": "qwen4exp", "layers": 40, "path": "sample.gguf"}
+        self.session = SimpleNamespace(status=lambda: {"loaded": False}, load=Mock(return_value={"loaded": True}))
+        ctl = SimpleNamespace(
+            session=self.session, presets=self.store,
+            catalog=SimpleNamespace(get=lambda mid: self.model if mid == "sample" else None,
+                                    refresh=lambda: {"sample": self.model}),
+            config=SimpleNamespace(modules_dir=Path(tmp.name)),
+            get_saved_model_settings=lambda mid: {"kv-cache": "k8v4", "context": 8192, "draft": True},
+        )
+        for name, value in (("_pc_web_memory", {}), ("module_library", {})):
+            mock = patch("basalama_app." + name, return_value=value)
+            mock.start()
+            self.addCleanup(mock.stop)
+        def respond(handler, payload, status=200):
+            handler.result = status, payload
+        cls = make_unified_handler(SimpleNamespace(Handler=object, json_response=respond), ctl)
+        self.handler = cls()
+        self.local = {"pc": "local", "model": "sample", "start": 0, "end": 40, "memory": "gpu", "gpu": 0}
+
+    def post(self, route, payload=None):
+        self.handler.path = "/manager/api/" + route
+        self.handler.command = "POST"
+        self.handler._read_manager_body = lambda: payload or {}
+        self.assertTrue(self.handler._handle_manager())
+        return self.handler.result
+
+    def test_saved_local_preset_roundtrips_and_applies_with_actual_arguments(self):
+        code, layout = self.post("layout/info", {"model": "sample"})
+        self.assertEqual(code, 200)
+        self.assertEqual(layout["rows"], [self.local])
+        self.assertEqual(layout["pcs"][0]["id"], "local")
+        row = {**self.local, "expert_rank": "rank-42", "projector": "none", "engram": ["F:/engram"]}
+        code, data = self.post("presets/save", {"model": "sample", "name": "Preset A", "rows": [row]})
+        self.assertEqual(code, 200, data)
+        pid = data["preset"]["id"]
+        self.assertEqual(data["profile"]["presets"][0]["base_model"], "sample")
+        self.assertFalse(data["profile"]["capabilities"]["chimera_presets"])
+        self.assertEqual(self.store.get(pid)["modules"], {"rank-module": "rank-42", "mmproj-module": "none", "engram-module": "F:/engram"})
+        self.assertEqual(self.post("layout/info", {"model": pid})[1]["rows"], [row])
+        code, applied = self.post("presets/apply", {"preset_id": pid})
+        self.assertEqual(code, 200, applied)
+        self.session.load.assert_called_once_with("sample", rank="rank-42", mmproj="none", engram="F:/engram",
+                                                  mtp=None, context=8192, kv="k8v4", spec_mode="lookup")
+        self.assertEqual(self.post("presets/delete", {"preset_id": pid})[1]["name"], "Preset A")
+
+    def test_no_silent_local_fallback_or_mock_mutation(self):
+        for row in ({**self.local, "pc": "peer"}, {**self.local, "end": 39},
+                    {**self.local, "memory": "ram"}, {**self.local, "start": False},
+                    {**self.local, "expert_placement": False}):
+            with self.subTest(row=row):
+                self.assertEqual(self.post("presets/save", {"model": "sample", "name": "bad", "rows": [row]})[0], 400)
+        self.assertEqual(self.store.list_presets(), [])
+        self.session.load.assert_not_called()
+        for endpoint in ("pc-exec-settings", "residency/lru-policy", "residency/move-experts", "residency/move-component"):
+            with self.subTest(endpoint=endpoint):
+                status, data = self.post(endpoint)
+                self.assertEqual(status, 501)
+                self.assertFalse(data["ok"])
+
+    def test_external_draft_requires_explicit_dflash_and_preserves_the_mode(self):
+        payload = {"model": "sample", "name": "DFlash", "rows": [self.local]}
+        self.assertEqual(self.post("presets/save", {**payload, "spec_mode": "dflash"})[0], 400)
+        self.assertEqual(self.post("presets/save", {**payload, "spec_mode": "mtp"})[0], 400)
+        payload["rows"] = [{**self.local, "draft_model": {"module": "dflash-module"}}]
+        self.assertEqual(self.post("presets/save", {**payload, "spec_mode": "lookup"})[0], 400)
+        code, saved = self.post("presets/save", {**payload, "spec_mode": "dflash"})
+        self.assertEqual(code, 200, saved)
+        self.assertEqual(saved["preset"]["spec_mode"], "dflash")
+        code, applied = self.post("presets/apply", {"preset_id": saved["preset"]["id"]})
+        self.assertEqual(code, 200, applied)
+        self.assertEqual(self.session.load.call_args.kwargs["spec_mode"], "dflash")
+        self.assertEqual(self.session.load.call_args.kwargs["mtp"], "dflash-module")

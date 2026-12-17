@@ -313,7 +313,135 @@ basalt::model::Result Session::prepare() {
     return {};
 }
 
+bool Engine::init_network_stage() {
+    const double raw_role = basalt::core::exp_flag("network-stage", 0);
+    if (raw_role == 0) return true;
+    const double raw_cut = basalt::core::exp_flag("network-cut", 0);
+    if ((raw_role != 1 && raw_role != 2) || !std::isfinite(raw_cut) || raw_cut < 2 || raw_cut >= g.n_layers ||
+        std::floor(raw_cut) != raw_cut || !o.serve || o.batch > 0 || !split_devs.empty() || multi_gpu ||
+        peer.valid() || !xpeers.empty() || mtp_on || df_on || dm_on || o.vram_elastic || o.adapt_every > 0) {
+        basalt::log::error("basalt stage", "needs single GPU, a valid cut after layer 1, no draft or adaptive/elastic mode");
+        return false;
+    }
+    network_stage_ = (int) raw_role;
+    network_cut_ = (int) raw_cut;
+    // Allocate the verifier's capacity, not only the one row the first wire version sends.
+    const int64_t nf = basalt::core::Verifier::handoff_floats(g);
+    if (nf <= 0 || nf > 65536) return false;
+    network_hand_bytes_ = (size_t) nf * sizeof(float);
+    float* device = nullptr;
+    const size_t bytes = network_hand_bytes_ * (size_t) basalt::kernels::kVerifyMaxT;
+    if (cudaHostAlloc((void**) &network_hand_host_, bytes, cudaHostAllocMapped) != cudaSuccess) {
+        basalt::log::error("basalt stage", "pinned handoff allocation failed");
+        return false;
+    }
+    hand_hosts.push_back(network_hand_host_);
+    if (cudaHostGetDevicePointer((void**) &device, network_hand_host_, 0) != cudaSuccess) {
+        basalt::log::error("basalt stage", "mapped handoff address failed");
+        return false;
+    }
+    std::memset(network_hand_host_, 0, bytes);
+    ver.set_stage(network_stage_ == 1 ? 0 : network_cut_,
+                  network_stage_ == 1 ? network_cut_ : g.n_layers,
+                  network_stage_ == 1 ? nullptr : device,
+                  network_stage_ == 1 ? device : nullptr);
+    return true;
+}
+
+int Engine::network_stage_loop() {
+    // Private child-process stdin/stdout protocol. Only accept fixed-size frames; never rerun a committed position.
+    const int lo = network_stage_ == 1 ? 0 : network_cut_;
+    const int hi = network_stage_ == 1 ? network_cut_ : (int) g.n_layers;
+    std::printf("STAGE_READY 1 %d %d %zu %lld\n", lo, hi, network_hand_bytes_, (long long) o.max_context);
+    std::fflush(stdout);
+    auto reject = [](const char* why) {
+        std::printf("STAGE_ERROR %s\n", why);
+        std::fflush(stdout);
+    };
+    int64_t next_pos = 0;
+    bool poisoned = false;
+    std::string line;
+    const size_t max_line = network_hand_bytes_ * 2 + 100;
+    while (std::getline(std::cin, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == "EXIT") return 0;
+        if (line == "RESET") {
+            std::string e;
+            if (!poisoned && ver.wait_commit(e) && zero_slot(0, e)) {
+                next_pos = 0;
+                std::printf("STAGE_RESET\n");
+                std::fflush(stdout);
+            } else {
+                poisoned = true;
+                reject("stage state is unavailable; restart the process");
+            }
+            continue;
+        }
+        if (poisoned || line.size() > max_line) {
+            reject("invalid frame or poisoned stage");
+            continue;
+        }
+        std::istringstream in(line);
+        std::string op, data, extra;
+        int64_t pos = -1, tok64 = -1;
+        if (!(in >> op >> pos >> tok64 >> data) || (in >> extra) || op != "STEP" ||
+            pos != next_pos || pos >= o.max_context || tok64 < 0 || tok64 >= n_vocab) {
+            reject("STEP expects the next position and an in-range token");
+            continue;
+        }
+        auto* raw = reinterpret_cast<uint8_t*>(network_hand_host_);
+        if (network_stage_ == 1 ? data != "-" : data.size() != network_hand_bytes_ * 2) {
+            reject("handoff byte count mismatch");
+            continue;
+        }
+        if (network_stage_ == 2) {
+            auto digit = [](char c) -> int { return c >= '0' && c <= '9' ? c - '0' :
+                                                   c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
+            bool valid = true;
+            for (size_t i = 0; i < network_hand_bytes_; ++i) {
+                const int a = digit(data[2*i]), b = digit(data[2*i+1]);
+                if (a < 0 || b < 0) { valid = false; break; }
+                raw[i] = (uint8_t) ((a << 4) | b);
+            }
+            for (size_t i = 0; valid && i < network_hand_bytes_ / sizeof(float); ++i)
+                valid = std::isfinite(network_hand_host_[i]);
+            if (!valid) { reject("invalid handoff values"); continue; }
+        }
+        std::string e;
+        int32_t picked = -1;
+        drive.d.layers = 0;
+        drive.d.experts = 0;
+        drive.d.failed = false;
+        basalt::kernels::SamplerParams sp{};
+        sp.greedy = true;
+        ver.set_sampling(sp);
+        if ((pos == 0 && !zero_slot(0, e)) ||
+            !ver.run_external((int32_t) tok64, pos, win_pool_fn, win_pool_user, &picked, e) || drive.d.failed ||
+            (network_stage_ == 2 && (picked < 0 || picked >= n_vocab))) {
+            poisoned = true;
+            if (!e.empty()) basalt::log::error("basalt stage", "%s", e.c_str());
+            reject("stage execution failed; restart the process");
+            continue;
+        }
+        ++next_pos;
+        if (network_stage_ == 1) {
+            constexpr char hex[] = "0123456789abcdef";
+            data.resize(network_hand_bytes_ * 2);
+            for (size_t i = 0; i < network_hand_bytes_; ++i) {
+                data[2*i] = hex[raw[i] >> 4];
+                data[2*i+1] = hex[raw[i] & 15];
+            }
+            std::printf("STAGE_HAND %lld %s\n", (long long) pos, data.c_str());
+        } else {
+            std::printf("STAGE_TOKEN %lld %d\n", (long long) pos, (int) picked);
+        }
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
 int Engine::serve() {
+    if (network_stage_ != 0) return network_stage_loop();
     const int n = std::max(o.batch, 1);
     slot_shared.set_slots(n);
     basalt::model::Started started;

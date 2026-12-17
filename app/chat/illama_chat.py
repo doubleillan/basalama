@@ -2821,6 +2821,8 @@ function renderRunSettings(view) {
     coreSec.grid.append(row('가중치 관리 방식', mt));
   }
   if (!view.preset_settings?.distributed) coreSec.grid.append(numberControl('threads','CPU 스레드',1,view.dspark?1024:256));
+  if (view.expert_prediction && !view.preset_settings?.distributed)
+    coreSec.grid.append(row("전문가 예측 (RAM 캐시 · 실험)", onOff("expert-prediction", own["expert-prediction"], "기본값 (끄기)")));
   parts.push(coreSec.sec);
 
   if (view.draft || view.dspark) {

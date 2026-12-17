@@ -25,6 +25,15 @@ namespace basalt::models::qwen4exp {
 
 int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     using namespace basalt::models::qwen4exp::generate;
+    const double stage_role = basalt::core::exp_flag("network-stage", 0);
+    const double net_cut = basalt::core::exp_flag("network-cut", 0);
+    bool omit_ple_for_rear_stage = false;
+    if (stage_role != 0) {
+        if ((stage_role != 1 && stage_role != 2) || !o.serve || o.max_running > 1)
+            return fatal_start_error("network stage requires --serve, a role of 1 or 2, and exactly one sequence");
+        // The regular serve flags select a pooled slot by default; external stages use the solo state.
+        o.batch = 0;
+    }
     Context context;
     std::string& ppl_base = o.ppl_base;
     std::string& ppl_out = o.ppl_out;
@@ -43,36 +52,56 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (const auto* ref = model_file.meta().get("illama_reference")) {
             const auto* gguf = ref->get("model");
             const auto* ple = ref->get("engram");
+            const auto* omit = ref->get("ple_omitted_rear_cut");
+            if (omit) {
+                if (stage_role != 2 || !std::isfinite(net_cut) || net_cut < 2 || net_cut > 4096 ||
+                    omit->type != basalt::core::Json::Type::Int || omit->neg || (double) omit->u != net_cut || ple)
+                    return fatal_start_error("invalid external stage PLE omission");
+                omit_ple_for_rear_stage = true;
+            }
             const auto* dense = ref->get("dense");
             const auto* hc = ref->get("hc8");
-            if (!gguf || !gguf->is_string() || !ple || !ple->is_string() ||
+            if (!gguf || !gguf->is_string() || (!omit_ple_for_rear_stage &&
+                          (!ple || !ple->is_string() || ple->s.empty())) ||
                 !dense || !dense->is_string() || !hc || !hc->is_string())
                 return fatal_start_error("invalid illama reference manifest");
             if (!model_file.register_gguf_view(merr, gguf->s)) return fatal_start_error(merr);
             o.native_shards = {gguf->s};
-            external_ple = ple->s;
+            if (ple) external_ple = ple->s;
             srcs.dense = basalt::core::FileRange(dense->s);
             srcs.hc8 = basalt::core::FileRange(hc->s);
             srcs.experts = basalt::core::FileRange("basalt-gguf:" + gguf->s);
-            o.resident_cpu_experts = false;
+            if (!o.resident_cpu_explicit && !o.resident_soft) o.resident_cpu_experts = false;
             if (!srcs.dense.exists() || !srcs.hc8.exists())
                 return fatal_start_error("illama compatibility mappings are not available");
             if (std::getenv("BASALT_REFERENCE_CHECK")) {
                 try {
-                    const basalt::GgufFile m(gguf->s), e(ple->s);
+                    const basalt::GgufFile m(gguf->s);
                     const auto* d = m.find("output.weight");
-                    const auto* n = e.find("per_layer_token_embd.weight");
                     const auto* x = m.find("blk.0.ffn_gate_exps.weight");
-                    if (!d || !n || !x || d->type != 8 || n->type != 8 || x->type != 40)
+                    if (!d || !x || d->type != 8 || x->type != 40)
                         return fatal_start_error("reference model header types do not match");
                     const auto fits = [](const basalt::GgufFile& file, const basalt::TensorInfo& tensor) {
                         const uint64_t bytes=basalt::tensor_payload_bytes(tensor);
                         const uint64_t payload=file.file_size()-file.data_start();
                         return bytes && tensor.offset<=payload && bytes<=payload-tensor.offset;
                     };
-                    if (!fits(m,*d) || !fits(e,*n) || !fits(m,*x))
+                    if (!fits(m,*d) || !fits(m,*x))
                         return fatal_start_error("reference model tensor range outside file");
-                    basalt::log::info("basalt reference", "verified source GGUF, external Engram and RAM mappings");
+                    if (omit_ple_for_rear_stage) {
+                        basalt::core::ModelGeometry gm;
+                        if (const auto invalid = geometry_from_meta(m, gm); !invalid.empty())
+                            return fatal_start_error("reference model: " + invalid);
+                        if (net_cut >= (double) gm.n_layers)
+                            return fatal_start_error("external rear cut exceeds model geometry");
+                        basalt::log::info("basalt reference", "verified rear-stage source GGUF and RAM mappings without Engram");
+                    } else {
+                        const basalt::GgufFile e(ple->s);
+                        const auto* n = e.find("per_layer_token_embd.weight");
+                        if (!n || n->type != 8 || !fits(e,*n))
+                            return fatal_start_error("external Engram tensor type or range does not match");
+                        basalt::log::info("basalt reference", "verified source GGUF, external Engram and RAM mappings");
+                    }
                     return 0;
                 } catch (const std::exception& e) { return fatal_start_error(e.what()); }
             }
@@ -89,6 +118,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             } catch (const std::exception& e) {
                 return fatal_start_error(o.model + ": " + e.what());
             }
+            if (omit_ple_for_rear_stage && net_cut >= (double) gm.n_layers)
+                return fatal_start_error("external rear cut exceeds model geometry");
             dense_pack = gm.dense();
             if (dense_pack) {   // nothing of the expert machinery exists: its options mean nothing
                 o.expert_cache = 0;
@@ -312,7 +343,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // the source tensors hold the PLE table (a pack without per-layer embeddings has neither it nor the layer's weights)
         try {
             const basalt::GgufModel model(o.native_shards);
-            if (external_ple.empty() && model.find("per_layer_token_embd.weight") == nullptr && model.find("blk.1.ple_key.weight") != nullptr) {
+            if (!omit_ple_for_rear_stage && external_ple.empty() && model.find("per_layer_token_embd.weight") == nullptr && model.find("blk.1.ple_key.weight") != nullptr) {
                 basalt::log::error("basalt generate", "%s has no per_layer_token_embd.weight", o.model.c_str());
                 return 2;
             }
@@ -518,6 +549,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     context.pack_files = &pack_files;
     context.expert_files = &expert_files;
     context.external_ple = external_ple;
+    context.omit_ple_for_rear_stage = omit_ple_for_rear_stage;
     context.split_want = &split_want;
     context.split_at = &split_at;
     context.split_devs = &split_devs;

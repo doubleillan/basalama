@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 
-from .engine_session import BasalamaEngineSession
+from .engine_session import BasalamaEngineSession, response_grammar
 
 
 def make_api_server(
@@ -126,7 +126,8 @@ def make_api_server(
                 return
 
             if path == "/v1/basalama/live-input":
-                self._send_json(session.inject_live_input(str(body.get("text") or "")))
+                result = session.inject_live_input(str(body.get("text") or ""))
+                self._send_json(result, 200 if result.get("accepted") else 501)
                 return
 
             if path == "/v1/chat/completions":
@@ -143,7 +144,14 @@ def make_api_server(
                 return
 
             stream = bool(body.get("stream", False))
-            max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 1024)
+            try:
+                max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 1024)
+                grammar = response_grammar(body.get("response_format"))
+                if grammar and body.get("continue_final_message") is not None:
+                    raise ValueError("Structured output cannot continue a partially generated assistant message")
+            except (ValueError, TypeError, OverflowError) as exc:
+                self._send_json({"error": {"message": str(exc)}}, 400)
+                return
             temperature = body.get("temperature")
             top_p = body.get("top_p")
             top_k = body.get("top_k")
@@ -178,6 +186,7 @@ def make_api_server(
                         stop=stop,
                         think=think,
                         continue_final=continue_final,
+                        grammar=grammar,
                         tps_limit=tps_limit,
                         cancel_event=cancel_ev,
                     ):
@@ -252,6 +261,7 @@ def make_api_server(
                     stop=stop,
                     think=think,
                     continue_final=continue_final,
+                    grammar=grammar,
                     tps_limit=tps_limit,
                     cancel_event=cancel_ev,
                 ):

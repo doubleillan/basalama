@@ -196,6 +196,11 @@ public:
         (void) total; (void) homes; (void) routed;
         return false;
     }
+    virtual bool expert_activity(int& width, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
+        (void) width; (void) homes; (void) routed;
+        return false;
+    }
+    bool expert_activity_on_ = false;
     /// A dense model's weights as the map: `total` bytes of its layers in `kExpertMapCells` equal slices, each one's home
     /// (where most of its bytes live), the counts all 0 (core/expert_map.hpp). False for a model with experts.
     virtual bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {

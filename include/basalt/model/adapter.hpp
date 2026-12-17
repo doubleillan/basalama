@@ -446,6 +446,13 @@ public:
         (void) total; (void) homes; (void) routed;
         return false;
     }
+    /// Number of routed experts per layer in the detailed decode lookup table; zero when unavailable.
+    virtual int expert_activity_width() const { return 0; }
+    /// Collects one interval of measured decode lookups and current homes in layer-major order.
+    virtual bool expert_activity(std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
+        (void) homes; (void) routed;
+        return false;
+    }
     /// A dense model's weights as the server's map (core::weight_map_build): `total` bytes of its layers, kExpertMapCells
     /// cells each with its home (core::ExpertHome) and a count of 0. False for a model with routed experts.
     virtual bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
