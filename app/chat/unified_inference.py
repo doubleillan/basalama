@@ -35,6 +35,15 @@ def chat_context(options):
 
 
 class UnifiedNodes(InferenceNodes):
+    def selection_status(self, node_id):
+        state = super().selection_status(node_id)
+        if state.get("operation"):
+            st = controller().session.status()
+            if st.get("phase") == "loading":
+                state["progress"] = {**(state.get("progress") or {}), "phase": "loading",
+                                     "load_step": st.get("load_step"), "load_s": st.get("load_s")}
+        return state
+
     def resolve_model(self, node_id, model):
         if is_api_model(model):
             return model
@@ -141,6 +150,8 @@ class UnifiedRuntime:
             "actions": ["load", "unload"],
             "operation": None,
             "error": st.get("error", ""),
+            "request_error": st.get("request_error", ""),
+            "load_step": st.get("load_step", ""),
         }
 
 
@@ -316,7 +327,8 @@ class UnifiedLocalInference:
                 app = controller()
                 if "settings" not in data:
                     return app.local_model_view(name)
-                return app.application_model_settings({"model": name, "settings": data["settings"]})
+                return app.application_model_settings({"model": name, "settings": data["settings"],
+                                                       "defer_reload": bool(data.get("defer_reload"))})
             except Exception as exc:
                 raise LocalInferenceError(str(exc), 400) from None
         if len(parts) == 4 and parts[3] == "illama" and method == "GET":

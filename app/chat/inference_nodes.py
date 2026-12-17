@@ -39,13 +39,13 @@ def request_json(base, path, key="", payload=None, timeout=180):
         detail = ""
         if exc.code not in (401, 403):
             try:
-                value = json.loads(exc.read(8192)).get("error")
+                value = json.loads(exc.read(128 * 1024)).get("error")
                 if isinstance(value, dict):
                     value = value.get("message")
                 if isinstance(value, str):
                     value = re.sub(r"(?i)(bearer\s+|(?:api[_-]?key|token|secret|password)[\s\"':=]+)[^\s\",;]+", r"\1[redacted]", value)
                     value = re.sub(r"\bsk-[A-Za-z0-9_-]+", "[redacted]", value)
-                    detail = ": " + value[:2000]
+                    detail = ": " + (value if len(value) <= 2000 else value[:480] + "\n…\n" + value[-1500:])
             except (ValueError, OSError, AttributeError):
                 pass
         raise RuntimeError(f"추론 작업기 HTTP {exc.code}{detail}") from exc

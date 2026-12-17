@@ -27,6 +27,7 @@ import gc
 import json
 import math
 import mmap
+from concurrent.futures import ThreadPoolExecutor
 import sys
 import tempfile
 import uuid
@@ -100,22 +101,37 @@ _E4M3_LUT = _build_e4m3_lut()
 _UE4M3_LUT = np.abs(_E4M3_LUT)
 
 
-def _f32_to_e4m3fn(x: np.ndarray) -> np.ndarray:
-    """Fast vectorized IEEE-754 float32 -> FP8 E4M3FN (round-to-nearest-even, saturate +-448)."""
-    x = np.clip(x.astype(np.float32, copy=False), -448.0, 448.0)
+def _e4m3_chunk(x: np.ndarray, out: np.ndarray) -> None:
+    # Round the magnitude at bit 20. Subnormals use a fixed grid with step 2^-9.
+    x = np.clip(x, -448.0, 448.0)
     u = x.view(np.uint32)
-    sign = ((u >> np.uint32(24)) & np.uint32(0x80)).astype(np.uint8)
-    abs_u = u & np.uint32(0x7FFFFFFF)
-    sub_mask = abs_u < np.uint32(0x3C800000)
-    lsb = (abs_u >> np.uint32(20)) & np.uint32(1)
-    rounded = abs_u + np.uint32(0x0007FFFF) + lsb
-    exp = (rounded >> np.uint32(23)) - np.uint32(120)
-    man = (rounded >> np.uint32(20)) & np.uint32(7)
-    code = ((exp << np.uint32(3)) | man).astype(np.uint8)
-    if np.any(sub_mask):
-        code[sub_mask] = np.rint(np.abs(x[sub_mask]) * np.float32(512.0)).astype(np.uint8)
-    code = np.minimum(code, np.uint8(0x7E))
-    return np.where(code == 0, np.uint8(0), code | sign)
+    mag = u & np.uint32(0x7FFFFFFF)
+    sub = mag < np.uint32(0x3C800000)
+    rounded = mag + np.uint32(0x7FFFF) + ((mag >> 20) & 1)
+    out[:] = (rounded >> 20) - np.uint32(120 << 3)
+    if np.any(sub):
+        out[sub] = np.rint(np.abs(x[sub]) * np.float32(512.0)).astype(np.uint8)
+    np.minimum(out, np.uint8(0x7E), out=out)
+    out |= np.where(out != 0, (u >> 24).astype(np.uint8) & np.uint8(0x80), np.uint8(0))
+
+
+def _f32_to_e4m3fn(x: np.ndarray, pool=None) -> np.ndarray:
+    """Keep conversion temporaries bounded even for wide attention matrices."""
+    values = np.ascontiguousarray(x, dtype=np.float32).reshape(-1)
+    result = np.empty(values.size, dtype=np.uint8)
+
+    def convert(start: int) -> None:
+        end = min(start + 131072, values.size)
+        _e4m3_chunk(values[start:end], result[start:end])
+
+    chunks = range(0, values.size, 131072)
+    if pool is None or values.size < 524288:
+        for start in chunks:
+            convert(start)
+    else:
+        for _ in pool.map(convert, chunks):
+            pass
+    return result.reshape(x.shape)
 
 
 def _dequant_nvfp4_blocks(raw_u8: np.ndarray, rows: int, cols: int, tensor_scale: float) -> np.ndarray:
@@ -648,64 +664,65 @@ def open_gemma4_reference(
         synth_len = _align_up(synth_pos, SYNTH_ALIGN) if synth_pos > 0 else 0
         if synth_len > 0:
             synth_map = mmap.mmap(-1, synth_len, tagname=tag + "-synth", access=mmap.ACCESS_WRITE)
-            for off, nbytes, job in synth_jobs:
-                kind = job[0]
-                if kind == "tied_head":
-                    _, src_off, k, n, sc_off = job
-                    scales = np.empty(n, dtype=np.float32)
-                    pos = off
-                    chunk = 4096
-                    for r0 in range(0, n, chunk):
-                        rows = min(chunk, n - r0)
-                        mm = np.memmap(base, dtype="<u2", mode="r", offset=src_off + r0 * k * 2, shape=(rows, k))
-                        x = _bf16_to_f32(np.ascontiguousarray(mm))
-                        del mm
-                        amax = np.max(np.abs(x), axis=1)
-                        sc = np.where(amax > 0.0, amax / np.float32(448.0), np.float32(1.0)).astype(np.float32)
-                        scales[r0 : r0 + rows] = sc
-                        q = _f32_to_e4m3fn(x / sc[:, None]).tobytes()
-                        synth_map[pos : pos + len(q)] = q
-                        pos += len(q)
-                    sb = scales.astype("<f4").tobytes()
-                    synth_map[sc_off : sc_off + len(sb)] = sb
-                elif kind == "attn_f8":
-                    _, src_tid, src_off, src_sc_off, k, rows, sc_off = job
-                    if src_tid == 43:
-                        raw = np.memmap(base, dtype=np.uint8, mode="r", offset=src_off, shape=(rows, k))
-                        rsc = np.memmap(base, dtype="<f4", mode="r", offset=src_sc_off, shape=(rows,))
-                        x = _E4M3_LUT[np.ascontiguousarray(raw)] * np.ascontiguousarray(rsc)[:, None]
-                        del raw, rsc
-                    else:  # BF16 (30)
-                        mm = np.memmap(base, dtype="<u2", mode="r", offset=src_off, shape=(rows, k))
-                        x = _bf16_to_f32(np.ascontiguousarray(mm))
-                        del mm
-                    amax = float(np.max(np.abs(x)))
-                    sc = float(np.float32(amax) / np.float32(448.0)) if amax > 0.0 else 1.0
-                    q = _f32_to_e4m3fn(x / np.float32(sc)).tobytes()
-                    synth_map[off : off + len(q)] = q
-                    synth_map[sc_off : sc_off + 4] = np.array([sc], dtype="<f4").tobytes()
-                elif kind == "nvfp4_to_f8_pad":
-                    _, src_off, src_sc_off, src_k, src_rows, dst_k, dst_rows, sc_off = job
-                    t_sc = float(np.memmap(base, dtype="<f4", mode="r", offset=src_sc_off, shape=(1,))[0])
-                    raw_n = src_rows * (src_k // 64) * 36
-                    raw = np.ascontiguousarray(np.memmap(base, dtype=np.uint8, mode="r", offset=src_off, shape=(raw_n,)))
-                    x_src = _dequant_nvfp4_blocks(raw, src_rows, src_k, t_sc)
-                    del raw
-                    x = np.zeros((dst_rows, dst_k), dtype=np.float32)
-                    x[:src_rows, :src_k] = x_src
-                    del x_src
-                    amax = float(np.max(np.abs(x)))
-                    sc = float(np.float32(amax) / np.float32(448.0)) if amax > 0.0 else 1.0
-                    q = _f32_to_e4m3fn(x / np.float32(sc)).tobytes()
-                    synth_map[off : off + len(q)] = q
-                    synth_map[sc_off : sc_off + 4] = np.array([sc], dtype="<f4").tobytes()
-                elif kind == "router_fold":
-                    _, w_off, s_off, embd_dim, n_exp = job
-                    w = np.ascontiguousarray(np.memmap(base, dtype="<f4", mode="r", offset=w_off, shape=(n_exp, embd_dim)))
-                    s = np.ascontiguousarray(np.memmap(base, dtype="<f4", mode="r", offset=s_off, shape=(embd_dim,)))
-                    folded = (w.astype(np.float64) * s.astype(np.float64)[None, :] / math.sqrt(float(embd_dim))).astype("<f4")
-                    fb = folded.tobytes()
-                    synth_map[off : off + len(fb)] = fb
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                for off, nbytes, job in synth_jobs:
+                    kind = job[0]
+                    if kind == "tied_head":
+                        _, src_off, k, n, sc_off = job
+                        scales = np.empty(n, dtype=np.float32)
+                        pos = off
+                        chunk = 4096
+                        for r0 in range(0, n, chunk):
+                            rows = min(chunk, n - r0)
+                            mm = np.memmap(base, dtype="<u2", mode="r", offset=src_off + r0 * k * 2, shape=(rows, k))
+                            x = _bf16_to_f32(np.ascontiguousarray(mm))
+                            del mm
+                            amax = np.max(np.abs(x), axis=1)
+                            sc = np.where(amax > 0.0, amax / np.float32(448.0), np.float32(1.0)).astype(np.float32)
+                            scales[r0 : r0 + rows] = sc
+                            q = _f32_to_e4m3fn(x / sc[:, None], pool).tobytes()
+                            synth_map[pos : pos + len(q)] = q
+                            pos += len(q)
+                        sb = scales.astype("<f4").tobytes()
+                        synth_map[sc_off : sc_off + len(sb)] = sb
+                    elif kind == "attn_f8":
+                        _, src_tid, src_off, src_sc_off, k, rows, sc_off = job
+                        if src_tid == 43:
+                            raw = np.memmap(base, dtype=np.uint8, mode="r", offset=src_off, shape=(rows, k))
+                            rsc = np.memmap(base, dtype="<f4", mode="r", offset=src_sc_off, shape=(rows,))
+                            x = _E4M3_LUT[np.ascontiguousarray(raw)] * np.ascontiguousarray(rsc)[:, None]
+                            del raw, rsc
+                        else:  # BF16 (30)
+                            mm = np.memmap(base, dtype="<u2", mode="r", offset=src_off, shape=(rows, k))
+                            x = _bf16_to_f32(np.ascontiguousarray(mm))
+                            del mm
+                        amax = float(np.max(np.abs(x)))
+                        sc = float(np.float32(amax) / np.float32(448.0)) if amax > 0.0 else 1.0
+                        q = _f32_to_e4m3fn(x / np.float32(sc), pool).tobytes()
+                        synth_map[off : off + len(q)] = q
+                        synth_map[sc_off : sc_off + 4] = np.array([sc], dtype="<f4").tobytes()
+                    elif kind == "nvfp4_to_f8_pad":
+                        _, src_off, src_sc_off, src_k, src_rows, dst_k, dst_rows, sc_off = job
+                        t_sc = float(np.memmap(base, dtype="<f4", mode="r", offset=src_sc_off, shape=(1,))[0])
+                        raw_n = src_rows * (src_k // 64) * 36
+                        raw = np.ascontiguousarray(np.memmap(base, dtype=np.uint8, mode="r", offset=src_off, shape=(raw_n,)))
+                        x_src = _dequant_nvfp4_blocks(raw, src_rows, src_k, t_sc)
+                        del raw
+                        x = np.zeros((dst_rows, dst_k), dtype=np.float32)
+                        x[:src_rows, :src_k] = x_src
+                        del x_src
+                        amax = float(np.max(np.abs(x)))
+                        sc = float(np.float32(amax) / np.float32(448.0)) if amax > 0.0 else 1.0
+                        q = _f32_to_e4m3fn(x / np.float32(sc), pool).tobytes()
+                        synth_map[off : off + len(q)] = q
+                        synth_map[sc_off : sc_off + 4] = np.array([sc], dtype="<f4").tobytes()
+                    elif kind == "router_fold":
+                        _, w_off, s_off, embd_dim, n_exp = job
+                        w = np.ascontiguousarray(np.memmap(base, dtype="<f4", mode="r", offset=w_off, shape=(n_exp, embd_dim)))
+                        s = np.ascontiguousarray(np.memmap(base, dtype="<f4", mode="r", offset=s_off, shape=(embd_dim,)))
+                        folded = (w.astype(np.float64) * s.astype(np.float64)[None, :] / math.sqrt(float(embd_dim))).astype("<f4")
+                        fb = folded.tobytes()
+                        synth_map[off : off + len(fb)] = fb
 
         if has_moe_experts:
             exp_map = mmap.mmap(-1, exp_total_bytes, tagname=tag + "-exp", access=mmap.ACCESS_WRITE)

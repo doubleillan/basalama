@@ -260,7 +260,10 @@ class BasalamaController:
         self._model_settings[model["id"]] = merged
         self._save_model_settings()
 
-        self.session.module_selections[model["id"]] = {k: v for k, v in clean_mods.items() if v}
+        self.session.module_selections[model["id"]] = {
+            k: str(merged[k]) for k in ("engram-module", "mmproj-module", "mtp-module", "rank-module")
+            if merged.get(k) not in (None, "", "none", "auto")
+        }
 
         # If this model is currently loaded and not deferred, reload with the updated settings
         st = self.session.status()

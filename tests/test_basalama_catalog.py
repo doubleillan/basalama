@@ -18,12 +18,35 @@ if _REPO not in sys.path:
 from basalama.catalog import ModelCatalog
 from basalama.config import BasalamaConfig, resolve_config
 from basalama.modules import apply as apply_modules
+from basalama.modules import basalt_expert_profile, inspect_rank_file
 from basalama.modules import view as view_modules
 
 
 def _pack_gguf_str(s: str) -> bytes:
     b = s.encode("utf-8")
     return struct.pack("<Q", len(b)) + b
+
+
+class RankProfileTest(unittest.TestCase):
+    def test_converts_illama_ranks_in_order_and_keeps_original(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pairs = (1, 0, 0, 1, 0, 0, 1, 1)
+            expected = struct.pack("<5I8H4i", 1, 2, 2, 4, 4, *pairs, 2, 1, 0, 3)
+            sources = {"qfn.bin": b"STRP" + expected, "pairs.bin": struct.pack("<8i", *pairs)}
+            results = []
+            for filename, data in sources.items():
+                source = root / filename
+                source.write_bytes(data)
+                converted = basalt_expert_profile(source, root / "cache", 2, 2)
+                results.append(converted)
+                self.assertEqual(converted.read_bytes(), expected)
+                self.assertEqual(source.read_bytes(), data)
+                with self.assertRaisesRegex(ValueError, "레이어/전문가"):
+                    basalt_expert_profile(source, root / "cache", 1, 2)
+            self.assertEqual(*results)
+            self.assertEqual(inspect_rank_file(results[0])["format"], "basalt")
+            self.assertEqual(basalt_expert_profile(results[0], root / "unused", 2, 2), results[0])
 
 
 def _write_minimal_gguf(

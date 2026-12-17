@@ -199,7 +199,8 @@ window.InferenceNetwork=(()=>{
   function progressLabel(state){
     const changing=['unloading','loading','switching'].includes(state?.phase);
     const model=changing?(state.runtime_model||''):state?.model;
-    return [phaseLabel(state),state?.node_name||state?.node_id,changing?({ollama:'Ollama',illama:'Illama',llama:'illama',illama:'illama'})[state.engine]:'',presetName(model),state?.phase==='inferencing'&&state.model_reused?'모델 재사용':''].filter(Boolean).join(' · ');
+    const step=state?.load_step?[state.load_step,Math.floor(state.load_s||0)+'초'].join(' · '):'';
+    return [phaseLabel(state),step,state?.node_name||state?.node_id,changing?({ollama:'Ollama',illama:'Illama',llama:'illama',illama:'illama'})[state.engine]:'',presetName(model),state?.phase==='inferencing'&&state.model_reused?'모델 재사용':''].filter(Boolean).join(' · ');
   }
   function activate(id,model,progress=()=>{},loadOptions){
     if(!model)return Promise.resolve();

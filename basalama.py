@@ -12,6 +12,7 @@ from typing import Optional
 from basalama.catalog import ModelCatalog
 from basalama.config import LOCAL_CONFIG_PATH, resolve_config, save_local_config
 from basalama.modules import apply as apply_modules
+from basalama.modules import basalt_expert_profile
 from basalama.modules import view as view_modules
 from basalama.reference_loader import open_model_reference
 from basalama.runner import default_expert_profile, run_prompt_oneshot, run_serve_tasks
@@ -202,11 +203,14 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         print("[ERROR] No Basalt executable found. Build with build.bat or pass --engine <path>.", file=sys.stderr)
         return 2
 
-    profile: Optional[Path] = (
-        Path(args.expert_profile).resolve()
-        if args.expert_profile
-        else (Path(applied["rank_path"]).resolve() if applied.get("rank_path") and str(applied["rank_path"]).lower().endswith(".prof") else default_expert_profile(model["arch"], model.get("layers"), model.get("expert_count")))
-    )
+    selected_profile = args.expert_profile or applied.get("rank_path")
+    try:
+        profile = (basalt_expert_profile(Path(selected_profile), cfg.cache_dir,
+                                         int(model.get("layers") or 0), int(model.get("expert_count") or 0))
+                   if selected_profile else default_expert_profile(model["arch"], model.get("layers"), model.get("expert_count")))
+    except (OSError, ValueError) as exc:
+        print(f"[ERROR] Expert profile could not be prepared: {exc}", file=sys.stderr)
+        return 1
 
     print(f"Engine:  {engine_exe} (source={cfg.default_engine_source})")
     print(f"Body:    {applied['id']} ({model['arch']}) -> {applied['path']}")

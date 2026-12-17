@@ -11,10 +11,12 @@ Ported from illama/dev/tools/illama/cluster/model_modules.py and expert_ranks.py
 
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import json
 import os
 import struct
+import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
@@ -25,6 +27,16 @@ MODULE_KINDS = ("engram", "mmproj", "mtp", "rank")
 OPTION_KEYS = ("engram-module", "mmproj-module", "mtp-module", "rank-module")
 SUPPORTED_PLE_TYPES = {"IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "Q4_0", "BF16", "I8"}
 MAX_RANK_BYTES = 32 * 1024 * 1024
+
+
+@lru_cache(maxsize=128)
+def _cached_header(path: Path, size: int, mtime_ns: int, inode: int) -> Optional[dict[str, Any]]:
+    return read_gguf_header(path)
+
+
+def _module_header(path: Path) -> Optional[dict[str, Any]]:
+    st = path.stat()
+    return _cached_header(path, st.st_size, st.st_mtime_ns, st.st_ino)
 
 
 def _path_key(path: str | Path) -> str:
@@ -48,23 +60,28 @@ def _read_readonly_mmproj_bindings(catalog: ModelCatalog) -> list[dict[str, Any]
         return []
 
 
-def inspect_rank_file(path: Path) -> dict[str, Any]:
-    """Inspect STRP or pairs-i32 rank file without mutating anything."""
-    st = path.stat()
-    if not 8 <= st.st_size <= MAX_RANK_BYTES:
+def _rank_bytes(path: Path) -> bytes:
+    with path.open("rb") as stream:
+        data = stream.read(MAX_RANK_BYTES + 1)
+    if not 8 <= len(data) <= MAX_RANK_BYTES:
         raise ValueError("rank file size must be between 8 bytes and 32 MiB")
-    raw = path.read_bytes()
-    if raw[:4] == b"STRP":
-        if len(raw) < 24:
-            raise ValueError("truncated STRP header")
-        version, nl, ne, slots, n = struct.unpack_from("<5I", raw, 4)
-        if version != 1 or not (1 <= nl <= 4096 and 1 <= ne <= 65536 and nl * ne <= 2_000_000):
-            raise ValueError("invalid STRP dimensions")
-        if not (0 < n <= nl * ne) or slots < n or len(raw) != 24 + n * 4 + nl * ne * 4:
-            raise ValueError("invalid STRP length")
-        pairs = tuple(struct.iter_unpack("<HH", raw[24 : 24 + n * 4]))
-        fmt = "strp"
+    return data
+
+
+def _decode_rank(raw: bytes, basalt_hint: bool = False) -> tuple[str, int, int, int, tuple[tuple[int, int], ...]]:
+    strp = raw[:4] == b"STRP"
+    head = 4 if strp else 0
+    framed = False
+    if len(raw) >= head + 20:
+        version, nl, ne, slots, n = struct.unpack_from("<5I", raw, head)
+        framed = (version == 1 and 1 <= nl <= 4096 and 1 <= ne <= 65535 and nl * ne <= 2_000_000
+                  and 0 < n <= nl * ne and n <= slots <= nl * ne and len(raw) == head + 20 + (n + nl * ne) * 4)
+    if framed:
+        pairs = tuple(struct.iter_unpack("<HH", raw[head + 20 : head + 20 + n * 4]))
+        fmt = "strp" if strp else "basalt"
     else:
+        if strp or basalt_hint:
+            raise ValueError("invalid expert profile header or geometry")
         if len(raw) % 8 != 0:
             raise ValueError("unsupported rank format (expected STRP or int32 pairs)")
         pairs = tuple(struct.iter_unpack("<ii", raw))
@@ -72,11 +89,21 @@ def inspect_rank_file(path: Path) -> dict[str, Any]:
             raise ValueError("negative indices in pairs-i32 rank file")
         nl = max(l for l, _ in pairs) + 1
         ne = max(e for _, e in pairs) + 1
+        if not (nl <= 4096 and ne <= 65535 and nl * ne <= 2_000_000):
+            raise ValueError("invalid rank geometry")
+        slots = len(pairs)
         fmt = "pairs-i32"
+    if len(set(pairs)) != len(pairs) or any(l >= nl or e >= ne for l, e in pairs):
+        raise ValueError("duplicate or out-of-range expert in rank file")
+    return fmt, nl, ne, slots, pairs
+
+
+def inspect_rank_file(path: Path) -> dict[str, Any]:
+    """Inspect Basalt, STRP or pairs-i32 ranking without mutating anything."""
+    raw = _rank_bytes(path)
+    fmt, nl, ne, _, pairs = _decode_rank(raw, path.suffix.lower() == ".prof")
     totals = [0] * nl
     for l, e in pairs:
-        if l >= nl or e >= ne:
-            raise ValueError("rank index out of range")
         totals[l] += 1
     return {
         "id": _asset_id("rank", path),
@@ -87,8 +114,39 @@ def inspect_rank_file(path: Path) -> dict[str, Any]:
         "experts": ne,
         "ranked": len(pairs),
         "covered_layers": [l for l, count in enumerate(totals) if count == ne],
-        "bytes": st.st_size,
+        "bytes": len(raw),
     }
+
+
+def basalt_expert_profile(source: Path, cache: Path, layers: int, experts: int) -> Path:
+    """Materialize a tiny rank-only Basalt profile. Model files and source ranks are read-only."""
+    raw = _rank_bytes(source)
+    fmt, nl, ne, slots, pairs = _decode_rank(raw, source.suffix.lower() == ".prof")
+    if not (1 <= layers <= 4096 and 1 <= experts <= 65535 and layers * experts <= 2_000_000):
+        raise ValueError("모델의 전문가 레이어 또는 전문가 수를 확인할 수 없습니다.")
+    if (fmt == "pairs-i32" and (nl > layers or ne > experts)) or (fmt != "pairs-i32" and (nl, ne) != (layers, experts)):
+        raise ValueError("전문가 순위 파일의 레이어/전문가 수가 모델과 일치하지 않습니다.")
+    if fmt == "basalt":
+        return source.resolve()
+    size = layers * experts
+    ranks = [-1] * size
+    flat = []
+    for rank, (l, e) in enumerate(pairs):
+        ranks[l * experts + e] = rank
+        flat.extend((l, e))
+    converted = (struct.pack("<5I", 1, layers, experts, slots, len(pairs)) +
+                 struct.pack(f"<{len(flat)}H", *flat) + struct.pack(f"<{size}i", *ranks))
+    target = cache / "expert-profiles" / (hashlib.sha256(converted).hexdigest() + ".prof")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.is_file() or target.read_bytes() != converted:
+        with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as tmp:
+            name = Path(tmp.name)
+            tmp.write(converted)
+        try:
+            name.replace(target)
+        finally:
+            name.unlink(missing_ok=True)
+    return target.resolve()
 
 
 def _walk_attachments(folder: Path, extensions: tuple[str, ...]) -> list[Path]:
@@ -203,7 +261,7 @@ def check_engram_compatibility(model: dict[str, Any], module_row: dict[str, Any]
         return "incompatible", "본체 GGUF가 PLE(Engram) 구조를 선언하지 않았습니다."
 
     try:
-        head = read_gguf_header(p)
+        head = _module_header(p)
     except (OSError, struct.error) as exc:
         return "incompatible", f"Engram GGUF 헤더를 읽지 못했습니다: {exc}"
 
@@ -254,7 +312,7 @@ def check_mmproj_compatibility(
 
     # 2. Header-only metadata check (never auto-bind by filename)
     try:
-        head = read_gguf_header(p)
+        head = _module_header(p)
     except (OSError, struct.error):
         return "unchecked", "mmproj GGUF 헤더를 읽지 못했습니다."
     clip = (head or {}).get("clip") or {}
@@ -270,7 +328,7 @@ def check_mtp_compatibility(model: dict[str, Any], module_row: dict[str, Any]) -
     if not p.is_file():
         return "missing", f"파일이 존재하지 않습니다: {p}"
     try:
-        head = read_gguf_header(p)
+        head = _module_header(p)
     except (OSError, struct.error):
         return "unchecked", "드래프트/MTP GGUF 헤더를 읽지 못했습니다."
     if not head:
@@ -290,7 +348,7 @@ def check_rank_compatibility(model: dict[str, Any], module_row: dict[str, Any]) 
     if not p.is_file():
         return "missing", f"파일이 존재하지 않습니다: {p}"
     if "layers" not in module_row or "experts" not in module_row:
-        return "unchecked", "랭크 파일 형식이 STRP/pairs-i32가 아닙니다."
+        return "unchecked", "랭크 파일 형식이 Basalt, STRP 또는 int32 쌍 형식이 아닙니다."
     nl = model.get("layers")
     ne = model.get("expert_count")
     if not nl or not ne:
@@ -355,6 +413,8 @@ def validate_selection(
     allow_unchecked: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Validate explicit module choices before execution. Raises ValueError with clear reason on failure."""
+    if not any(options.get(key) not in (None, "", "none") for key in OPTION_KEYS):
+        return {}
     mv = view(catalog, model)
     resolved: dict[str, dict[str, Any]] = {}
 

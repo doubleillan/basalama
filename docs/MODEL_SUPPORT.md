@@ -18,6 +18,8 @@ This table separates **Discovery** (catalog/header inspection), **Load** (refere
 
 ## Notes
 - **Separate K/V KV Cache Settings**: Chat UI & controller expose `kv-cache` (K) and `kv-cache-v` (V) separately, resolving valid combinations to Basalt's `--kv` flag (`fp16`, `int8`, `q4_0`, `nvfp4`, `k8v4`, `k8v5`, `fp8`).
+- **Expert rank selection**: The GUI and CLI accept compatible Basalt `.prof`, illama `STRP` and `int32` pair ranks. The latter two use a cached rank-only `.prof`; the source file, pair order and model weights are unchanged. A selected profile is used in place of the bundled default.
+- **Generation metrics**: The Basalt `DONE` frame supplies engine-side prefill/decode timing and speculative proposals/acceptances to the chat UI and both response formats. An engine-level draft count is not proof that an external MTP or DFlash module selected in the GUI was attached.
 - **Zero NVFP4 Impact**: All GGML native paths (`qwen4exp`, `qwen35`, `gemma4`) branch cleanly on tensor type and leave existing NVFP4/FP8 CUDA kernels and decode graphs untouched.
 - **LoRA**: Basalt 0.7.3 C++ engine does not include a runtime LoRA adapter loader.
 - **Multi-PC Stage Splitting**: Verified via **single-PC loopback simulation** (`tests/test_basalama_phase2_4.py`). Physical multi-PC verification requires two networked hosts running `basalama_worker.py`.

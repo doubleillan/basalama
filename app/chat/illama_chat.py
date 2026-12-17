@@ -2075,6 +2075,46 @@ function addError(text) {
   const div = document.createElement("div");
   div.className = "msg error";
   div.textContent = text;
+  const failure = String(text).match(/([\w.\-]+) \(CTX (\d+), KV (\w+)\) READY[^]*gemma4: the KV pool/);
+  if (failure && modelSelect.value === 'illama/'+failure[1] && messages.at(-1)?.role === 'user') {
+    const [,id,ctx,kv] = failure, chat = currentChatId;
+    const actions = document.createElement('div');
+    actions.className = 'msg-actions';
+    const retry = (label, change) => {
+      const button = document.createElement('button');
+      button.className = 'msg-action-btn primary-lite';
+      button.type = 'button';
+      button.textContent = label;
+      button.onclick = async () => {
+        if (isSending || chat !== currentChatId || modelSelect.value !== 'illama/'+id) return;
+        for (const b of actions.children) b.disabled = true;
+        try {
+          await change();
+          if (chat !== currentChatId || modelSelect.value !== 'illama/'+id) return;
+          await saveCurrentChat();
+          if (!isSending && chat === currentChatId && modelSelect.value === 'illama/'+id)
+            await generateAssistantFromCurrentHistory();
+        } catch (error) {
+          addError(error.message);
+          for (const b of actions.children) b.disabled = false;
+        }
+      };
+      actions.appendChild(button);
+    };
+    const shorter = Math.floor(Number(ctx)/2048)*1024;
+    if (shorter >= getOutputCtx()+1024)
+      retry('이 대화 '+shorter/1024+'K로 재시도', () => {
+        inputCtxInput.value = String(shorter);
+        normalizeContextInputs();
+        updateSettingsSummary();
+      });
+    if (kv === 'fp16')
+      retry('이 모델에 FP8 KV 저장 후 재시도', async () => {
+        const view = await runSettingsRequest({model:'illama/'+id,settings:{'kv-cache':'fp8','kv-cache-v':null},defer_reload:true});
+        if (modelSelect.value === 'illama/'+id) renderRunSettings(view);
+      });
+    div.appendChild(actions);
+  }
   chatEl.appendChild(div);
   restoreChatScroll(position);
 }
@@ -2338,7 +2378,9 @@ async function openChat(id, rerenderList = true) {
     if (data.generation?.active) {
       void watchChatGeneration(currentChatId, {...data.generation, chat:data.chat});
     } else {
-      setStatus(['failed','interrupted'].includes(data.generation?.state) ? '생성 오류 · 저장된 응답 확인' : 'ready');
+      const failed = ['failed','interrupted'].includes(data.generation?.state);
+      setStatus(failed ? '생성 오류 · 저장된 응답 확인' : 'ready');
+      if (failed && data.generation?.error) addError(data.generation.error);
     }
   } catch (error) {
     if (revision !== chatOpenRevision) return;
@@ -3083,6 +3125,7 @@ async function watchChatGeneration(chatId, first, controller = new AbortControll
                   generation.state === 'queued' ? '서버에서 생성 대기 중' :
                   generation.progress?.phase === 'math_tool' ? '수학 도구 실행 중 · ' + (generation.progress.tool || '') :
                   generation.progress?.phase === 'tool_model' ? '도구 결과로 답변 작성 중' :
+                  generation.progress?.load_step ? generation.progress.load_step+' · '+Math.floor(generation.progress.load_s||0)+'초' :
                   InferenceNetwork.phaseLabel(generation.progress || {phase:'inferencing'}));
         generation = null;
         await generationDelay(650, controller.signal);
@@ -4616,7 +4659,14 @@ def chat_generation_snapshot(chat_id):
     with CHAT_GENERATIONS.lock:
         job = CHAT_GENERATIONS.current(chat_id)
         if job:
-            return job.view()
+            snapshot = job.view()
+            progress = snapshot.get('progress') or {}
+            app = globals().get('UNIFIED_CONTROLLER')
+            if app and snapshot.get('active') and progress.get('phase') == 'loading':
+                st = app.session.status()
+                if st.get('phase') == 'loading' and st.get('model') == progress.get('runtime_model'):
+                    snapshot['progress'] = {**progress, 'load_step': st.get('load_step'), 'load_s': st.get('load_s')}
+            return snapshot
         with STORE_LOCK:
             chat = get_chat(chat_id)
             if not chat:
