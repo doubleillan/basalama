@@ -9,8 +9,10 @@ Default ports (distinct from illama's 8000 / 19440 / 19443):
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import os
+import secrets
 import socket
 import sys
 import threading
@@ -31,6 +33,7 @@ for p in (str(REPO_ROOT), str(APP_CHAT_DIR)):
 
 from basalama.api_server import make_api_server
 from basalama.controller import BasalamaController
+from basalama.manager_native_split import ManagerNativeSplit, NativeSplitSettings
 from basalama.modules import library as module_library
 
 
@@ -179,8 +182,15 @@ def _pc_web_profile(controller: BasalamaController) -> dict[str, Any]:
     }
 
 
-def make_unified_handler(chat_mod: Any, controller: BasalamaController):
+def _local_manager_origin(client: str, host: str, port: int) -> str | None:
+    if client not in ("127.0.0.1", "::1") or host not in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"):
+        return None
+    return f"http://{host}"
+
+
+def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_split: ManagerNativeSplit | None = None):
     csrf_token = "basalama-local-csrf"
+    native_split_token = secrets.token_urlsafe(32) if native_split else ""
 
     class BasalamaUnifiedHandler(chat_mod.Handler):
         def _send_manager_json(self, obj: Any, status: int = 200) -> None:
@@ -211,6 +221,38 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController):
                 raise ValueError("JSON body must be an object")
             return data
 
+        def _native_split_origin(self) -> str | None:
+            return _local_manager_origin(self.client_address[0], self.headers.get("Host", ""), self.server.server_port)
+
+        def _handle_native_split(self, sub: str) -> bool:
+            if self.command != "POST" or sub not in ("/api/native-split/connect", "/api/native-split/check", "/api/native-split/generate"):
+                return False
+            if native_split is None:
+                self._send_manager_json({"error": "네이티브 분산 테스트가 설정되지 않았습니다."}, 404)
+                return True
+            origin = self._native_split_origin()
+            supplied = self.headers.get("X-Basalama-Native-Token", "").encode("utf-8")
+            if (origin is None or self.headers.get("Origin") != origin or
+                    not hmac.compare_digest(supplied, native_split_token.encode("ascii"))):
+                self._send_manager_json({"error": "이 PC의 관리 화면에서 실행하십시오."}, 403)
+                return True
+            try:
+                if self.headers.get_content_type() != "application/json" or not 2 <= int(self.headers.get("Content-Length", "0")) <= 65536:
+                    raise ValueError("요청 본문은 64 KiB 이하의 JSON이어야 합니다.")
+                body = self._read_manager_body()
+                if sub.endswith("/connect") and not body:
+                    answer = native_split.connect()
+                elif sub.endswith("/check") and not body:
+                    answer = native_split.check()
+                elif sub.endswith("/generate") and set(body) == {"prompt", "max_tokens"}:
+                    answer = native_split.generate(body["prompt"], body["max_tokens"])
+                else:
+                    raise ValueError("지원하지 않는 분산 테스트 요청입니다.")
+                self._send_manager_json(answer)
+            except (ValueError, RuntimeError, OSError) as exc:
+                self._send_manager_json({"error": str(exc)}, 400)
+            return True
+
         def _handle_manager(self) -> bool:
             path = urllib.parse.urlsplit(self.path).path
             if path in ("/basalama/health", "/illama/health"):
@@ -225,6 +267,8 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController):
                 return False
 
             sub = path[len("/manager") :]
+            if self._handle_native_split(sub):
+                return True
             if self.command == "GET":
                 if sub == "/":
                     self._send_manager_file("index.html", "text/html; charset=utf-8")
@@ -252,6 +296,8 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController):
                             "paths": controller.paths_info(),
                             "capabilities": {"pc_exec_settings": False, "global_lru_policy": False},
                             "status": st,
+                            **({"native_split": {"model": native_split.settings.model, "token": native_split_token}}
+                               if native_split is not None and self._native_split_origin() else {}),
                         }
                     )
                     return True
@@ -466,6 +512,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--models-dir", default=None, help="Override models directory")
     p.add_argument("--modules-dir", "--attachments-dir", dest="modules_dir", default=None, help="Override modules directory")
     p.add_argument("--engine", default=None, help="Override basalt.exe path")
+    p.add_argument("--native-split-config", type=Path, default=None,
+                   help="Opt-in Manager native split test: local JSON (host, port; optionally model, cut, context); requires BASALAMA_STAGE_KEY")
     p.add_argument("--no-browser", action="store_true", help="Do not open browser automatically")
     args = p.parse_args(argv)
 
@@ -476,13 +524,15 @@ def main(argv: list[str] | None = None) -> int:
     import illama_chat as chat  # type: ignore
 
     controller = BasalamaController(args.models_dir, args.modules_dir, args.engine)
+    native_split = (ManagerNativeSplit(controller.session, NativeSplitSettings.from_file(args.native_split_config))
+                    if args.native_split_config is not None else None)
     chat.UNIFIED_CONTROLLER = controller
 
     api_server = make_api_server(controller.session, "127.0.0.1", args.api_port)
     chat.LOCAL_API_BASE = f"http://127.0.0.1:{api_server.server_port}"
     chat.ensure_store()
 
-    gui_server = ThreadingHTTPServer((args.host, args.port), make_unified_handler(chat, controller))
+    gui_server = ThreadingHTTPServer((args.host, args.port), make_unified_handler(chat, controller, native_split))
     gui_server.daemon_threads = True
 
     threads = [

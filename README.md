@@ -98,6 +98,29 @@ basalama-gui.bat --no-browser --port 8100 --api-port 19543
 - **Model & Module Manager**: `http://127.0.0.1:8100/manager/` (configure `models_dir` and `modules_dir`, inspect/select `engram`/`mmproj`/`mtp`/`rank` modules, load/unload/cancel)
 - **OpenAI Loopback API**: `http://127.0.0.1:19543/v1` (`/health`, `/v1/models`, `/v1/chat/completions` with streaming SSE & mid-stream cancellation via `STOP`)
 
+**Exact Continue** is a separate localhost Chat action. A compatible native engine may offer it after an explicit Stop from the same browser tab, for solo text with temperature set to 0, other sampling fields unset, speculation off, and no web search, math tools or attachments. It uses the same live model state instead of submitting a new prompt. The one-shot action expires after five minutes and cannot be reused after a page reload, model switch, history edit or loss of the native checkpoint. The ordinary Continue action still submits a new prompt. Exact Continue is not exposed through the OpenAI API.
+
+During a supported generation with those same settings, localhost Chat can offer **추론에 추가** in the originating tab when the native engine reports readiness. It inserts only the typed text into the current inference (up to 4 KiB and 128 tokens), not a new chat message or added instruction. The UI distinguishes queued, applied, partially committed, rejected and unconfirmed input. Once tokens from an edit commit, the original Exact Continue checkpoint is no longer available for that response. The OpenAI API does not expose this control.
+
+#### Native two-PC test in Manager (opt-in)
+
+**Connection only.** Use the existing configured private IPv4 endpoint and the same process-local `BASALAMA_STAGE_KEY` on both PCs (32–128 UTF-8 bytes). The key stays out of JSON. Do not start a second listener on an occupied port. These commands are for an authorized private LAN session. They do not discover peers or launch remote processes.
+
+- A worker with no model uses `python -m basalama.stage_link worker worker.json`. Its local JSON contains only `host` (its own private bind IP), `port`, and `front_host` (the one allowed front IP). It accepts a signed link check and rejects model operations. It cannot load models. A current model-serving worker already implements the same check.
+- The front uses `python -m basalama.stage_link probe front.json` with only `host` (the configured worker IP) and `port`. The same two fields suffice for the Manager's `--native-split-config` in connection-only mode. The Manager's **작업기 연결 확인** button also works with a full configuration. It accepts no address from the browser.
+- The probe uses one short-lived connection, the existing per-connection nonce, message counter and HMAC, plus a fresh client challenge echoed in the signed response. It never opens a model session. Exit 0 means a compatible authenticated response. Both `model_not_ready` and `connected` pass this check. A ready adapter does not guarantee a matching model, free lease or completed generation.
+- `authentication_failed` indicates a bad reply MAC. A worker drops a bad request MAC silently, so an unexplained close yields `authentication_unconfirmed`. `version_mismatch` means the signed reply echoed the challenge with a different protocol version. Older workers may return `unsupported_probe`; the existing v1 describe/open path still works.
+
+**Model check and generation.** The Manager's registered HTTP workers are separate from native split decoding. On the front PC, start `basalama_app.py` with `--native-split-config` pointing to a local JSON file, for example:
+
+```json
+{"model":"YOUR_CATALOG_MODEL_ID","host":"192.168.1.20","port":19549,"cut":32,"context":512}
+```
+
+Use the same `BASALAMA_STAGE_KEY` on both processes (a random secret of 32–128 bytes; never put it in the JSON). The rear must already be serving the authenticated native protocol with the corresponding full model, partition and context. The model ID used at the protocol level is the same sampled-GGUF fingerprint as the native-stage client. The front uses a catalog Qwen4Exp GGUF with compatible Engram. Its standalone model must be unloaded before starting this test.
+
+Open Manager on `127.0.0.1` to check the rear's reported readiness or run a single greedy text prompt (maximum 128 new tokens). Only generation exercises both stages. This panel does not enable split execution in the ordinary Chat or OpenAI API and does not start a remote process. Frames are authenticated but not encrypted; use a trusted private LAN.
+
 ---
 
 ## CLI Usage

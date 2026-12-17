@@ -1,12 +1,14 @@
 """Authenticated, position-checked split decoding for native Basalt processes.
 
 Frames are length-prefixed and authenticated, not encrypted; use a private LAN
-or tunnel. Worker sessions own all KV state until released or administratively
-restarted. This is sequential greedy decoding, not speculative decoding.
+or tunnel. Worker sessions own all KV state until released or until their idle
+lease expires and a new session successfully resets the native state. This is
+sequential greedy decoding, not speculative decoding.
 """
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import hashlib
 import hmac
 import ipaddress
@@ -18,17 +20,44 @@ import socket
 import socketserver
 import struct
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 
+if __package__:
+    from .stage_trace import phase, mark
+else:
+    from stage_trace import phase, mark
+
+LINK_PROTOCOL = 1
 MAX_FRAME = 2 * 1024 * 1024
 MAX_ROW = 512 * 1024
 MAX_TOKEN = 2**31 - 1
+MAX_LEASE_SECONDS = 86400
+RETIRED_SESSIONS = 256
 
 
 class StageError(RuntimeError):
     pass
+
+
+class _PeerFrameError(StageError):
+    pass
+
+
+class _PeerAuthError(StageError):
+    pass
+
+
+class _PeerFrameTimeout(StageError):
+    pass
+
+
+class _PeerEOF(EOFError):
+    def __init__(self, at_frame_boundary):
+        super().__init__("peer closed")
+        self.at_frame_boundary = at_frame_boundary
 
 
 def require(condition, message):
@@ -47,16 +76,22 @@ class NativeStage:
         self.stage = stage
         self.timeout = timeout
         self.broken = False
-        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        with phase("native_spawn"):
+            self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        mark("native_pid", "observed", self.process.pid)
         self.lines = queue.Queue(maxsize=64)
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
         try:
-            fields = self._expect("STAGE_READY").split()
-            require(len(fields) == 6 and fields[1] == "1", "native protocol mismatch")
-            lo, hi, width, context = map(int, fields[2:])
-            require(0 <= lo < hi and 0 < width <= MAX_ROW and context > 0, "invalid native shape")
-            self.shape = dict(lo=lo, hi=hi, width=width, context=context)
+            with phase("STAGE_READY"):
+                fields = self._expect("STAGE_READY").split()
+                require(len(fields) == 6 and fields[1] == "1", "native protocol mismatch")
+                try:
+                    lo, hi, width, context = map(int, fields[2:])
+                except ValueError:
+                    raise StageError("invalid native shape") from None
+                require(0 <= lo < hi and 0 < width <= MAX_ROW and context > 0, "invalid native shape")
+                self.shape = dict(lo=lo, hi=hi, width=width, context=context)
         except BaseException:
             self.close()
             raise
@@ -79,9 +114,13 @@ class NativeStage:
         try:
             line = self.lines.get(timeout=self.timeout)
         except queue.Empty as exc:
+            if name == "STAGE_READY":
+                mark("native_ready_timeout", "failed")
             raise StageError("native stage timed out") from exc
+        if line is None and name == "STAGE_READY":
+            mark("native_ready_eof", "failed")
         require(line is not None, "native stage exited")
-        require(line.split(" ", 1)[0] == name, line[:256])
+        require(line.split(" ", 1)[0] == name, "unexpected native reply")
         return line
 
     def _call(self, command, reply):
@@ -125,9 +164,12 @@ class NativeStage:
         require(self._call("RESET", "STAGE_RESET") == "STAGE_RESET", "invalid reset reply")
 
     def close(self):
-        if self.process.poll() is None:
-            self.process.kill()
-        self.process.wait(timeout=5)
+        with phase("native_exit"):
+            if self.process.poll() is None:
+                mark("native_stop", "requested")
+                self.process.kill()
+            code = self.process.wait(timeout=5)
+            mark("native_return", "observed", code)
         self.process.stdin.close()
         self.process.stdout.close()
         self.reader.join(timeout=1)
@@ -142,24 +184,27 @@ def valid_hidden(value, width):
 def frame_read(sock, limit, timeout):
     end = time.monotonic() + timeout
 
-    def take(n):
+    def take(n, *, header=False):
         data = bytearray()
         while len(data) < n:
             sock.settimeout(max(0.001, end - time.monotonic()))
-            require(time.monotonic() < end, "frame timed out")
+            if not time.monotonic() < end:
+                raise _PeerFrameTimeout("frame timed out")
             part = sock.recv(n - len(data))
             if not part:
-                raise EOFError("peer closed")
+                raise _PeerEOF(at_frame_boundary=header and not data)
             data.extend(part)
         return bytes(data)
 
-    size = struct.unpack("!I", take(4))[0]
-    require(1 <= size <= limit, "frame size out of bounds")
+    size = struct.unpack("!I", take(4, header=True))[0]
+    if not 1 <= size <= limit:
+        raise _PeerFrameError("frame size out of bounds")
     return take(size)
 
 
 def frame_write(sock, payload, timeout):
-    require(1 <= len(payload) <= MAX_FRAME, "frame size out of bounds")
+    if not 1 <= len(payload) <= MAX_FRAME:
+        raise _PeerFrameError("frame size out of bounds")
     sock.settimeout(timeout)
     sock.sendall(struct.pack("!I", len(payload)) + payload)
 
@@ -172,26 +217,62 @@ def signed_send(sock, value, key, nonce, tag, timeout):
 
 def signed_read(sock, key, nonce, tag, timeout):
     raw = frame_read(sock, MAX_FRAME, timeout)
-    require(len(raw) > 32, "invalid authentication frame")
-    require(hmac.compare_digest(raw[:32], hmac.digest(key, nonce + tag + raw[32:], "sha256")),
-            "authentication failed")
+    if len(raw) <= 32:
+        raise _PeerFrameError("invalid authentication frame")
+    if not hmac.compare_digest(raw[:32], hmac.digest(key, nonce + tag + raw[32:], "sha256")):
+        raise _PeerAuthError("authentication failed")
     value = json.loads(raw[32:])
-    require(isinstance(value, dict), "invalid message")
+    if not isinstance(value, dict):
+        raise _PeerFrameError("invalid message")
     return value
 
 
 class StageWorker:
-    def __init__(self, native, model, layers, cut):
+    def __init__(self, native, model, layers, cut, *, lease_seconds=None, clock=time.monotonic):
         self.native = native
         self.identity = {"protocol": 1, "model": model, "layers": layers, "cut": cut, **native.shape}
         require(0 < cut < layers and native.stage == 2 and
                 native.shape["lo"] == cut and native.shape["hi"] == layers, "wrong worker range")
+        if lease_seconds is None:
+            # Leave room for a peer doing its own bounded pipe write/read and
+            # retrying the transport between two rear-stage operations.
+            lease_seconds = max(300, 2 * getattr(native, "timeout", 120) + 60)
+        require(type(lease_seconds) in (int, float) and 0 < lease_seconds <= MAX_LEASE_SECONDS,
+                "invalid worker idle lease")
+        self.lease_seconds = lease_seconds
+        self.clock = clock
         self.lock = threading.Lock()
         self.owner = None
+        self.lease_until = None
+        self.retired = deque(maxlen=RETIRED_SESSIONS)
         self.last_id = -1
         self.last_request = self.last_response = None
         self.pos = 0
         self.poisoned = False
+        self.recovery_failed = False
+
+    def model_ready(self):
+        # Availability of the loaded adapter is distinct from session ownership.
+        return (not self.poisoned and not self.recovery_failed and not self.native.broken
+                and self.native.process.poll() is None)
+
+    def _renew(self):
+        self.lease_until = self.clock() + self.lease_seconds
+
+    def _clear_owner(self):
+        self.retired.append(self.owner)
+        self.owner = None
+        self.lease_until = None
+
+    def _reset_native(self):
+        try:
+            self.native.reset()
+        except (StageError, ValueError, OSError):
+            self.poisoned = self.recovery_failed = True
+            return False
+        self.pos = 0
+        self.poisoned = False
+        return True
 
     def handle(self, req):
         if req.get("op") == "describe":
@@ -199,21 +280,44 @@ class StageWorker:
         sid = req.get("session")
         require(isinstance(sid, str) and len(sid) == 32 and
                 all(c in "0123456789abcdef" for c in sid), "invalid session")
-        sequence = exact_int(req.get("id"), 0, 2**63 - 1)
         op = req.get("op")
         with self.lock:
-            # Release replay may arrive after owner has been cleared.
+            expired = self.owner is not None and self.clock() >= self.lease_until
+            if op == "heartbeat":
+                require(sid == self.owner and not expired and not self.recovery_failed,
+                        "session does not own a live worker lease")
+                self._renew()
+                return {"alive": True}
+            sequence = exact_int(req.get("id"), 0, 2**63 - 1)
+            # A successful release replay is safe even with no owner. No
+            # cached reply or stale heartbeat may resurrect an expired owner.
             if self.last_request == req:
-                return self.last_response
+                if self.owner == sid and not expired:
+                    if not self.recovery_failed:
+                        self._renew()
+                    return self.last_response
+                if op == "release" and self.owner is None:
+                    return self.last_response
             if op == "open":
-                require(self.owner is None and sequence == 0, "worker already owned or invalid open")
+                require(sequence == 0 and sid not in self.retired and
+                        (self.owner is None or (expired and sid != self.owner)),
+                        "worker already owned or invalid open")
                 require(req.get("identity") == self.identity, "model or topology mismatch")
+                require(not self.recovery_failed, "worker restart required")
+                if expired:
+                    # STEP, RESET, and takeover all hold this lock. A lease
+                    # can't expire under a new owner while a native step is
+                    # still in flight. Never hand out uncleared KV state.
+                    require(self._reset_native(), "worker takeover reset failed; worker restart required")
+                    self._clear_owner()
                 require(not self.poisoned, "worker requires restart")
                 self.owner = sid
                 self.pos = 0
                 response = {"opened": True}
             else:
                 require(sid == self.owner, "session does not own worker")
+                require(not expired, "worker lease expired")
+                require(not self.recovery_failed, "worker restart required")
                 require(sequence == self.last_id + 1, "stale or out-of-order request")
                 if op == "step":
                     require(not self.poisoned, "worker stage poisoned, reset required")
@@ -229,53 +333,124 @@ class StageWorker:
                     else:
                         self.pos += 1
                 elif op in ("reset", "release"):
-                    try:
-                        self.native.reset()
-                    except (StageError, ValueError):
-                        self.poisoned = True
+                    if not self._reset_native():
                         response = {"error": "worker reset failed; worker restart required", "consumed": True}
                     else:
-                        self.pos = 0
-                        self.poisoned = False
                         if op == "release":
-                            self.owner = None
+                            self._clear_owner()
                         response = {"reset": True}
                 else:
                     raise StageError("unknown operation")
             self.last_id = sequence
             self.last_request, self.last_response = dict(req), response
+            if self.owner is not None and not self.recovery_failed:
+                self._renew()
             return response
+
+
+class _WorkerPeerDiagnostics:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.counts = {}
+
+    def record(self, operation, exc):
+        if os.environ.get("BASALAMA_STAGE_TRACE") != "1" or sys.stderr is None:
+            return
+        if operation == "request_handle":
+            reason = "handler"
+        elif isinstance(exc, _PeerAuthError):
+            reason = "authentication"
+        elif isinstance(exc, (_PeerFrameError, json.JSONDecodeError, UnicodeDecodeError)):
+            reason = "framing"
+        elif isinstance(exc, (_PeerFrameTimeout, TimeoutError)):
+            reason = "timeout"
+        elif isinstance(exc, EOFError):
+            reason = "eof"
+        elif isinstance(exc, OSError):
+            reason = "socket"
+        else:
+            reason = "handler"
+        identity = (operation, reason)
+        with self.lock:
+            # Keep a failing peer from flooding the worker's local log.
+            count = self.counts.get(identity, 0)
+            if count >= 4:
+                return
+            self.counts[identity] = count + 1
+        try:
+            mark(f"worker_peer_{operation}", reason)
+        except Exception:
+            # An optional diagnostic must not escape the connection handler.
+            pass
 
 
 class _Handler(socketserver.BaseRequestHandler):
     def handle(self):
         server = self.server
         nonce = secrets.token_bytes(32)
+        operation = "socket_setup"
+        sent_reply = False
         try:
             self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            operation = "challenge_send"
             frame_write(self.request, nonce, server.timeout)
             # Per-connection counters also prevent replay on an active socket.
             for index in range(2**63):
                 tag = struct.pack("!Q", index)
+                operation = "request_read"
                 request = signed_read(self.request, server.key, nonce, b"Q" + tag, server.timeout)
+                operation = "request_handle"
                 try:
                     response = server.worker.handle(request)
                 except StageError as exc:
                     response = {"error": str(exc)}
+                operation = "response_send"
                 signed_send(self.request, response, server.key, nonce, b"A" + tag, server.timeout)
-        except (OSError, EOFError, StageError, ValueError):
-            pass
+                sent_reply = True
+        except (OSError, EOFError, StageError, ValueError) as exc:
+            # A clean close between completed requests is not a protocol error.
+            if not (sent_reply and operation == "request_read"
+                    and isinstance(exc, _PeerEOF) and exc.at_frame_boundary):
+                server._peer_diagnostics.record(operation, exc)
+
+
+class WorkerLink:
+    """Authenticated calls reach this boundary before any model-specific operation."""
+
+    def __init__(self, adapter=None):
+        self.adapter = adapter
+
+    def handle(self, req):
+        if req.get("op") == "hello":
+            nonce = req.get("challenge")
+            require(req.keys() == {"op", "protocol", "challenge"}
+                    and type(req["protocol"]) is int and isinstance(nonce, str)
+                    and len(nonce) == 64 and all(c in "0123456789abcdef" for c in nonce),
+                    "invalid probe")
+            return {"protocol": LINK_PROTOCOL, "challenge": nonce,
+                    "model_ready": self.adapter is not None and self.adapter.model_ready()}
+        require(self.adapter is not None, "model not ready")
+        if req.get("op") == "describe":
+            require(self.adapter.model_ready(), "model not ready")
+        return self.adapter.handle(req)
 
 
 class WorkerServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, worker, key, timeout=130):
+    def verify_request(self, request, client_address):
+        return self.allowed_host is None or client_address[0] == self.allowed_host
+
+    def __init__(self, address, worker, key, timeout=130, *, allowed_host=None):
         require(bool(key) or ipaddress.ip_address(address[0]).is_loopback,
                 "non-loopback bind requires authentication key")
-        self.worker, self.key, self.timeout = worker, key, timeout
+        if worker is None:
+            require(bool(allowed_host) and len(key) >= 32, "probe worker requires a configured front and key")
+        self.allowed_host = allowed_host
+        self.worker, self.key, self.timeout = WorkerLink(worker), key, timeout
         self.connections = threading.BoundedSemaphore(8)
+        self._peer_diagnostics = _WorkerPeerDiagnostics()
         super().__init__(address, _Handler)
 
     def process_request(self, request, address):
@@ -300,6 +475,7 @@ class Peer:
         self.address, self.key, self.timeout = address, key, timeout
         self.sock = None
         self.index = 0
+        self.connected_once = False
 
     def close(self):
         if self.sock is not None:
@@ -307,20 +483,39 @@ class Peer:
             self.sock = None
 
     def call(self, req):
+        if req.get("op") == "describe":
+            with phase("peer_describe"):
+                return self._exchange(req, describe=True)
+        return self._exchange(req)
+
+    def _exchange(self, req, *, describe=False):
         # Retry only the identical request on transport failure. Worker
         # remembers the last completed operation, including actual failures.
         failure = None
-        for _ in range(2):
+        attempts = 1 if req.get("op") == "hello" else 2
+        for _ in range(attempts):
             try:
                 if self.sock is None:
-                    self.sock = socket.create_connection(self.address, timeout=self.timeout)
+                    with phase("peer_connect"):
+                        self.sock = socket.create_connection(self.address, timeout=self.timeout)
+                    if not self.connected_once:
+                        mark("first_peer_connection", "done")
+                        self.connected_once = True
                     self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                    self.nonce = frame_read(self.sock, 32, self.timeout)
-                    require(len(self.nonce) == 32, "invalid peer challenge")
+                    with phase("peer_challenge"):
+                        self.nonce = frame_read(self.sock, 32, self.timeout)
+                        if len(self.nonce) != 32:
+                            raise _PeerFrameError("invalid peer challenge")
                     self.index = 0
                 tag = struct.pack("!Q", self.index)
-                signed_send(self.sock, req, self.key, self.nonce, b"Q" + tag, self.timeout)
-                value = signed_read(self.sock, self.key, self.nonce, b"A" + tag, self.timeout)
+                if describe:
+                    with phase("peer_describe_send"):
+                        signed_send(self.sock, req, self.key, self.nonce, b"Q" + tag, self.timeout)
+                    with phase("peer_describe_reply"):
+                        value = signed_read(self.sock, self.key, self.nonce, b"A" + tag, self.timeout)
+                else:
+                    signed_send(self.sock, req, self.key, self.nonce, b"Q" + tag, self.timeout)
+                    value = signed_read(self.sock, self.key, self.nonce, b"A" + tag, self.timeout)
                 self.index += 1
                 break
             except (OSError, EOFError, ValueError, StageError) as exc:
@@ -331,15 +526,27 @@ class Peer:
         return value
 
 
+def validate_peer_description(row, *, model, layers, cut, context, width=None):
+    """Check the signed v1 contract, optionally against the live front width."""
+    expected = dict(protocol=1, model=model, layers=layers, cut=cut, lo=cut, hi=layers, context=context)
+    require(type(row) is dict and row.keys() == expected.keys() | {"width"}
+            and all(type(row[k]) is type(v) and row[k] == v for k, v in expected.items()),
+            "model or topology mismatch")
+    peer_width = row["width"]
+    require(type(peer_width) is int and 1 <= peer_width <= MAX_ROW and (width is None or peer_width == width),
+            "model or topology mismatch")
+
+
 class Coordinator:
     def __init__(self, native, peer, model, layers, cut):
         self.native, self.peer = native, peer
         local = native.shape
         require(native.stage == 1 and local["lo"] == 0 and local["hi"] == cut and 0 < cut < layers,
                 "wrong coordinator range")
-        expected = dict(protocol=1, model=model, layers=layers, cut=cut, lo=cut, hi=layers,
-                        width=local["width"], context=local["context"])
-        require(peer.call({"op": "describe"}) == expected, "model or topology mismatch")
+        with phase("peer_topology"):
+            expected = peer.call({"op": "describe"})
+            validate_peer_description(expected, model=model, layers=layers, cut=cut,
+                                      context=local["context"], width=local["width"])
         self.session = secrets.token_hex(16)
         self.sequence = 0
         self.pos = 0
@@ -445,7 +652,8 @@ def main():
     native = NativeStage(command, stage, cfg.get("native_timeout", 120))
     try:
         if stage == 2:
-            worker = StageWorker(native, model, layers, cut)
+            worker = StageWorker(native, model, layers, cut,
+                                 lease_seconds=cfg.get("worker_idle_lease_seconds"))
             with WorkerServer((host, port), worker, key, cfg.get("timeout", 130)) as server:
                 print(f"worker ready {host}:{port} layers [{cut},{layers})", flush=True)
                 server.serve_forever()

@@ -40,6 +40,44 @@ function parsePair(){try{const p=JSON.parse($('pair-code').value);if(typeof p.na
 $('add-node').onclick=()=>editNode();$('cancel-node').onclick=()=>{$('node-form').hidden=true;};$('pair-code').addEventListener('change',parsePair);$('apply-pair').onclick=parsePair;
 $('node-form').onsubmit=e=>{e.preventDefault();action(async()=>{await api('/api/nodes/save',{id:$('node-id').value,name:$('node-name').value,url:$('node-url').value});$('node-form').hidden=true;$('pair-code').value='';notice('PC 연결을 저장했습니다.');await pollMonitor(false);});};
 
+// Native split is independent of the existing simulation node registry.
+function renderNativeSplit(){
+ const options=state?.native_split;
+ $('native-split-card').hidden=!options;
+ if(!options)return;
+ $('native-split-model').textContent=options.model||'연결 전용 · 모델 미지정';
+ $('native-split-check').hidden=$('native-split-form').hidden=!options.model;
+}
+async function nativeSplitRequest(mode,body){
+ const options=state?.native_split;
+ if(!options)return;
+ const connect=$('native-split-connect'),check=$('native-split-check'),run=$('native-split-run'),status=$('native-split-result'),output=$('native-split-output');
+ if(connect.disabled||check.disabled||run.disabled)return;
+ connect.disabled=check.disabled=run.disabled=true;
+ status.classList.remove('error');
+ status.textContent=mode==='connect'?'작업기 연결 및 인증 확인 중…':mode==='check'?'후단 모델 확인 중…':'앞단 적재 및 분산 실행 중…';
+ output.hidden=true;output.value='';
+ try{
+  const response=await fetch(managerBase+'/api/native-split/'+mode,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-Basalama-Native-Token':options.token},body:JSON.stringify(body)});
+  const result=await response.json();
+  if(!response.ok)throw Error(result.error||`HTTP ${response.status}`);
+  if(mode==='connect'){
+   const errors={authentication_failed:'응답 서명 검증 실패',authentication_unconfirmed:'연결 후 인증 응답 없이 종료됨',timeout:'작업기 응답 시간 초과',connection_failed:'작업기에 연결할 수 없습니다.',invalid_reply:'유효하지 않은 작업기 응답',version_mismatch:'인증 성공 · 프로토콜 버전 불일치',unsupported_probe:'작업기가 연결 확인 요청을 지원하지 않습니다.'};
+   if(!result.connected||!result.authenticated||!result.compatible)throw Error(errors[result.status]||'연결 확인 실패');
+   status.textContent='연결·인증·프로토콜 확인 완료 · '+(result.model_ready?'작업기 모델 적재됨 (일치 여부 미확인)':'작업기 모델 미준비')+' · 생성 미실행';
+   return;
+  }
+  if(result.rear_ready!==true||(mode==='generate'&&result.executed_layers!==true))throw Error('실제 분산 실행 응답을 확인하지 못했습니다.');
+  const range=`앞단 ${result.front[0]}–${result.front[1]-1} · 후단 ${result.rear[0]}–${result.rear[1]-1}`;
+  status.textContent=mode==='check'?`후단 준비 확인 · ${range}`:`실제 분산 생성 완료 · ${range} · 출력 ${result.output_tokens} 토큰 (${result.elapsed_s}초)`;
+  if(mode==='generate'){output.hidden=false;output.value=result.text;}
+ }catch(e){status.classList.add('error');status.textContent=e.message;}
+ finally{connect.disabled=check.disabled=run.disabled=false;}
+}
+$('native-split-connect').onclick=()=>nativeSplitRequest('connect',{});
+$('native-split-check').onclick=()=>nativeSplitRequest('check',{});
+$('native-split-form').onsubmit=e=>{e.preventDefault();nativeSplitRequest('generate',{prompt:$('native-split-prompt').value,max_tokens:Number($('native-split-max').value)});};
+
 // ---- live status
 function meter(label,value,max,text,warn){
  const row=el('div','meter'),bar=el('div','bar'),fill=el('i'),pct=value!=null&&max?Math.min(100,value/max*100):0;
@@ -2988,12 +3026,12 @@ async function loadProfile(){
 }
 function fillSettings(){loadProfile().catch(e=>notice(e.message,true));}
 
-async function refresh(initial=false){state=await api('/api/state');csrf=state.csrf;if(initial)fillSettings();renderNodes();renderRuntime();}
+async function refresh(initial=false){state=await api('/api/state');csrf=state.csrf;if(initial)fillSettings();renderNativeSplit();renderNodes();renderRuntime();}
 
 // ---- peer pairing copy
 if($('copy-pair'))$('copy-pair').onclick=()=>action(async()=>{const p=await api('/api/worker/pairing',{});const text=JSON.stringify(p);try{await navigator.clipboard.writeText(text);if($('pair-output'))$('pair-output').hidden=true;notice('이 PC 연결 정보를 복사했습니다. 다른 PC의 [+ PC 등록]에 붙여 넣으십시오.');}catch{if($('pair-output')){$('pair-output').hidden=false;$('pair-output').value=text;$('pair-output').select();}notice('아래 연결 정보를 복사하여 다른 PC에 등록하십시오.');}});
 document.addEventListener('click',e=>{for(const d of document.querySelectorAll('details.more[open]'))if(!d.contains(e.target))d.open=false;});
 
 refresh(true).then(()=>{if(!document.querySelector('[data-panel=resources]').hidden){pollMonitor();}api('/api/residency/lru-policy',{}).then(res=>{if(res&&Number.isInteger(res.win)&&Number.isInteger(res.min_miss)){residencyLruPolicy={win:res.win,min_miss:res.min_miss,cpu_first:res.cpu_first!==false};syncGlobalLruBar();}}).catch(()=>{});}).catch(e=>notice(e.message,true));
-setInterval(async()=>{if(rendering)return;rendering=true;try{const old=JSON.stringify(state?.nodes);state=await api('/api/state');csrf=state.csrf;if(JSON.stringify(state.nodes)!==old)renderNodes();renderRuntime();if(lost){lost=false;notice('');}}catch(e){lost=true;notice('관리자 연결이 끊겼습니다. 실행 창을 확인하십시오.',true);}finally{rendering=false;}},1500);
+setInterval(async()=>{if(rendering)return;rendering=true;try{const old=JSON.stringify(state?.nodes);state=await api('/api/state');csrf=state.csrf;renderNativeSplit();if(JSON.stringify(state.nodes)!==old)renderNodes();renderRuntime();if(lost){lost=false;notice('');}}catch(e){lost=true;notice('관리자 연결이 끊겼습니다. 실행 창을 확인하십시오.',true);}finally{rendering=false;}},1500);
 
