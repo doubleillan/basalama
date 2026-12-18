@@ -22,6 +22,27 @@
 <div class="buttons"><button type="submit">PC 저장</button><button type="button" class="secondary" id="cancel-node">취소</button></div></form>
 <div id="monitor-pcs" class="monitor"></div>
 </div>
+<div class="card" id="stage-settings-card" hidden>
+<div class="head"><div><h2>분산 추론 작업기</h2><span class="hint" id="stage-settings-phase"></span></div>
+<button type="button" id="stage-settings-edit" class="secondary compact">작업기 설정</button></div>
+<form id="stage-settings-form" class="sub-form" hidden>
+<div class="grid">
+<label>역할<select id="stage-role"><option value="rear">후단 작업기</option><option value="front">앞단 연결</option></select></label>
+<label><span id="stage-host-label">이 PC의 LAN 주소</span><input id="stage-host" required></label>
+<label id="stage-front-row">허용할 앞단 PC의 LAN 주소<input id="stage-front-host"></label>
+<label>추론 포트<input id="stage-port" type="number" min="1" max="65535" required></label>
+<label>모델<select id="stage-model"><option value="">연결 확인만</option></select></label>
+</div>
+<div id="stage-model-fields" class="grid" hidden>
+<label>후단 첫 레이어<input id="stage-cut" type="number" min="2" max="1023"></label>
+<label>컨텍스트<input id="stage-context" type="number" min="64" max="131072"></label>
+<label>KV 캐시<select id="stage-kv"><option value="fp16">FP16</option><option value="fp8">FP8</option></select></label>
+<label><input type="checkbox" id="stage-allow"> 요청 시 모델 준비 허용</label>
+</div>
+<div class="buttons"><button type="submit" id="stage-settings-save">저장</button><button type="button" id="stage-settings-cancel" class="secondary">닫기</button></div>
+</form>
+<p id="stage-settings-result" role="status" hidden></p>
+</div>
 <div class="card" id="native-split-card" hidden>
 <div class="head"><div><h2>네이티브 분산 실행 테스트</h2><span class="hint" id="native-split-model"></span></div><div class="buttons"><button id="native-split-connect" type="button" class="secondary compact">작업기 연결 확인</button><button id="native-split-check" type="button" class="secondary compact">후단 모델 확인</button></div></div>
 <p class="hint">연결 확인은 모델을 읽지 않습니다. 후단 모델 확인은 분할 설정을 대조하고, 분산 생성은 양쪽 레이어를 실행합니다. 단일 텍스트 요청과 그리디 생성만 지원합니다. 노드 간 전송은 인증되지만 암호화되지 않습니다.</p>

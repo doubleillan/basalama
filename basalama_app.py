@@ -35,6 +35,7 @@ for p in (str(REPO_ROOT), str(APP_CHAT_DIR)):
 from basalama.api_server import make_api_server
 from basalama.controller import BasalamaController
 from basalama.config import LOCAL_DIR
+from basalama import manager_stage_config
 from basalama.status_worker import make_status_server, status_key
 from basalama.manager_native_split import ManagerNativeSplit, NativeSplitSettings
 from basalama.managed_worker import ManagedWorker, configured_key, rear_config
@@ -279,7 +280,8 @@ def _local_manager_origin(client: str, host: str, port: int) -> str | None:
 
 def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_split: ManagerNativeSplit | None = None):
     csrf_token = "basalama-local-csrf"
-    native_split_token = secrets.token_urlsafe(32) if native_split else ""
+    native_split_token = secrets.token_urlsafe(32)
+    stage_config_lock = threading.Lock()
     native_split_generation = threading.Lock()
     controller.native_split = native_split
 
@@ -363,6 +365,38 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                 return False
 
             sub = path[len("/manager") :]
+            if sub == "/api/native-split/settings" and self.command == "POST":
+                origin = self._native_split_origin()
+                supplied = self.headers.get("X-Basalama-Native-Token", "").encode("utf-8")
+                if origin is None or self.headers.get("Origin") != origin or not hmac.compare_digest(
+                        supplied, native_split_token.encode("ascii")):
+                    self._send_manager_json({"error": "이 PC의 관리 화면에서 설정하세요."}, 403)
+                    return True
+                try:
+                    if self.headers.get_content_type() != "application/json" or not 2 <= int(self.headers.get("Content-Length", "0")) <= 4096:
+                        raise ValueError("작업기 설정 요청 형식이 올바르지 않습니다.")
+                    body = self._read_manager_body()
+                    role = body.get("role")
+                    if type(role) is not str or role not in ("front", "rear"):
+                        raise ValueError("올바른 작업기 역할을 선택하세요.")
+                    if set(body) not in ({"role"}, {"role", "settings"}):
+                        raise ValueError("작업기 설정 요청 형식이 올바르지 않습니다.")
+                    locked = role in getattr(controller, "stage_cli_overrides", ())
+                    with stage_config_lock:
+                        if "settings" in body:
+                            if locked:
+                                raise ValueError("실행 옵션으로 지정한 작업기 설정은 여기서 변경할 수 없습니다.")
+                            row = manager_stage_config.save_config(LOCAL_DIR, role, body["settings"], controller.catalog)
+                            self._send_manager_json({"settings": row, "restart_required": True})
+                        else:
+                            row = manager_stage_config.read_view(LOCAL_DIR, role)
+                            models = sorted(controller.catalog.refresh(), key=str.casefold)
+                            self._send_manager_json({"settings": row, "models": models, "locked": locked})
+                except (ValueError, RuntimeError) as exc:
+                    self._send_manager_json({"error": str(exc)}, 400)
+                except OSError:
+                    self._send_manager_json({"error": "로컬 작업기 설정 파일을 읽거나 저장할 수 없습니다."}, 400)
+                return True
             if self._handle_native_split(sub):
                 return True
             if self.command == "GET":
@@ -392,6 +426,7 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                             "paths": controller.paths_info(),
                             "capabilities": {"pc_exec_settings": False, "global_lru_policy": False},
                             "status": st,
+                            **({"native_setup_token": native_split_token} if self._native_split_origin() else {}),
                             "native_worker": (controller.native_worker.status() if getattr(controller, "native_worker", None)
                                               else {"phase": getattr(controller, "native_worker_phase", "not_configured"),
                                                     "model_ready": False}),
@@ -686,6 +721,8 @@ def main(argv: list[str] | None = None) -> int:
     import illama_chat as chat  # type: ignore
 
     controller = BasalamaController(args.models_dir, args.modules_dir, args.engine)
+    controller.stage_cli_overrides = tuple(role for role, path in
+        (("front", args.native_split_config), ("rear", args.native_worker_config)) if path is not None)
     front_config = args.native_split_config or LOCAL_DIR / "native_front.json"
     native_split = None
     if args.native_split_config is not None or front_config.is_file():

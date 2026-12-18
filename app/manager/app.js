@@ -50,6 +50,13 @@ $('node-form').onsubmit=e=>{e.preventDefault();action(async()=>{await api('/api/
 // Native split is independent of the existing simulation node registry.
 function renderNativeSplit(){
  const options=state?.native_split;
+ $('stage-settings-card').hidden=!state?.native_setup_token;
+ const worker=state?.native_worker;
+ const phase={not_configured:'후단 미설정',invalid_configuration:'후단 설정 오류',listener_failed:'후단 연결 대기 실패',
+  listening:'후단 연결 대기 · 모델 미적재',loading:'후단 모델 적재 중',ready:'후단 모델 준비 완료',
+  worker_busy:'후단 사용 중',failed:'후단 모델 준비 실패'};
+ $('stage-settings-phase').textContent=[phase[worker?.phase]||'후단 대기',
+  options?(options.model?'앞단 모델: '+options.model:'앞단 연결 확인 전용'):'앞단 미설정'].join(' · ');
  $('native-split-card').hidden=!options;
  if(!options)return;
  $('native-split-model').textContent=options.model||'연결 전용 · 모델 미지정';
@@ -89,6 +96,73 @@ async function nativeSplitRequest(mode,body){
  }catch(e){status.classList.add('error');status.textContent=e.message;}
  finally{connect.disabled=check.disabled=run.disabled=false;}
 }
+let stageRevision=0;
+function stageMessage(value,error=false){
+ const e=$('stage-settings-result');e.hidden=!value;e.textContent=value;e.classList.toggle('error',error);
+}
+async function stageSettingsRequest(body){
+ const r=await fetch(managerBase+'/api/native-split/settings',{method:'POST',credentials:'same-origin',
+  headers:{'Content-Type':'application/json','X-Basalama-Native-Token':state.native_setup_token},body:JSON.stringify(body)});
+ const data=await r.json();
+ if(!r.ok)throw Error(data.error||'작업기 설정 요청 실패');
+ return data;
+}
+function stageFields(){
+ const hasModel=!!$('stage-model').value,rear=$('stage-role').value==='rear';
+ $('stage-host-label').textContent=rear?'이 PC의 LAN 주소':'후단 PC의 LAN 주소';
+ $('stage-front-row').hidden=!rear;$('stage-front-host').required=rear;
+ $('stage-model-fields').hidden=!hasModel;
+ $('stage-cut').required=$('stage-context').required=hasModel;
+ if(!hasModel)$('stage-allow').checked=false;
+}
+async function readStageSettings(){
+ const revision=++stageRevision;
+ const role=$('stage-role').value,save=$('stage-settings-save');
+ save.disabled=true;stageMessage('설정 읽는 중…');
+ try{
+  const {settings:s,models,locked}=await stageSettingsRequest({role});
+  if(revision!==stageRevision)return;
+  $('stage-host').value=s.host||'';
+  $('stage-port').value=s.port||19549;
+  $('stage-front-host').value=s.front_host||'';
+  const choice=$('stage-model');
+  const ids=s.model&&!models.includes(s.model)?[s.model,...models]:models;
+  choice.replaceChildren(new Option('연결 확인만',''),...ids.map(m=>new Option(m,m)));
+  choice.value=s.model||'';
+  $('stage-cut').value=s.cut||'';
+  $('stage-context').value=s.context||16384;
+  $('stage-kv').value=s.kv_cache||'fp16';
+  $('stage-allow').checked=!!s.allow_prepare;
+  stageFields();save.disabled=!!locked;
+  stageMessage(locked?'실행 옵션으로 지정된 설정은 여기서 변경할 수 없습니다.':'');
+ }catch(e){if(revision===stageRevision)stageMessage(e.message,true);}
+}
+$('stage-settings-edit').onclick=()=>{
+ $('stage-settings-form').hidden=false;
+ if(state?.native_worker?.phase==='not_configured'&&state?.native_split)$('stage-role').value='front';
+ readStageSettings();
+};
+$('stage-settings-cancel').onclick=()=>{stageRevision++;$('stage-settings-form').hidden=true;stageMessage('');};
+$('stage-role').onchange=readStageSettings;
+$('stage-model').onchange=stageFields;
+$('stage-settings-form').onsubmit=async e=>{
+ e.preventDefault();
+ const save=$('stage-settings-save');
+ if(save.disabled)return;
+ const revision=++stageRevision,role=$('stage-role').value;
+ const model=$('stage-model').value,settings={
+  host:$('stage-host').value.trim(),port:Number($('stage-port').value),model,
+  cut:Number($('stage-cut').value),context:Number($('stage-context').value),
+  kv_cache:$('stage-kv').value,allow_prepare:!!model&&$('stage-allow').checked
+ };
+ if(role==='rear')settings.front_host=$('stage-front-host').value.trim();
+ save.disabled=true;
+ try{
+  await stageSettingsRequest({role,settings});
+  if(revision===stageRevision)stageMessage('저장했습니다. Basalama를 재시작하면 적용됩니다.');
+ }catch(err){if(revision===stageRevision)stageMessage(err.message,true);}
+ finally{if(revision===stageRevision)save.disabled=false;}
+};
 $('native-split-connect').onclick=()=>nativeSplitRequest('connect',{});
 $('native-split-check').onclick=()=>nativeSplitRequest('check',{});
 $('native-split-form').onsubmit=e=>{e.preventDefault();nativeSplitRequest('generate',{prompt:$('native-split-prompt').value,max_tokens:Number($('native-split-max').value)});};

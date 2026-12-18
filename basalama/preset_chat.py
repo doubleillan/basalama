@@ -99,7 +99,7 @@ def runtime(app, plan):
         raise PresetError(f"프리셋 KV 형식({plan.kv_cache.upper()})이 앞단 추론 설정({s.kv_cache.upper()})과 다릅니다.")
     if not s.model:
         if not s.allow_prepare:
-            raise PresetError("분산 작업기가 연결 확인 전용으로 설정돼 있습니다. 추론용 모델은 준비되지 않았습니다.")
+            raise PresetError("앞단이 연결 확인 전용입니다. Manager → 분산 추론 작업기 → 작업기 설정에서 앞단 모델과 분할 경계를 지정하세요.")
         from .manager_native_split import ManagerNativeSplit
         return ManagerNativeSplit(split.session, replace(s, model=plan.model, cut=plan.cut, context=plan.context))
     if (s.model, s.cut, s.context) != (plan.model, plan.cut, plan.context):
