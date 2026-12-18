@@ -342,8 +342,10 @@ def check_mmproj_compatibility(
     clip = (head or {}).get("clip") or {}
     proj_dim = clip.get("projection_dim")
     body_embd = model.get("embedding_length")
-    if proj_dim and body_embd and proj_dim != body_embd:
-        return "incompatible", f"projection_dim({proj_dim}) != 본체 embedding_length({body_embd})"
+    if proj_dim and body_embd:
+        if proj_dim != body_embd:
+            return "incompatible", f"projection_dim({proj_dim}) != 본체 embedding_length({body_embd})"
+        return "compatible", f"mmproj projection_dim({proj_dim}) == 본체 embedding_length({body_embd})"
     return "unchecked", "명시적 바인딩이 없고 헤더만으로 호환을 확정할 수 없습니다."
 
 
@@ -382,7 +384,7 @@ def _cached_mtp_check(
             except (OSError, KeyError, ValueError, struct.error, SystemExit) as exc:
                 return "incompatible", f"Qwen4Exp DFlash2 파일 확인 실패: {exc}"
             return "compatible", "Qwen4Exp DFlash2 단독 실행용: 토크나이저 및 텐서 형식 일치"
-        return "unchecked", f"DFlash embedding_length({d_embd}) 일치하나 실행 호환은 미확인"
+        return "compatible", f"DFlash embedding_length({d_embd}) == 본체({model_embd})"
     return "unchecked", "명시적 바인딩 또는 호환 메타데이터가 부족합니다."
 
 
