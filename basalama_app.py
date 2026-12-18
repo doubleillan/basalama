@@ -33,15 +33,22 @@ for p in (str(REPO_ROOT), str(APP_CHAT_DIR)):
 
 from basalama.api_server import make_api_server
 from basalama.controller import BasalamaController
+from basalama.config import LOCAL_DIR
+from basalama.status_worker import make_status_server, status_key
 from basalama.manager_native_split import ManagerNativeSplit, NativeSplitSettings
 from basalama.modules import library as module_library
 
 
 def _pc_web_memory(controller: BasalamaController) -> dict[str, Any]:
     tel = controller.telemetry()
-    ram = tel.get("ram") or {}
+    return _monitor_memory(tel.get("ram") or {}, tel.get("gpus") or [])
+
+
+def _monitor_memory(ram: dict[str, Any], gpu_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Translate worker / engine metric names to the Manager schema."""
+
     gpus = []
-    for g in tel.get("gpus") or []:
+    for g in gpu_rows:
         gpus.append(
             {
                 "index": g["index"],
@@ -52,11 +59,15 @@ def _pc_web_memory(controller: BasalamaController) -> dict[str, Any]:
                 "vram_used": round(g["used_mib"] / 1024.0, 2),
                 "vram_total": round(g["total_mib"] / 1024.0, 2),
                 "vram_free": round(g["free_mib"] / 1024.0, 2),
-                "util": g["util_pct"],
-                "temp": g["temp_c"],
+                "util": g.get("util_pct"),
+                "temp": g.get("temp_c"),
+                "load_pct": g.get("util_pct"),
+                "temp_c": g.get("temp_c"),
             }
         )
     return {
+        "ram_total": ram.get("total_gib") or None,
+        "ram_free": ram.get("free_gib"),
         "ram": {
             "total": int(ram.get("total_gib", 0) * (1024**3)),
             "used": int(ram.get("used_gib", 0) * (1024**3)),
@@ -68,6 +79,43 @@ def _pc_web_memory(controller: BasalamaController) -> dict[str, Any]:
         },
         "gpus": gpus,
     }
+
+
+def _status_catalog(controller: BasalamaController) -> list[dict[str, Any]]:
+    fields = ("id", "arch", "layers", "embedding_length", "structure", "expert_count", "file_layers")
+    return [
+        {**{k: model[k] for k in fields if model.get(k) is not None},
+         "name": model["id"], "size": model.get("size_label") or ""}
+        for model in sorted(controller.catalog.refresh().values(), key=lambda row: row["id"].casefold())
+    ]
+
+
+def _start_status_listener(controller: BasalamaController) -> ThreadingHTTPServer | None:
+    """Opt-in, private authenticated telemetry; unrelated to engine and simulator."""
+    path = LOCAL_DIR / "status_link.json"
+    if not path.is_file():
+        return None
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(4097)
+        if len(raw) > 4096:
+            raise ValueError("oversized status settings")
+        conf = json.loads(raw.decode("utf-8-sig"))
+        if not isinstance(conf, dict) or set(conf) != {"host", "peer_host", "port"}:
+            raise ValueError("invalid status settings")
+        key_path = LOCAL_DIR / "status_link.key"
+        with key_path.open("rb") as stream:
+            key_text = stream.read(129).decode("ascii").strip()
+        key = status_key(key_text)
+        server = make_status_server(socket.gethostname(), conf["host"], conf["port"],
+                                    conf["peer_host"], key,
+                                    catalog_provider=lambda: _status_catalog(controller))
+        controller.cluster.monitor_key = key
+        controller.status_link_url = f'http://{conf["host"]}:{server.server_port}'
+        return server
+    except (TypeError, ValueError, OSError) as exc:
+        print(f"Basalama PC status listener unavailable: {type(exc).__name__}", file=sys.stderr, flush=True)
+        return None
 
 
 def _manager_preset_row(model: dict[str, Any], modules: dict[str, Any]) -> list[dict[str, Any]]:
@@ -390,7 +438,7 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                                     "stage_backend": w.get("stage_backend"),
                                     "executes_layers": w.get("executes_layers") is True,
                                     "error": n.get("error") or "",
-                                    "memory": {"ram": w.get("ram", {}), "gpus": w.get("gpus", [])} if n.get("online") else None,
+                                    "memory": _monitor_memory(w.get("ram", {}), w.get("gpus", [])) if n.get("online") else None,
                                     "residency": None,
                                 }
                             )
@@ -404,8 +452,8 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                         if pc == "local":
                             data = _pc_web_profile(controller)
                         elif any(n["id"] == pc for n in controller.cluster.list_nodes()):
-                            # The native worker does not serve a remote file catalog here.
-                            data = {"models": [], "rank_modules": [], "mtp_modules": [], "mmproj_modules": []}
+                            data = {"models": controller.cluster.node_catalog(pc, timeout=4.0),
+                                    "rank_modules": [], "mtp_modules": [], "mmproj_modules": []}
                         else:
                             raise ValueError("등록된 PC를 선택하십시오.")
                         self._send_manager_json(data)
@@ -533,6 +581,7 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                             str(body.get("url") or ""),
                             int(body.get("stage_lo") or 0),
                             int(body.get("stage_hi") or 0),
+                            node_id=str(body.get("id") or "") or None,
                         )
                         self._send_manager_json({"ok": True, "node": row})
                         return True
@@ -546,7 +595,10 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                         self._send_manager_json({"ok": True})
                         return True
                     if sub == "/api/worker/pairing":
-                        self._send_manager_json({"name": socket.gethostname(), "url": f"http://127.0.0.1:19542"})
+                        url = getattr(controller, "status_link_url", None)
+                        if not url:
+                            raise ValueError("이 PC에 상태 조회용 사설 주소가 설정되어 있지 않습니다.")
+                        self._send_manager_json({"name": socket.gethostname(), "url": url})
                         return True
                     if sub in ("/api/pc-exec-settings", "/api/residency/lru-policy"):
                         self._send_manager_json({"ok": False, "supported": False, "error": "현재 Basalama 런타임에 이 설정이 연결되어 있지 않습니다."}, 501)
@@ -635,11 +687,14 @@ def main(argv: list[str] | None = None) -> int:
 
     gui_server = ThreadingHTTPServer((args.host, args.port), make_unified_handler(chat, controller, native_split))
     gui_server.daemon_threads = True
+    status_server = _start_status_listener(controller)
 
     threads = [
         threading.Thread(target=api_server.serve_forever, daemon=True),
         threading.Thread(target=gui_server.serve_forever, daemon=True),
     ]
+    if status_server is not None:
+        threads.append(threading.Thread(target=status_server.serve_forever, daemon=True))
     for t in threads:
         t.start()
 
@@ -661,7 +716,9 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         controller.close()
-        for srv in (gui_server, api_server):
+        for srv in (gui_server, api_server, status_server):
+            if srv is None:
+                continue
             try:
                 srv.shutdown()
                 srv.server_close()

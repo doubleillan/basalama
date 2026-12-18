@@ -133,7 +133,7 @@ function renderMonitor(pcs,forceResidency=false,pcExec=null,fromNodes=false){
    head.append(titleWrap);
    if(node){
     const acts=el('div','pc-card-actions');
-    const chkBtn=button('연결 확인',async()=>{const r=await api('/api/nodes/check',{id:node.id});notice(r.online?node.name+': '+(r.worker?.executes_layers===true?'실제 레이어 실행 지원':r.worker?.stage_backend==='simulation'?'시뮬레이션 작업기 연결 확인':'작업기 연결 확인 (실제 레이어 실행 미확인)'):nodeStatusError(node,r.error),!r.online);await pollMonitor(false);},'secondary compact');
+    const chkBtn=button('연결 확인',async()=>{const r=await api('/api/nodes/check',{id:node.id});notice(r.online?node.name+': '+(r.worker?.stage_backend==='monitor'?'인증된 상태 조회 연결':r.worker?.executes_layers===true?'실제 레이어 실행 지원':r.worker?.stage_backend==='simulation'?'시뮬레이션 작업기 연결 확인':'작업기 연결 확인 (실제 레이어 실행 미확인)'):nodeStatusError(node,r.error),!r.online);await pollMonitor(false);},'secondary compact');
     const more=el('details','more'),menu=el('div','menu');more.append(el('summary','','⋯'),menu);
     menu.append(
      button('수정',()=>editNode(node)),
@@ -143,7 +143,7 @@ function renderMonitor(pcs,forceResidency=false,pcExec=null,fromNodes=false){
     head.append(acts);
    }
    box.append(head);
-   if(pc.id&&pc.online)box.append(el('small','hint',pc.executes_layers===true?'실제 레이어 실행 지원':pc.stage_backend==='simulation'?'연결됨 · 시뮬레이션 전용':'연결됨 · 실제 레이어 실행 미확인'));
+   if(pc.id&&pc.online)box.append(el('small','hint',pc.stage_backend==='monitor'?'상태 조회 연결됨':pc.executes_layers===true?'실제 레이어 실행 지원':pc.stage_backend==='simulation'?'연결됨 · 시뮬레이션 전용':'연결됨 · 실제 레이어 실행 미확인'));
    const previousMemory=pc.error?residencyPcs.find(last=>last.id===pc.id)?.memory:null;
    if(pc.error&&!previousMemory){
     box.append(el('small','error',nodeStatusError(node,pc.error)));
@@ -2963,8 +2963,8 @@ function renderLayerLayout(rows){
    if(to!==from){const all=layoutValues(),[own]=all.splice(from,1);all.splice(to,0,own);editSequence(all);}};
   function field(label,input){input.setAttribute('aria-label',label);const wrap=el('label','stratum-field');wrap.append(el('span','field-caption',label),input);grid.append(wrap);}
   const pc=el('select');pc.className='layout-pc';for(const p of layerLayout.pcs){const o=el('option','',p.name);o.value=p.id;pc.append(o);}if(r.pc&&!Array.from(pc.options).some(o=>o.value===r.pc))pc.append(new Option(r.pc+' (등록 정보 없음)',r.pc));pc.value=r.pc;field('적재할 PC',pc);
-  const remote=r.pc!=='local'&&profile?.capabilities?.preset_pc_layouts===true;
-  const own=el(remote?'input':'select');own.className='layout-model';const def=el('option','','모델 선택');def.value='';if(!remote)own.append(def);if(remote){own.placeholder='상대 PC의 모델 이름';own.maxLength=512;own.value=r.model||layoutBaseId();}else if(r.model||layoutBaseId()){r={...r,model:r.model||layoutBaseId()};const o=el('option','',r.model+' (목록 확인 중)');o.value=r.model;own.append(o);own.value=r.model;}field('원본 모델',own);
+  const remote=r.pc!=='local';
+  const own=el('select');own.className='layout-model';const def=el('option','','모델 선택');def.value='';own.append(def);if(r.model||layoutBaseId()){r={...r,model:r.model||layoutBaseId()};const o=el('option','',r.model+' (목록 확인 중)');o.value=r.model;own.append(o);own.value=r.model;}field('원본 모델',own);
   for(const [key,label,value] of [['start','시작 레이어',r.start],['end','끝 레이어 (포함)',r.end-1]]){const input=el('input');input.type='number';input.className='layout-'+key;input.min=0;input.max=4095;input.step=1;input.value=value;field(label,input);}
   const memory=el('select');memory.className='layout-memory';for(const [value,label] of [['gpu','GPU'],['ram','RAM']]){const o=el('option','',label);o.value=value;memory.append(o);}memory.value=r.memory;field('적재 메모리',memory);
   const gpu=el('input');gpu.type='number';gpu.className='layout-gpu';gpu.min=0;gpu.max=31;gpu.value=r.gpu??0;gpu.disabled=r.memory!=='gpu';field('GPU 번호',gpu);
@@ -2998,7 +2998,7 @@ function renderLayerLayout(rows){
   for(const input of [structure,experts,engram])input.addEventListener('change',()=>{describe();layoutSummary();dirty();});
   let models=[],ticket=0;
   function describe(){const m=(infos[index].model=models.find(x=>x.id===(own.value||layoutBaseId()))),base=infos.find(x=>x?.model)?.model,mismatch=m&&base&&['arch','embedding_length','layers'].some(k=>m[k]!=null&&base[k]!=null&&m[k]!==base[k]);infos[index].model=m;structure.options[0].textContent='자동 ('+(m?.structure==='moe'?'MoE':m?.structure==='dense'?'Dense':'미확인')+')';experts.disabled=!freeLayout()||(structure.value==='auto'?m?.structure:structure.value)==='dense';info.textContent=m?`${m.arch} · 구조 ${m.structure||'미확인'}${m.expert_count?' · 전문가 '+m.expert_count+'개/레이어':''} · ${m.layers==null?'레이어 수 미확인':`레이어 ${m.layers}개 (0–${m.layers-1})`}${m.file_layers?` · 이 파일: ${m.file_layers[0]}–${m.file_layers[1]-1}층`:''}${m.mtp_layers?` + MTP ${m.mtp_layers}개(마지막 구간에 자동 포함)`:''} · 폭 ${m.embedding_length??'미확인'}${mismatch?' · 구조가 다른 모델입니다. 저장은 허용하며 실행 시 텐서 호환 오류가 날 수 있습니다.':''}`:'이 구간의 원본 모델을 선택하십시오. 모델이 없으면 실행 시 오류가 납니다.';info.classList.toggle('model-warning',!!mismatch);box.classList.toggle('stratum-warning',!!mismatch);own.title=info.textContent;showFacts();}
-  async function fillModels(){if(remote){own.title='상대 PC의 모델 이름을 직접 입력하십시오.';layoutSummary();return;}const current=++ticket,keep=own.value;own.disabled=true;try{const result=await pcModels(pc.value);if(revision!==rowRevision||current!==ticket)return;models=result.models.filter(chatModel).filter(x=>!x.recipe_base);own.replaceChildren(def);for(const m of models){const o=el('option','',`${modelLabel(m,models)} · ${m.arch}`);o.value=m.id;own.append(o);}if(keep&&!models.some(m=>m.id===keep)){const o=el('option','',keep+' (해당 PC에서 미확인)');o.value=keep;own.append(o);}own.value=keep;for(const x of infos)x?.describe();layoutSummary();}catch(e){if(revision===rowRevision&&current===ticket){info.textContent='모델 목록 확인 실패: '+e.message;info.classList.add('model-warning');box.classList.add('stratum-warning');showFacts();}}finally{if(revision===rowRevision&&current===ticket)own.disabled=false;}}
+  async function fillModels(){const current=++ticket,keep=own.value;own.disabled=true;try{const result=await pcModels(pc.value);if(revision!==rowRevision||current!==ticket)return;models=result.models.filter(chatModel).filter(x=>!x.recipe_base);own.replaceChildren(def);for(const m of models){const o=el('option','',`${modelLabel(m,models)} · ${m.arch}`);o.value=m.id;own.append(o);}if(keep&&!models.some(m=>m.id===keep)){const o=el('option','',keep+' (해당 PC에서 미확인)');o.value=keep;own.append(o);}own.value=keep;for(const x of infos)x?.describe();layoutSummary();}catch(e){if(revision===rowRevision&&current===ticket){def.textContent='모델 목록을 불러올 수 없음';if(remote&&!keep)own.value='';info.textContent='모델 목록 확인 실패: '+e.message;own.title=info.textContent;info.classList.add('model-warning');box.classList.add('stratum-warning');showFacts();}}finally{if(revision===rowRevision&&current===ticket)own.disabled=false;}}
   if(!freeLayout()){
    for(const control of [pick,pc,memory,gpu,structure,experts,...grid.querySelectorAll('input')])control.disabled=true;
    handle.onmousedown=null;handle.title='';

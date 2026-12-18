@@ -93,7 +93,10 @@ class BasalamaManagerPresetTest(TestCase):
         peer = reg["node"]["id"]
         self.assertEqual(self.post("layout/info", {"model": "sample"})[1]["pcs"][-1],
                          {"id": peer, "name": "rear"})
-        self.assertEqual(self.post("layout/models", {"pc": peer})[1]["models"], [])
+        remote_models = [{"id": "other-rear", "arch": "qwen4exp", "layers": 40}]
+        with patch.object(ClusterCoordinator, "node_catalog", return_value=remote_models) as catalog:
+            self.assertEqual(self.post("layout/models", {"pc": peer})[1]["models"], remote_models)
+            catalog.assert_called_once_with(peer, timeout=4.0)
         rows = [{**self.local, "end": 20}, {**self.local, "pc": peer, "model": "other-rear", "start": 20}]
         payload = {"model": "sample", "name": "Split", "rows": rows, "plan_only": True}
         code, saved = self.post("presets/save", payload)

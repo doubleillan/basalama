@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 import urllib.error
 import urllib.request
@@ -20,14 +21,16 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .config import LOCAL_DIR
+from .status_worker import NoRedirect, STATUS_KEY, read_catalog, read_status, registration_host, status_key
 
 DEFAULT_NODES_PATH = LOCAL_DIR / "nodes.json"
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 
 class ClusterCoordinator:
     def __init__(self, path: Path = DEFAULT_NODES_PATH):
         self.path = path
+        self.monitor_key: bytes | None = None
 
     def list_nodes(self) -> list[dict[str, Any]]:
         if not self.path.is_file():
@@ -35,7 +38,7 @@ class ClusterCoordinator:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8-sig"))
             rows = data.get("nodes", []) if isinstance(data, dict) else []
-            return rows if isinstance(rows, list) else []
+            return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
         except (OSError, ValueError):
             return []
 
@@ -49,18 +52,30 @@ class ClusterCoordinator:
             if tmp.exists():
                 tmp.unlink(missing_ok=True)
 
-    def register_node(self, name: str, url: str, stage_lo: int = 0, stage_hi: int = 0) -> dict[str, Any]:
+    def register_node(self, name: str, url: str, stage_lo: int = 0, stage_hi: int = 0,
+                      node_id: str | None = None) -> dict[str, Any]:
         name = name.strip()
         url = url.strip().rstrip("/")
-        if not name or not url.startswith(("http://", "https://")):
-            raise ValueError("노드 이름과 http(s):// 주소가 필요합니다.")
+        if not name:
+            raise ValueError("노드 이름이 필요합니다.")
+        registration_host(url)
         if stage_lo < 0 or stage_hi < stage_lo:
             raise ValueError("레이어 범위(stage_lo <= stage_hi)가 올바르지 않습니다.")
         rows = self.list_nodes()
-        nid = f"node-{uuid.uuid4().hex[:8]}"
+        same_url = next((r for r in rows if r.get("url") == url), None)
+        if node_id:
+            if not any(r.get("id") == node_id for r in rows):
+                raise ValueError("수정할 노드를 찾을 수 없습니다.")
+            if same_url is not None and same_url.get("id") != node_id:
+                raise ValueError("이미 다른 노드에 등록된 주소입니다.")
+        nid = node_id or (same_url or {}).get("id") or f"node-{uuid.uuid4().hex[:8]}"
         row = {"id": nid, "name": name, "url": url, "stage_lo": int(stage_lo), "stage_hi": int(stage_hi)}
-        rows = [r for r in rows if r.get("url") != url]
-        rows.append(row)
+        for i, saved in enumerate(rows):
+            if saved.get("id") == nid:
+                rows[i] = row
+                break
+        else:
+            rows.append(row)
         self._write(rows)
         return row
 
@@ -77,13 +92,29 @@ class ClusterCoordinator:
         for node in self.list_nodes():
             entry = dict(node)
             try:
-                with _OPENER.open(node["url"] + "/worker/health", timeout=timeout) as resp:
-                    info = json.loads(resp.read().decode("utf-8"))
+                url = node["url"]
+                if registration_host(url) == "127.0.0.1":
+                    with _OPENER.open(url + "/worker/health", timeout=timeout) as resp:
+                        info = json.loads(resp.read(16385).decode("utf-8"))
+                    if (not isinstance(info, dict) or info.get("service") != "basalama-worker"
+                            or info.get("stage_backend") != "simulation" or info.get("executes_layers") is not False):
+                        raise ValueError("루프백 주소는 로컬 테스트 전용입니다.")
+                else:
+                    info = read_status(url, self.monitor_key or status_key(os.environ.get(STATUS_KEY)), timeout)
                 entry.update(online=True, worker=info, error="")
             except Exception as exc:
                 entry.update(online=False, worker=None, error=str(exc))
             results.append(entry)
         return results
+
+    def node_catalog(self, pc_id: str, timeout: float = 2.0) -> list[dict[str, Any]]:
+        node = next((n for n in self.list_nodes() if n.get("id") == pc_id), None)
+        if node is None:
+            raise ValueError("등록된 PC를 선택하십시오.")
+        url = node["url"]
+        if registration_host(url) == "127.0.0.1":
+            raise ValueError("루프백 시뮬레이션에서 모델 목록을 조회할 수 없습니다.")
+        return read_catalog(url, self.monitor_key or status_key(os.environ.get(STATUS_KEY)), timeout)
 
     def validate_stage_plan(self, total_layers: int) -> dict[str, Any]:
         nodes = sorted(self.list_nodes(), key=lambda n: (n.get("stage_lo", 0), n.get("stage_hi", 0)))
@@ -118,6 +149,9 @@ class ClusterCoordinator:
         plan = self.validate_stage_plan(total_layers)
         if not plan["valid"]:
             raise ValueError(plan["reason"])
+
+        if any(registration_host(n["url"]) != "127.0.0.1" for n in plan["stages"]):
+            raise ValueError("시뮬레이션 스테이지는 루프백에서만 실행할 수 있습니다.")
 
         kv_sig = hashlib.sha256(",".join(str(x) for x in token_ids).encode("ascii")).hexdigest()[:16]
         stage_reports: list[dict[str, Any]] = []
