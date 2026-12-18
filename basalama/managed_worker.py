@@ -3,11 +3,15 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from threading import Event, RLock, Thread
 import os
+import time
 
 from .manager_native_split import NativeSplitSettings
 from .native_stage import WorkerLink, WorkerServer, require
 from .stage_link import private_host, read_settings
 from .stage_worker import prepare
+
+
+_BUSY_RETRY_SECONDS = 5.0
 
 
 def configured_key(local_dir):
@@ -69,6 +73,7 @@ class ManagedWorker:
         self.stop = Event()
         self.prepared = Event()
         self.loader = None
+        self.retry_at = 0.0
         self.link = ManagedLink(self._prepare_request)
         self.phase = "configured"
 
@@ -80,26 +85,44 @@ class ManagedWorker:
     def _prepare_request(self, request):
         require(self.allow_prepare, "remote preparation is disabled")
         s = self.settings
-        require(request.keys() == {"op", "model", "cut", "context"}
+        fields = {"op", "model", "cut", "context"}
+        if s.kv_cache != "fp16":
+            fields.add("kv_cache")
+        require(request.keys() == fields
                 and request["model"] == s.model
                 and type(request["cut"]) is int and request["cut"] == s.cut
-                and type(request["context"]) is int and request["context"] == s.context,
+                and type(request["context"]) is int and request["context"] == s.context
+                and request.get("kv_cache", "fp16") == s.kv_cache,
                 "model or topology mismatch")
         self._schedule()
         return {"status": self.phase}
 
     def _schedule(self):
         with self.guard:
-            if self.phase != "listening" or self.stop.is_set():
+            if self.stop.is_set() or (self.loader is not None and self.loader.is_alive()):
+                return
+            if self.phase == "worker_busy":
+                if time.monotonic() < self.retry_at:
+                    return
+            elif self.phase != "listening":
                 return
             self.phase = "loading"
+            self.prepared.clear()
             self.loader = Thread(target=self._load, name="basalama-native-rear", daemon=True)
             self.loader.start()
 
     def _load(self):
         try:
             with ExitStack() as engine:
-                config, catalog = engine.enter_context(self.session.reserve_idle_engine())
+                try:
+                    config, catalog = engine.enter_context(self.session.reserve_idle_engine())
+                except RuntimeError:
+                    # The local engine is in use. Do not queue or repeat a remote
+                    # request; an explicit new request can retry after a cooldown.
+                    with self.guard:
+                        self.retry_at = time.monotonic() + _BUSY_RETRY_SECONDS
+                        self.phase = "worker_busy"
+                    return
                 adapter = engine.enter_context(prepare(config, self.settings, catalog))
                 self.link.replace(adapter)
                 self.phase = "ready"

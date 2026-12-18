@@ -24,6 +24,7 @@ from serve.api.grammar import engine_key, grammar_spec
 from .catalog import ModelCatalog
 from .config import BasalamaConfig
 from .expert_activity import ExpertActivity
+from .gguf_meta import read_gguf_header
 from .modules import apply as apply_modules
 from .modules import basalt_expert_profile
 from .modules import view as view_modules
@@ -788,9 +789,25 @@ class BasalamaEngineSession:
                 None if kv else (str(saved_all.get("kv-cache-v") or "") or None),
             )
             eff_ctx = int(context or saved_all.get("context") or 16384)
+            has_draft_selection = mtp_sel not in (None, "", "none")
+            opts = {"engram-module": engram_sel, "mmproj-module": mmproj_sel, "rank-module": rank_sel}
+            applied = None
             if spec_mode is None:
                 if model["arch"] == DEEPSEEK_ARCH and model.get("dspark_embedded"):
                     eff_spec = "dspark" if saved_all.get("dspark") is True else "off"
+                elif model["arch"] == "qwen4exp" and saved_all.get("draft") is True and has_draft_selection:
+                    # This picker holds both MTP and DFlash2. Use the validated file's
+                    # header, not its filename or attachment directory, to choose the engine.
+                    applied = apply_modules(self.catalog, model, {**opts, "mtp-module": mtp_sel}, allow_unchecked=False)
+                    head = read_gguf_header(applied["mtp_path"]) or {}
+                    if head.get("arch") == "qwen4exp-mtp":
+                        eff_spec = "mtp"
+                    elif head.get("dflash"):
+                        eff_spec = "dflash"
+                    else:
+                        raise ValueError("선택한 추측 디코딩 모듈의 실행 방식을 확인할 수 없습니다.")
+                elif model["arch"] == "qwen4exp" and model.get("mtp") and saved_all.get("draft") is True:
+                    eff_spec = "mtp"
                 else:
                     eff_spec = "lookup" if saved_all.get("draft") is True else "off"
             else:
@@ -811,7 +828,6 @@ class BasalamaEngineSession:
 
             draft_max_raw = saved_all.get("draft-max")
             draft_max = 4 if draft_max_raw in (None, "") else int(draft_max_raw)
-            has_draft_selection = mtp_sel not in (None, "", "none")
             if eff_spec == "dspark" and (has_draft_selection or not 2 <= draft_max <= 8):
                 raise ValueError("내장 DSpark는 외부 초안 모듈 없이 2~8개의 검증 단계를 지원합니다.")
             if eff_spec == "dflash":
@@ -827,13 +843,9 @@ class BasalamaEngineSession:
                 if draft_max < 2:
                     raise ValueError("MTP를 사용하려면 draft-max가 2 이상이어야 합니다.")
 
-            opts = {
-                "engram-module": engram_sel,
-                "mmproj-module": mmproj_sel,
-                "mtp-module": mtp_sel if eff_spec in ("dflash", "mtp") else None,
-                "rank-module": rank_sel,
-            }
-            applied = apply_modules(self.catalog, model, opts, allow_unchecked=False)
+            if applied is None:
+                opts["mtp-module"] = mtp_sel if eff_spec in ("dflash", "mtp") else None
+                applied = apply_modules(self.catalog, model, opts, allow_unchecked=False)
             if applied.get("mtp_path"):
                 applied["draft_kind"] = eff_spec
             engram_path = applied.get("engram_path") or ""

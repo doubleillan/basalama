@@ -123,7 +123,11 @@ Use the same `BASALAMA_STAGE_KEY` on both processes (a random secret of 32–128
 
 Open Manager on `127.0.0.1` to check the rear's reported readiness or run a single greedy text prompt (maximum 128 new tokens). Only generation exercises both stages. The panel does not start a remote process. Frames are authenticated but not encrypted; use a trusted private LAN.
 
-Ordinary Chat can also select a compatible saved two-PC preset on the front PC. Its model, layer cut, context, and rear PC must match the configured native worker. Chat uses the preset's fixed context and streams greedy text. Flash Next uses its template's low, medium, and xhigh reasoning effort; other supported Qwen paths currently offer on/off only. This is a prompt instruction, not a reasoning token limit. Attachments and exact continuation are not supported on this route. An unavailable worker gives an error instead of falling back to local execution. The separate OpenAI-compatible API does not expose these preset IDs.
+Ordinary Chat can also select a compatible saved two-PC preset on the front PC. Its model, layer cut, context capacity, and rear PC must match the configured native worker. Chat can lower its context budget below the preset capacity, and streams greedy text. Flash Next uses its template's low, medium, and xhigh reasoning effort; other supported Qwen paths currently offer on/off only. This is a prompt instruction, not a reasoning token limit. Attachments and exact continuation are not supported on this route. An unavailable worker gives an error instead of falling back to local execution. The separate OpenAI-compatible API does not expose these preset IDs.
+
+The shared chat settings allow compatible front-owned Qwen4Exp Engram and expert rank assets. These selections affect only the front engine; the rear's cache placement is independent. Distributed MTP and DFlash remain disabled. A CPU reference test for speculative windows and a private Qwen rear sampling parser are not end-to-end features: MTP still needs native tentative KV and recurrent-state rollback on both stages, and sampling needs signed forwarding plus GPU verification.
+
+Dense Gemma 4 can now carry FP8 KV through the distributed startup contract when the preset and both native configurations explicitly agree. Existing FP16 settings are unchanged; the stage rejects mismatched cache modes, and other distributed architectures stay FP16. This contract has synthetic test coverage, not a two-GPU FP8 benchmark.
 
 ---
 

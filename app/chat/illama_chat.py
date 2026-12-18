@@ -2974,7 +2974,8 @@ function renderRunSettings(view) {
     if (Array.isArray(view.modules.rank_targets)) {
       for (const t of view.modules.rank_targets) {
         const tag = `${t.pc_name} · ${t.layer_label}${t.offline ? ' · 오프라인' : ''}`;
-        const c = makeDistSelect(t.options, t.current ?? 'auto', "data-dist-rank", t.pc);
+        const c = makeDistSelect(t.options, t.current ?? 'auto', "data-dist-rank", t.pc, t.allow_none !== false);
+        for (const opt of c.options) if (opt.value === 'missing') opt.disabled = true;
         if (t.offline) c.disabled = true;
         modSec.grid.append(row(`전문가 랭크 (${tag})`, c));
       }
@@ -3023,7 +3024,7 @@ function renderRunSettings(view) {
       if (Object.keys(engramMap).length) distMods.engram = engramMap;
       const rankMap = {};
       for (const el of runSettingsBox.querySelectorAll("[data-dist-rank]")) {
-        if (!el.disabled) rankMap[el.dataset.distRank] = el.value;
+        if (!el.disabled && el.value !== 'missing') rankMap[el.dataset.distRank] = el.value;
       }
       if (Object.keys(rankMap).length) distMods.rank = rankMap;
       if (Object.keys(distMods).length) settings.distributed_modules = distMods;

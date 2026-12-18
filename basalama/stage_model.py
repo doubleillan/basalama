@@ -33,7 +33,26 @@ def _digest(paths):
     return digest.hexdigest()
 
 
+def parse_kv_cache(value):
+    if type(value) is not str or value not in ("fp16", "fp8"):
+        raise ValueError("kv_cache must be fp16 or fp8")
+    return value
+
+
+def validate_kv_cache(model, value):
+    # Gemma4's native stage passes the KV format into LoadRequest; Qwen35
+    # and DeepSeek stages are FP16-only, as is the legacy Qwen4Exp contract.
+    mode = parse_kv_cache(value)
+    if mode == "fp8" and (
+        model.get("arch") != "gemma4" or model.get("structure") != "dense"
+        or model.get("expert_count") or model.get("stage_members")
+    ):
+        raise ValueError("FP8 distributed KV is supported only on dense Gemma4")
+    return mode
+
+
 def contract(model, settings, rear=False):
+    kv = validate_kv_cache(model, settings.kv_cache)
     arch = model["arch"]
     path = Path(model["path"])
     layers = model["layers"]
@@ -71,7 +90,7 @@ def contract(model, settings, rear=False):
         raise ValueError("Invalid network cut or payload width")
     # Bind source bytes (including quantization), geometry and representation
     # in the existing v1 identity field. No new fields on the wire.
-    data = [arch, source, layers, settings.cut, layout, size, "kv-fp16"]
+    data = [arch, source, layers, settings.cut, layout, size, f"kv-{kv}"]
     identity = hashlib.sha256(json.dumps(data, separators=(",", ":")).encode()).hexdigest()
     return Contract(layers, identity, size, bound)
 
@@ -107,7 +126,10 @@ def deepseek_manifest(model, cache, rear, *, spec=None):
 
 def command(engine, manifest, settings, rear, count, *, legacy=False):
     role = 2 if rear else 1
-    cmd = [str(engine.resolve()), "--model", str(manifest), "--kv", "fp16", "--max-context",
+    mode = parse_kv_cache(settings.kv_cache)
+    if legacy and mode != "fp16":
+        raise ValueError("Legacy stage requires FP16 KV")
+    cmd = [str(engine.resolve()), "--model", str(manifest), "--kv", mode, "--max-context",
            str(settings.context), "--max-new", str(count), "--serve", "--spec", "1"]
     if legacy:
         return cmd + ["--adapt-every", "0", "--exp", f"network-stage={role}", "--exp", f"network-cut={settings.cut}"]

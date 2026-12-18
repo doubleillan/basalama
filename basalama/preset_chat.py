@@ -4,7 +4,7 @@ from urllib.parse import urlsplit
 
 from .native_stage import StageError
 from .native_thinking import QWEN_PROMPT_ARCHES, flash_effort_model, local_thinking_wire
-from . import split_engram
+from . import split_engram, split_rank, stage_model
 
 PREFIX = "saved-preset/"
 
@@ -24,6 +24,8 @@ class Layout:
     think: bool | str | None
     flash_effort: bool = False
     engram_id: str | None = None
+    rank_id: str | None = None
+    kv_cache: str = "fp16"
 
 
 def layout(app, preset):
@@ -41,16 +43,20 @@ def layout(app, preset):
         raise PresetError("두 구간의 모델 ID가 프리셋의 원본 모델과 일치해야 합니다.")
     if any(r.get("memory") != "gpu" or type(r.get("gpu")) is not int or r["gpu"] != 0
            or r.get("structure", "auto") != "auto" or r.get("expert_placement", True) is not True
-           or any(r.get(k) for k in ("projector", "draft_model", "expert_rank")) for r in rows):
+           or any(r.get(k) for k in ("projector", "draft_model")) for r in rows):
         raise PresetError("분산 채팅은 각 PC의 GPU 0과 자동 배치, 기본 모듈만 지원합니다.")
-    if (preset.get("kv") != "fp16" or preset.get("spec_mode") != "off" or preset.get("modules")
+    if (preset.get("spec_mode") != "off" or preset.get("modules")
             or preset.get("tps_limit")):
-        raise PresetError("분산 채팅은 FP16 KV, 기본 모듈, 추측 디코딩 및 속도 제한 끄기가 필요합니다.")
+        raise PresetError("분산 채팅은 기본 모듈, 추측 디코딩 및 속도 제한 끄기가 필요합니다.")
     model = app.catalog.get(mid) or {}
     arch, layers = model.get("arch"), model.get("layers")
     if arch != "qwen4exp" and not (arch in ("qwen35", "gemma4") and model.get("structure") == "dense"
                                     and not model.get("expert_count")):
         raise PresetError("이 모델 또는 구조는 저장 프리셋 분산 채팅에서 지원하지 않습니다.")
+    try:
+        kv_cache = stage_model.validate_kv_cache(model, preset.get("kv", "fp16"))
+    except ValueError:
+        raise PresetError("분산 KV는 기본 FP16이며, FP8은 Dense Gemma 4만 지원합니다.") from None
     cut, context = front.get("end"), preset.get("context")
     if (any(type(x) is not int for x in (front.get("start"), cut, rear.get("start"), rear.get("end"), layers, context))
             or not 2 <= cut < layers <= 1024 or (front["start"], rear["start"], rear["end"]) != (0, cut, layers)
@@ -58,7 +64,8 @@ def layout(app, preset):
         raise PresetError("저장된 레이어 구간이나 컨텍스트를 확인하세요.")
     try:
         engram_id = split_engram.selector(front, rear, model, cut)
-    except split_engram.SplitEngramError as exc:
+        rank_id = split_rank.selector(front, rear, model)
+    except (split_engram.SplitEngramError, split_rank.SplitRankError) as exc:
         raise PresetError(str(exc)) from None
     think = preset.get("think") if arch in QWEN_PROMPT_ARCHES else None
     flash = flash_effort_model(model)
@@ -67,7 +74,7 @@ def layout(app, preset):
             think = local_thinking_wire({"think": think}, arch=arch, flash_effort=flash)
         except ValueError as exc:
             raise PresetError(str(exc)) from None
-    return Layout(mid, arch, layers, cut, context, peer, think, flash, engram_id)
+    return Layout(mid, arch, layers, cut, context, peer, think, flash, engram_id, rank_id, kv_cache)
 
 
 def resolve(app, route):
@@ -88,6 +95,8 @@ def runtime(app, plan):
     url = node.get("url", "")
     if registration_host(url) != s.host or urlsplit(url).port == s.port:
         raise PresetError("등록된 후단 PC와 추론 주소가 다르거나 상태 조회 포트를 지정했습니다.")
+    if s.kv_cache != plan.kv_cache:
+        raise PresetError(f"프리셋 KV 형식({plan.kv_cache.upper()})이 앞단 추론 설정({s.kv_cache.upper()})과 다릅니다.")
     if not s.model:
         if not s.allow_prepare:
             raise PresetError("분산 작업기가 연결 확인 전용으로 설정돼 있습니다. 추론용 모델은 준비되지 않았습니다.")
@@ -124,11 +133,13 @@ def stream(app, payload, cancel=None):
     count = options.get("num_predict", min(1024, budget // 2))
     if type(count) is not int or not 1 <= count <= budget - min(1024, budget // 2):
         raise PresetError("출력 토큰 수를 줄여 입력 공간을 남겨 주세요.")
-    if plan.engram_id:
-        try:
+    try:
+        if plan.engram_id:
             split_engram.apply(app.catalog, app.catalog.get(plan.model) or {}, plan.engram_id, plan.cut)
-        except split_engram.SplitEngramError as exc:
-            raise PresetError(str(exc)) from None
+        if plan.rank_id:
+            split_rank.resolve(app.catalog, app.catalog.get(plan.model) or {}, plan.rank_id)
+    except (split_engram.SplitEngramError, split_rank.SplitRankError) as exc:
+        raise PresetError(str(exc)) from None
     split = runtime(app, plan)
     try:
         yield from split.stream_chat(messages, count, think=think, plan=plan, budget=budget, cancel=cancel)
@@ -136,16 +147,17 @@ def stream(app, payload, cancel=None):
         detail = str(exc)
         if "모델 미준비" in detail:
             reason = "작업기는 연결됐지만 후단 모델이 준비되지 않았습니다."
-        elif detail in ("후단 모델 준비 실패", "후단 모델 준비 시간 초과", "후단이 이 프리셋의 원격 준비를 허용하지 않습니다."):
+        elif detail in ("후단 모델 준비 실패", "후단 모델 준비 시간 초과",
+                        "후단이 이 프리셋의 원격 준비를 허용하지 않습니다.", "후단 PC에서 다른 모델을 사용 중입니다."):
             reason = detail
         elif "일치하지" in detail or "mismatch" in detail:
-            reason = "후단 모델·분할·컨텍스트 또는 프로토콜이 일치하지 않습니다."
+            reason = "후단 모델·분할·컨텍스트·KV 형식 또는 프로토콜이 일치하지 않습니다."
         elif "authentication" in detail:
             reason = "작업기 인증에 실패했습니다. 양쪽 추론 전용 키를 확인하세요."
         else:
             reason = "작업기 연결 또는 분산 단계 실행에 실패했습니다. 후단 상태와 추론 포트를 확인하세요."
         raise PresetError(reason) from None
-    except split_engram.SplitEngramError as exc:
+    except (split_engram.SplitEngramError, split_rank.SplitRankError) as exc:
         raise PresetError(str(exc)) from None
     except (ValueError, RuntimeError, OSError, EOFError) as exc:
         if str(exc) in ("이 PC의 Basalama 엔진이 사용 중입니다.", "분산 테스트 전에 이 PC의 단독 실행 모델을 내려야 합니다.",

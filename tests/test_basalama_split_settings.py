@@ -1,11 +1,15 @@
 """Shared chat settings routes for saved split presets, without any launch."""
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from contextlib import ExitStack
+from dataclasses import replace
 
 import pytest
 
 import basalama_app  # adds the shared chat modules to sys.path
 from basalama import preset_settings
+from basalama.manager_native_split import ManagerNativeSplit, NativeSplitSettings
+from basalama.native_stage import StageError
 from basalama.presets import PresetStore
 import unified_inference
 from local_inference import LocalInferenceError
@@ -26,9 +30,14 @@ def pair(tmp_path, monkeypatch):
     monkeypatch.setattr(preset_settings.modules, "library", lambda _: {"engram": [
         {"id": ident, "label": "Compatible table", "path": "private/fixture.gguf", "method": "ple-gguf"},
         {"id": "asset:" + "f" * 24, "label": "Wrong table", "path": "private/wrong.gguf", "method": "ple-gguf"},
+    ], "rank": [
+        {"id": "rank:" + "a" * 24, "label": "Compatible rank", "path": "private/expert.prof", "layers": 48},
+        {"id": "rank:" + "b" * 24, "label": "Wrong rank", "path": "private/wrong.prof", "layers": 40},
     ]})
     monkeypatch.setattr(preset_settings.modules, "check_engram_compatibility", lambda _, row:
                         ("compatible" if row["id"] == ident else "incompatible", "fixture"))
+    monkeypatch.setattr(preset_settings.modules, "check_rank_compatibility", lambda _, row:
+                        ("compatible" if row["layers"] == 48 else "incompatible", "fixture"))
     with patch.object(unified_inference, "controller", return_value=app):
         local = unified_inference.UnifiedLocalInference(None, Mock())
 
@@ -66,3 +75,31 @@ def test_shared_split_settings_rejects_unapplied_values(pair):
         with pytest.raises(LocalInferenceError):
             request({"settings": bad})
     assert "engram" not in app.presets.get(pid)["layout_rows"][0]
+
+
+def test_shared_rank_and_engram_are_saved_to_the_selected_front_only(pair):
+    request, app, pid, engram_id = pair
+    rank = "rank:" + "a" * 24
+    assert request()["modules"]["rank_targets"][0]["options"] == [
+        {"id": "auto", "label": "자동"}, {"id": rank, "label": "Compatible rank"},
+    ]
+    request({"settings": {"distributed_modules": {"engram": {"local": engram_id}, "rank": {"local": rank}}}})
+    record = app.presets.get(pid)
+    assert record["layout_rows"][0]["expert_rank"] == rank
+    assert record["layout_rows"][0]["engram"] == [engram_id]
+    assert "expert_rank" not in record["layout_rows"][1] and "engram" not in record["layout_rows"][1]
+    assert "private/" not in repr(request())
+    request({"settings": {"distributed_modules": {"rank": {"local": "auto"}}}})
+    assert app.presets.get(pid)["layout_rows"][0].get("expert_rank") is None
+    assert app.presets.get(pid)["layout_rows"][0]["engram"] == [engram_id]
+
+
+def test_busy_rear_requires_a_new_request_and_not_an_automatic_retry():
+    cfg = NativeSplitSettings("fixture", "192.168.1.22", 19549, 36, 16384, b"x" * 32)
+    split = ManagerNativeSplit(None, replace(cfg, allow_prepare=True))
+    peer = Mock()
+    peer.call.side_effect = [{"error": "model not ready"}, {"status": "worker_busy"}]
+    split._peer = Mock(return_value=peer)
+    with ExitStack() as resources, pytest.raises(StageError, match="다른 모델"):
+        split._preflight(resources, prepare_worker=True)
+    assert peer.call.call_count == 2

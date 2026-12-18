@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/session_engine.hpp"
+#include "network_sampling.hpp"
 #include "session.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -360,6 +361,14 @@ int Engine::network_stage_loop() {
     };
     int64_t next_pos = 0;
     bool poisoned = false;
+    constexpr int history_cap = basalt::program::serve::Runtime::kPenaltyWindowCap;
+    std::vector<int32_t> history((size_t) history_cap);
+    auto default_sampling = [] {
+        basalt::kernels::SamplerParams p{};
+        p.greedy = true;
+        return p;
+    };
+    auto sampling = default_sampling();
     std::string line;
     const size_t max_line = network_hand_bytes_ * 2 + 100;
     while (std::getline(std::cin, line)) {
@@ -369,6 +378,7 @@ int Engine::network_stage_loop() {
             std::string e;
             if (!poisoned && ver.wait_commit(e) && zero_slot(0, e)) {
                 next_pos = 0;
+                sampling = default_sampling();
                 std::printf("STAGE_RESET\n");
                 std::fflush(stdout);
             } else {
@@ -379,6 +389,15 @@ int Engine::network_stage_loop() {
         }
         if (poisoned || line.size() > max_line) {
             reject("invalid frame or poisoned stage");
+            continue;
+        }
+        if (line.rfind("SAMPLE ", 0) == 0) {
+            if (network_stage_ != 2 || !parse_network_sampling(line, history_cap, sampling)) {
+                reject("invalid or unsupported SAMPLE parameters");
+            } else {
+                std::printf("STAGE_SAMPLER %lld\n", (long long) next_pos);
+                std::fflush(stdout);
+            }
             continue;
         }
         std::istringstream in(line);
@@ -412,9 +431,26 @@ int Engine::network_stage_loop() {
         drive.d.layers = 0;
         drive.d.experts = 0;
         drive.d.failed = false;
-        basalt::kernels::SamplerParams sp{};
-        sp.greedy = true;
-        ver.set_sampling(sp);
+        ver.set_sampling(sampling);
+        if (network_stage_ == 2 && !sampling.greedy &&
+            basalt::kernels::sampler_list_len(sampling.top_k, (int) n_vocab) > basalt::kernels::kSamplerNarrowMax &&
+            !ver.reserve_wide_sampler(e)) {
+            reject("wide sampler allocation failed");
+            continue;
+        }
+        const int hn = network_stage_ == 2
+            ? network_sample_history(history.data(), history_cap, pos, (int32_t) tok64, sampling.penalty_last_n,
+                                     hist_stage.data()) : 0;
+        if (hn > 0) {
+            const basalt::core::OnDevice on_h(hist_dev);
+            if (basalt::core::device_copy(d_hist, hist_stage.data(), (size_t) hn * sizeof(int32_t),
+                                          cudaMemcpyHostToDevice) != cudaSuccess) {
+                poisoned = true;
+                reject("sampler penalty history staging failed; restart the process");
+                continue;
+            }
+        }
+        ver.set_history(hn > 0 ? d_hist : nullptr, hn);
         if ((pos == 0 && !zero_slot(0, e)) ||
             !ver.run_external((int32_t) tok64, pos, win_pool_fn, win_pool_user, &picked, e) || drive.d.failed ||
             (network_stage_ == 2 && (picked < 0 || picked >= n_vocab))) {
@@ -424,6 +460,7 @@ int Engine::network_stage_loop() {
             continue;
         }
         ++next_pos;
+        sampling = default_sampling(); // opt-in is per row, not silently inherited
         if (network_stage_ == 1) {
             constexpr char hex[] = "0123456789abcdef";
             data.resize(network_hand_bytes_ * 2);

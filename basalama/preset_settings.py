@@ -1,5 +1,5 @@
 """Expose saved split settings through the shared chat settings contract."""
-from . import modules, preset_chat, split_engram
+from . import modules, preset_chat, split_engram, split_rank
 
 
 def _preset(app, route):
@@ -24,6 +24,29 @@ def _has_front_engram(app, plan):
     return True
 
 
+def _has_front_rank(app, plan):
+    try:
+        split_rank.selector({"expert_rank": "rank:" + "0" * 24}, {}, app.catalog.get(plan.model))
+    except split_rank.SplitRankError:
+        return False
+    return True
+
+
+def _rank_choices(app, plan):
+    model = app.catalog.get(plan.model)
+    return [{"id": r["id"], "label": r["label"]} for r in modules.library(app.catalog).get("rank", [])
+            if r.get("layers") == plan.layers and modules.check_rank_compatibility(model, r)[0] == "compatible"]
+
+
+def _target(plan, options, current):
+    choices = [{"id": "auto", "label": "자동"}, *options]
+    if current not in {row["id"] for row in choices}:
+        choices.append({"id": "missing", "label": "이전 선택 · 목록 확인 필요"})
+        current = "missing"
+    return dict(pc="local", pc_name="이 PC", layer_label=f"0–{plan.cut - 1}층",
+                options=choices, current=current, allow_none=False)
+
+
 def view(app, route):
     preset, plan = _preset(app, route)
     last_pc = next((n.get("name") for n in app.cluster.list_nodes() if n.get("id") == plan.peer), None)
@@ -31,17 +54,15 @@ def view(app, route):
         "mtp": [{"id": "none", "label": "분산 미지원"}],
         "mtp_target": {"pc_name": last_pc or "후단", "layer_label": f"{plan.cut}–{plan.layers - 1}층", "disabled": True},
     }
+    front = preset["layout_rows"][0]
     if _has_front_engram(app, plan):
-        chosen = preset["layout_rows"][0].get("engram") or []
-        choices = [{"id": "auto", "label": "자동"}, *_engram_choices(app, plan)]
-        current = chosen[0] if chosen else "auto"
-        if current not in {row["id"] for row in choices}:
-            choices.append({"id": "missing", "label": "이전 선택 · 목록 확인 필요"})
-            current = "missing"
-        public["engram_targets"] = [dict(pc="local", pc_name="이 PC", layer_label=f"0–{plan.cut - 1}층",
-                                       options=choices, current=current, allow_none=False)]
-    return {"route_model": route, "model": plan.model, "native": True, "kv_v": False, "kv_types": ["fp16"],
-            "settings": {"kv-cache": "fp16"}, "saved": {}, "preset_settings": {"distributed": True, "locked_engine": True},
+        chosen = front.get("engram") or []
+        public["engram_targets"] = [_target(plan, _engram_choices(app, plan), chosen[0] if chosen else "auto")]
+    if _has_front_rank(app, plan):
+        public["rank_targets"] = [_target(plan, _rank_choices(app, plan), front.get("expert_rank") or "auto")]
+    kv = getattr(plan, "kv_cache", "fp16")
+    return {"route_model": route, "model": plan.model, "native": True, "kv_v": False, "kv_types": [kv],
+            "settings": {"kv-cache": kv}, "saved": {}, "preset_settings": {"distributed": True, "locked_engine": True},
             "modules": public}
 
 
@@ -50,18 +71,31 @@ def save(app, route, settings):
     if not isinstance(settings, dict) or set(settings) != {"distributed_modules"}:
         raise ValueError("이 분산 프리셋에서는 지원되는 모듈만 변경할 수 있습니다.")
     groups = settings["distributed_modules"]
-    if not isinstance(groups, dict) or set(groups) != {"engram"} or not _has_front_engram(app, plan):
-        raise ValueError("이 분산 프리셋에서는 앞단의 Engram만 변경할 수 있습니다.")
-    choices = groups["engram"]
-    if not isinstance(choices, dict) or set(choices) != {"local"} or not isinstance(choices["local"], str):
-        raise ValueError("앞단 Engram 선택을 확인하십시오.")
-    value = choices["local"]
-    if value != "auto" and value not in {x["id"] for x in _engram_choices(app, plan)}:
-        raise ValueError("호환되는 로컬 Engram 모듈을 선택하십시오.")
+    if not isinstance(groups, dict) or not groups or not set(groups) <= {"engram", "rank"}:
+        raise ValueError("이 분산 프리셋에서는 지원되는 앞단 모듈만 변경할 수 있습니다.")
     rows = [dict(row) for row in preset["layout_rows"]]
-    if value == "auto":
-        rows[0].pop("engram", None)
-    else:
-        rows[0]["engram"] = [value]
+    if "engram" in groups:
+        choices = groups["engram"]
+        if (not _has_front_engram(app, plan) or not isinstance(choices, dict) or set(choices) != {"local"}
+                or not isinstance(choices["local"], str)):
+            raise ValueError("앞단 Engram 선택을 확인하십시오.")
+        value = choices["local"]
+        if value == "auto":
+            rows[0].pop("engram", None)
+        else:
+            split_engram.apply(app.catalog, app.catalog.get(plan.model), value, plan.cut)
+            rows[0]["engram"] = [value]
+    if "rank" in groups:
+        choices = groups["rank"]
+        if (not _has_front_rank(app, plan) or not isinstance(choices, dict) or set(choices) != {"local"}
+                or not isinstance(choices["local"], str)):
+            raise ValueError("앞단 전문가 랭크 선택을 확인하십시오.")
+        value = choices["local"]
+        if value == "auto":
+            rows[0].pop("expert_rank", None)
+        else:
+            if split_rank.resolve(app.catalog, app.catalog.get(plan.model), value) is None:
+                raise ValueError("호환되는 로컬 전문가 랭크를 선택하십시오.")
+            rows[0]["expert_rank"] = value
     app.presets.save({**preset, "layout_rows": rows})
     return {"reload": False, "reload_pending": False}

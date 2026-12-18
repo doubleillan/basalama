@@ -9,12 +9,12 @@ import os
 import struct
 import time
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .engine_session import _load_basalt_tokenizer, format_chatml_prompt, native_stop_ids, tokenize_chat_prompt
 from .modules import apply as apply_modules, basalt_expert_profile
-from . import split_engram
+from . import split_engram, split_rank
 from .native_stage import Coordinator, NativeStage, Peer, StageError, validate_peer_description
 from .reference_loader import open_model_reference
 from .runner import default_expert_profile
@@ -53,6 +53,7 @@ class NativeSplitSettings:
     stage_pair: tuple[str, str] | None = None
     expert_profile: Path | None = None
     allow_prepare: bool = False
+    kv_cache: str = "fp16"
 
     @classmethod
     def from_file(cls, path: Path) -> NativeSplitSettings:
@@ -68,7 +69,7 @@ class NativeSplitSettings:
             endpoint = Endpoint(row["host"], row["port"], key.encode())
             return cls(None, endpoint.host, endpoint.port, 0, 0, endpoint.key, allow_prepare=allow_prepare)
         required = {"model", "host", "port", "cut", "context"}
-        if not isinstance(row, dict) or not required <= row.keys() or row.keys() - (required | {"resident_budget_gib", "stage_pair", "expert_profile"}):
+        if not isinstance(row, dict) or not required <= row.keys() or row.keys() - (required | {"resident_budget_gib", "stage_pair", "expert_profile", "kv_cache"}):
             raise ValueError("분산 실행 설정에 model, host, port, cut, context를 지정하십시오.")
         model = row["model"]
         if not isinstance(model, str) or not model.strip() or len(model) > 256:
@@ -88,7 +89,8 @@ class NativeSplitSettings:
         return cls(model, endpoint.host, endpoint.port,
                    _integer(row["cut"], 2, 1023, "cut"), _integer(row["context"], 64, 131072, "context"),
                    endpoint.key, budget, tuple(pair) if pair else None,
-                   Path(profile) if profile is not None else None, allow_prepare=allow_prepare)
+                   Path(profile) if profile is not None else None, allow_prepare=allow_prepare,
+                   kv_cache=stage_model.parse_kv_cache(row.get("kv_cache", "fp16")))
 
 
 def _sampled_model_id(path: Path) -> str:
@@ -191,6 +193,7 @@ class ManagerNativeSplit:
         if model["arch"] != "qwen4exp":
             spec = stage_model.contract(model, self.settings, rear)
             return model, spec.layers, spec.identity, spec
+        stage_model.validate_kv_cache(model, self.settings.kv_cache)
         layers = _integer(model.get("layers"), self.settings.cut + 1, 1024, "layers")
         return model, layers, _sampled_model_id(Path(model["path"])), None
 
@@ -212,6 +215,8 @@ class ManagerNativeSplit:
         if row == {"error": "model not ready"} and prepare_worker and self.settings.allow_prepare:
             s = self.settings
             request = dict(op="prepare", model=s.model, cut=s.cut, context=s.context)
+            if s.kv_cache != "fp16":
+                request["kv_cache"] = s.kv_cache
             deadline = time.monotonic() + 905
             while row == {"error": "model not ready"}:
                 if cancel:
@@ -222,6 +227,8 @@ class ManagerNativeSplit:
                     raise StageError("후단의 허용 모델·레이어 범위·컨텍스트가 일치하지 않습니다.")
                 if status == "model_failed":
                     raise StageError("후단 모델 준비 실패")
+                if status == "worker_busy":
+                    raise StageError("후단 PC에서 다른 모델을 사용 중입니다.")
                 if status not in ("loading", "ready"):
                     raise StageError("후단이 이 프리셋의 원격 준비를 허용하지 않습니다.")
                 if time.monotonic() >= deadline:
@@ -344,12 +351,24 @@ class ManagerNativeSplit:
             if not tokens or len(tokens) + count > (budget if budget is not None else s.context + 1):
                 raise ValueError("입력과 출력 토큰이 설정된 컨텍스트를 초과합니다.")
             cache = config.cache_dir / "native-manager"
+            selected_rank = getattr(plan, "rank_id", None)
+            rank_settings = s
+            if selected_rank is not None:
+                rank_path = split_rank.resolve(catalog, model, selected_rank)
+                rank_settings = replace(s, expert_profile=rank_path)
+            engine_options = []
+            try:
+                stage_engine_options(engine_options, model, rank_settings, layers, cache, legacy=spec is None, rear=False)
+            except (ValueError, OSError, struct.error):
+                if selected_rank is None:
+                    raise
+                raise split_rank.SplitRankError("선택한 전문가 순위 파일을 앞단 엔진에 적용할 수 없습니다.") from None
             if arch == "deepseek41":
                 manifest = resources.enter_context(stage_model.deepseek_manifest(model, cache, False, spec=spec))
             else:
                 manifest = resources.enter_context(open_model_reference(applied, engram, cache)).manifest_path
             cmd = stage_model.command(engine, manifest, s, False, count, legacy=spec is None)
-            stage_engine_options(cmd, model, s, layers, cache, legacy=spec is None, rear=False)
+            cmd += engine_options
             if cancel:
                 cancel()
             native = NativeStage(cmd, 1, timeout=900)
