@@ -72,8 +72,8 @@ def test_gemma_dense_contract_handoff_and_legacy_compatible(monkeypatch, tmp_pat
         cmd = stage_model.command(Path("engine"), Path("reference"), s, rear, 16)
         assert cmd[cmd.index("--kv")+1] == "fp8"
         assert cmd[cmd.index("--network-stage")+1] == ("2" if rear else "1")
-    with pytest.raises(ValueError, match="Legacy"):
-        stage_model.command(Path("engine"), Path("reference"), s, True, 16, legacy=True)
+    cmd_q4 = stage_model.command(Path("engine"), Path("reference"), config(kv_cache="q4_0"), True, 16, legacy=True)
+    assert cmd_q4[cmd_q4.index("--kv") + 1] == "q4_0"
 
 
 @pytest.mark.parametrize("mode", ["fp16", "fp8"])

@@ -108,9 +108,9 @@ def view(app, route):
         public["rank_targets"] = [_target(plan, _rank_choices(app, plan), chosen_rank or "auto")]
 
     kv = getattr(plan, "kv_cache", "fp16")
-    kv_types = (["fp16", "fp8"]
-                if model.get("arch") == "gemma4" and model.get("structure") == "dense" and not model.get("expert_count")
-                else [kv])
+    kv_types = stage_model.allowed_kv_caches(model)
+    if kv not in kv_types:
+        kv_types = [kv, *kv_types]
     saved_engine = dict(preset.get("engine_settings") or {})
     if chosen_engram:
         saved_engine["engram-module"] = chosen_engram

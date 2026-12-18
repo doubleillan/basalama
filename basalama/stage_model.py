@@ -33,21 +33,32 @@ def _digest(paths):
     return digest.hexdigest()
 
 
+_KV_BY_ARCH = {
+    "qwen4exp": ("fp16", "int8", "q4_0", "nvfp4", "k8v4", "k8v5"),
+    "qwen35": ("fp16", "int8", "nvfp4", "k8v5"),
+    "qwen35moe": ("fp16", "int8", "nvfp4", "k8v5"),
+    "gemma4": ("fp16", "fp8"),
+    "deepseek41": ("fp16", "fp8"),
+}
+ALL_KV_MODES = frozenset(m for modes in _KV_BY_ARCH.values() for m in modes)
+
+
 def parse_kv_cache(value):
-    if type(value) is not str or value not in ("fp16", "fp8"):
-        raise ValueError("kv_cache must be fp16 or fp8")
+    if type(value) is not str or value not in ALL_KV_MODES:
+        raise ValueError("지원하지 않는 kv_cache 형식입니다.")
     return value
 
 
+def allowed_kv_caches(model):
+    arch = (model or {}).get("arch") or ""
+    return list(_KV_BY_ARCH.get(arch, ("fp16",)))
+
+
 def validate_kv_cache(model, value):
-    # Gemma4's native stage passes the KV format into LoadRequest; Qwen35
-    # and DeepSeek stages are FP16-only, as is the legacy Qwen4Exp contract.
     mode = parse_kv_cache(value)
-    if mode == "fp8" and (
-        model.get("arch") != "gemma4" or model.get("structure") != "dense"
-        or model.get("expert_count") or model.get("stage_members")
-    ):
-        raise ValueError("FP8 distributed KV is supported only on dense Gemma4")
+    allowed = allowed_kv_caches(model)
+    if mode not in allowed:
+        raise ValueError(f"이 모델({(model or {}).get('arch')})은 {', '.join(allowed)} KV 형식만 지원합니다.")
     return mode
 
 
@@ -173,8 +184,6 @@ def deepseek_manifest(model, cache, rear, *, spec=None):
 def command(engine, manifest, settings, rear, count, *, legacy=False, segments=None):
     role = 2 if rear else 1
     mode = parse_kv_cache(settings.kv_cache)
-    if legacy and mode != "fp16":
-        raise ValueError("Legacy stage requires FP16 KV")
     cmd = [str(engine.resolve()), "--model", str(manifest), "--kv", mode, "--max-context",
            str(settings.context), "--max-new", str(count), "--serve", "--spec", "1"]
     if segments:

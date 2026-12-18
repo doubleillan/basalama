@@ -69,7 +69,7 @@ def test_shared_split_settings_reads_saves_and_resets_engram(pair):
 
 def test_shared_split_settings_rejects_unapplied_values(pair):
     request, app, pid, ident = pair
-    for bad in ({"kv-cache": "int8"}, {"distributed_modules": {"mtp": "on"}},
+    for bad in ({"kv-cache": "bogus_kv"}, {"distributed_modules": {"mtp": "on"}},
                 {"distributed_modules": {"engram": {"rear": ident}}},
                 {"distributed_modules": {"engram": {"local": "private/fixture.gguf"}}},
                 {"distributed_modules": {"engram": {"local": "asset:" + "f" * 24}}}):
