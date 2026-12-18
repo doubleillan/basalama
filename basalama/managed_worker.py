@@ -159,7 +159,7 @@ class ManagedWorker:
                 cut = request["cut"]
                 require(type(cut) is int and 2 <= cut <= 1023, "model or topology mismatch")
             require(isinstance(model, str) and bool(model.strip()) and len(model) <= 256
-                    and type(context) is int and 64 <= context <= 131072
+                    and type(context) is int and 64 <= context <= 1048576
                     and kv in ("fp16", "fp8"),
                     "model or topology mismatch")
             target = replace(s, model=model, cut=cut, context=context,

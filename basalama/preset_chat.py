@@ -60,7 +60,7 @@ def layout(app, preset):
     except ValueError:
         raise PresetError("분산 KV는 기본 FP16이며, FP8은 Dense Gemma 4만 지원합니다.") from None
     context = preset.get("context")
-    if type(layers) is not int or type(context) is not int or not 2 < layers <= 1024 or not 64 <= context <= 131072:
+    if type(layers) is not int or type(context) is not int or not 2 < layers <= 1024 or not 64 <= context <= 1048576:
         raise PresetError("저장된 레이어 구간이나 컨텍스트를 확인하세요.")
     # Validate contiguous layer coverage across all segments and group segments by PC
     # (so 1-2-3-1 or 1-2-1-3 binds all segments of the same PC into one engine process).
@@ -234,7 +234,7 @@ def stream(app, payload, cancel=None):
     if options.keys() - allowed_opts:
         raise PresetError("지원하지 않는 분산 채팅 실행 옵션이 포함되어 있습니다.")
     budget = options.get("num_ctx", plan.context)
-    max_budget = max(plan.context, 131072)
+    max_budget = max(plan.context, 1048576)
     if type(budget) is not int or not 64 <= budget <= max_budget:
         raise PresetError(f"컨텍스트는 64~{max_budget} 사이로 지정하세요.")
     count = options.get("num_predict", min(1024, budget // 2))

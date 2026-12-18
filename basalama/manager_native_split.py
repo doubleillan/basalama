@@ -90,7 +90,7 @@ class NativeSplitSettings:
                                     "\0" in profile or not Path(profile).is_absolute()):
             raise ValueError("expert_profile에 로컬 파일의 절대 경로를 지정하십시오.")
         return cls(model, endpoint.host, endpoint.port,
-                   _integer(row["cut"], 2, 1023, "cut"), _integer(row["context"], 64, 131072, "context"),
+                   _integer(row["cut"], 2, 1023, "cut"), _integer(row["context"], 64, 1048576, "context"),
                    endpoint.key, budget, tuple(pair) if pair else None,
                    Path(profile) if profile is not None else None, allow_prepare=allow_prepare,
                    kv_cache=stage_model.parse_kv_cache(row.get("kv_cache", "fp16")))

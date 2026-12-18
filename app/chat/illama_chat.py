@@ -1768,14 +1768,12 @@ function restoreChatScroll(position) {
 
 // The largest context any local engine here serves (DeepSeek V4.1); 262,144 stays the default for a new chat.
 const MAX_CONTEXT = 1048576;
-const SPLIT_MAX_CONTEXT = 131072;
 const presetContextLimits = new Map();
 function inputReserve(total) { return Math.min(1024, Math.floor(total / 2)); }
 function updatePresetContext(model) {
   const isPreset = model.startsWith('saved-preset/');
-  const limit = isPreset ? Math.max(presetContextLimits.get(model) || 16384, SPLIT_MAX_CONTEXT) : MAX_CONTEXT;
   inputCtxInput.min = isPreset ? '64' : '1152';
-  inputCtxInput.max = String(limit);
+  inputCtxInput.max = String(MAX_CONTEXT);
   inputCtxInput.step = isPreset ? '1' : '1024';
   numPredictInput.min = isPreset ? '1' : '128';
   numPredictInput.step = isPreset ? '1' : '128';
@@ -1799,8 +1797,7 @@ function getMaxCtx() {
   const preset = presetContextLimits.get(modelSelect.value);
   const n = parseInt(inputCtxInput.value || "262144", 10);
   if (modelSelect.value.startsWith('saved-preset/')) {
-    const upper = Math.max(preset || 16384, SPLIT_MAX_CONTEXT);
-    return Math.max(64, Math.min(Number.isFinite(n) ? n : (preset || 16384), upper));
+    return Math.max(64, Math.min(Number.isFinite(n) ? n : (preset || 262144), MAX_CONTEXT));
   }
   return Math.max(getOutputCtx() + 1024, Math.min(Number.isFinite(n) ? n : 262144, MAX_CONTEXT));
 }
@@ -4656,9 +4653,8 @@ def execute_chat_generation(data, job):
     # Ollama의 num_ctx는 입력과 출력이 함께 사용하는 전체 컨텍스트다.
     input_ctx = max(1024, min(input_ctx, MAX_CONTEXT - output_ctx))
     if split_chat:
-        upper = max(local_inference().split_context_limit(model), 131072)
         try:
-            num_ctx = max(64, min(int(legacy_total_ctx), upper))
+            num_ctx = max(64, min(int(legacy_total_ctx), MAX_CONTEXT))
         except (TypeError, ValueError, OverflowError):
             num_ctx = local_inference().split_context_limit(model)
         limit = num_ctx - min(1024, num_ctx // 2)
