@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from .native_stage import StageError
-from .native_thinking import QWEN_PROMPT_ARCHES, local_thinking_wire
+from .native_thinking import QWEN_PROMPT_ARCHES, flash_effort_model, local_thinking_wire
 
 PREFIX = "saved-preset/"
 
@@ -20,7 +20,8 @@ class Layout:
     cut: int
     context: int
     peer: str
-    think: bool | None
+    think: bool | str | None
+    flash_effort: bool = False
 
 
 def layout(app, preset):
@@ -54,9 +55,13 @@ def layout(app, preset):
             or not 64 <= context <= 131072):
         raise PresetError("저장된 레이어 구간이나 컨텍스트를 확인하세요.")
     think = preset.get("think") if arch in QWEN_PROMPT_ARCHES else None
+    flash = flash_effort_model(model)
     if think is not None and type(think) is not bool:
-        raise PresetError("이 분산 경로는 사고 켜기·끄기만 지원합니다.")
-    return Layout(mid, arch, layers, cut, context, peer, think)
+        try:
+            think = local_thinking_wire({"think": think}, arch=arch, flash_effort=flash)
+        except ValueError as exc:
+            raise PresetError(str(exc)) from None
+    return Layout(mid, arch, layers, cut, context, peer, think, flash)
 
 
 def resolve(app, route):
@@ -71,8 +76,7 @@ def runtime(app, plan):
         raise PresetError("저장된 후단 PC의 등록이 없습니다. Manager에서 PC 등록을 확인하세요.")
     split = getattr(app, "native_split", None)
     if not split or not split.settings.model:
-        raise PresetError("분산 추론 작업기 미설정. 상태 조회와 별도로 --native-split-config와 "
-                          "BASALAMA_STAGE_KEY를 설정하고 후단 추론 작업기를 준비하세요.")
+        raise PresetError("분산 추론 작업기 미설정. PC 상태 조회가 되더라도 추론 작업기가 따로 연결돼야 합니다.")
     from .status_worker import registration_host
     s = split.settings
     url = node.get("url", "")
@@ -95,11 +99,13 @@ def stream(app, payload, cancel=None):
             or m.get("tool_calls") for m in messages):
         raise PresetError("분산 채팅은 첨부 파일 없는 텍스트 대화만 지원합니다.")
     try:
-        think = local_thinking_wire(payload, arch=plan.arch)
+        think = local_thinking_wire(payload, arch=plan.arch, flash_effort=plan.flash_effort)
     except ValueError as exc:
         raise PresetError(str(exc)) from None
     if think is None:
         think = plan.think
+    if plan.flash_effort and (think is None or think is True):
+        think = "xhigh"
     count = (payload.get("options") or {}).get("num_predict", 1024)
     if type(count) is not int or count < 1 or count > plan.context:
         raise PresetError(f"출력 토큰 수를 프리셋 컨텍스트({plan.context}) 안으로 줄이세요.")

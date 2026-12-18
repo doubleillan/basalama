@@ -121,7 +121,7 @@ Use the same `BASALAMA_STAGE_KEY` on both processes (a random secret of 32–128
 
 Open Manager on `127.0.0.1` to check the rear's reported readiness or run a single greedy text prompt (maximum 128 new tokens). Only generation exercises both stages. The panel does not start a remote process. Frames are authenticated but not encrypted; use a trusted private LAN.
 
-Ordinary Chat can also select a compatible saved two-PC preset on the front PC. Its model, layer cut, context, and rear PC must match the configured native worker. Chat uses the preset's fixed context, streams greedy text, and supports Qwen thinking on/off; graded reasoning effort, attachments, and exact continuation are not supported on this route. An unavailable worker gives an error instead of falling back to local execution. The separate OpenAI-compatible API does not expose these preset IDs.
+Ordinary Chat can also select a compatible saved two-PC preset on the front PC. Its model, layer cut, context, and rear PC must match the configured native worker. Chat uses the preset's fixed context and streams greedy text. Flash Next uses its template's low, medium, and xhigh reasoning effort; other supported Qwen paths currently offer on/off only. This is a prompt instruction, not a reasoning token limit. Attachments and exact continuation are not supported on this route. An unavailable worker gives an error instead of falling back to local execution. The separate OpenAI-compatible API does not expose these preset IDs.
 
 ---
 

@@ -160,7 +160,10 @@ def make_api_server(
                         session.catalog.refresh()
                         entry = session.catalog.get(model_id)
                     arch = (entry or {}).get("arch") or ""
-                think = local_thinking_wire(body, arch=arch)
+                from .native_thinking import flash_effort_model
+                selected_id = model_id or (state.model_id if state is not None else "")
+                flash = arch == "qwen4exp" and bool(selected_id) and flash_effort_model(session.catalog.get(selected_id))
+                think = local_thinking_wire(body, arch=arch, flash_effort=flash)
                 if think is not None and body.get("continue_final_message") is not None:
                     raise ValueError("이어 쓰는 응답에서는 사고 시작 설정을 바꿀 수 없습니다.")
                 if arch == DEEPSEEK_ARCH:

@@ -12,6 +12,8 @@ DEEPSEEK_ARCH = "deepseek41"
 PROMPT_TOGGLE_ARCHES = QWEN_PROMPT_ARCHES | {DEEPSEEK_ARCH}
 DEEPSEEK_EFFORTS = {"low": 50, "medium": 75, "high": 75, "xhigh": 100, "max": 100}
 DEEPSEEK_EFFORT_RANGE = {"min": 1, "max": 100, "initial": 75}
+FLASH_EFFORTS = ("low", "medium", "xhigh")
+_FLASH_ALIASES = {"high": "xhigh", "max": "xhigh"}
 _HELP = "이 Basalama 실행 경로는 수치·단계 사고 강도와 사고 토큰 예산을 지원하지 않습니다."
 _BUDGET_FIELDS = ("reasoning_budget", "reasoning_budget_tokens", "thinking_budget_tokens")
 
@@ -20,7 +22,14 @@ def local_model_id(value) -> str:
     return re.sub(r"^(?:illama|basalama|llama)/", "", str(value or ""), count=1)
 
 
-def local_thinking_wire(body: dict, *, arch: str | None = None) -> bool | int | None:
+def flash_effort_model(model) -> bool:
+    # Qwen4-35B shares qwen4exp but has a different prompt dialect.
+    return (isinstance(model, dict) and model.get("arch") == "qwen4exp"
+            and model.get("layers") == 48 and model.get("expert_count") == 512)
+
+
+def local_thinking_wire(body: dict, *, arch: str | None = None,
+                        flash_effort: bool = False) -> bool | int | str | None:
     """Canonicalize a supported prompt setting, not a hard reasoning token budget."""
     if any(body.get(k) is not None for k in _BUDGET_FIELDS):
         raise ValueError(_HELP)
@@ -58,6 +67,8 @@ def local_thinking_wire(body: dict, *, arch: str | None = None) -> bool | int | 
                 choices.add(False)
             elif name in ("on", "enabled"):
                 choices.add(True)
+            elif flash_effort and _FLASH_ALIASES.get(name, name) in FLASH_EFFORTS:
+                efforts.add(_FLASH_ALIASES.get(name, name))
             elif arch == DEEPSEEK_ARCH and name in DEEPSEEK_EFFORTS:
                 efforts.add(DEEPSEEK_EFFORTS[name])
             elif arch == DEEPSEEK_ARCH and re.fullmatch(r"0*(?:[1-9][0-9]?|100)", name):

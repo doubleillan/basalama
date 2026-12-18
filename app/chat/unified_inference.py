@@ -362,7 +362,7 @@ class UnifiedLocalInference:
     def private_native_chat(self, model, payload, cancel_event, *, resume=None, max_tokens=1024, progress=None,
                             literal_observer=None):
         """In-process GUI path. Private native handles never cross the OpenAI API."""
-        from basalama.native_thinking import local_thinking_wire
+        from basalama.native_thinking import flash_effort_model, local_thinking_wire
 
         if not model.startswith("illama/"):
             raise LocalInferenceError("정확한 이어쓰기는 이 PC의 단독 실행만 지원합니다.")
@@ -380,7 +380,9 @@ class UnifiedLocalInference:
                     yield from self.provider.stream(payload, 600, progress=progress)
                     return
                 body = self.provider.wire(payload, stream=True)
-                think = local_thinking_wire(body, arch=session.state.arch)
+                flash = (session.state.arch == "qwen4exp" and isinstance(body.get("think"), str)
+                         and flash_effort_model(controller().catalog.get(name)))
+                think = local_thinking_wire(body, arch=session.state.arch, flash_effort=flash)
                 native = session.stream_chat(body["messages"], model_id=name, max_tokens=body["max_tokens"],
                                              temperature=0, think=think, tps_limit=body.get("illama_tps_limit"),
                                              cancel_event=cancel_event, _capture_exact=True,
@@ -437,23 +439,37 @@ class UnifiedLocalInference:
 
 class UnifiedThinkingRegistry(IllamaThinkingRegistry):
     def _discover(self, model):
-        from basalama.native_thinking import DEEPSEEK_ARCH, DEEPSEEK_EFFORT_RANGE, QWEN_PROMPT_ARCHES
+        from basalama.native_thinking import DEEPSEEK_ARCH, DEEPSEEK_EFFORT_RANGE, FLASH_EFFORTS, QWEN_PROMPT_ARCHES, flash_effort_model
         from thinking_controls import controls
         if not is_api_model(model):
             route = self.local().nodes.resolve_model("local", model)
             if route.startswith(preset_chat.PREFIX):
                 plan = preset_chat.resolve(controller(), route)
                 qwen = plan.arch in QWEN_PROMPT_ARCHES
-                info = controls([True, False] if qwen else [], default=plan.think, source="basalama-split")
+                levels = [False, *FLASH_EFFORTS] if plan.flash_effort else [True, False] if qwen else []
+                default = "xhigh" if plan.flash_effort and (plan.think is True or plan.think is None) else plan.think
+                info = controls(levels, default=default, source="basalama-split")
                 info["choices"][0]["label"] = info["choices"][0]["label"].replace("모델 기본값", "프리셋 기본값")
                 info["context_limit"] = plan.context
-                info["note"] = (f"분산 {plan.cut}+{plan.layers-plan.cut}층 · 전체 {plan.context:,}토큰 · "
-                                "최고 확률 토큰 선택. " + ("사고 켜기·끄기만 지원합니다." if qwen
-                                                       else "사고 설정을 지원하지 않습니다."))
+                info["note"] = ("모델 프롬프트의 사고 강도를 바꿉니다. 사고 토큰 수를 고정하지 않습니다."
+                                if plan.flash_effort else "사고 켜기·끄기만 지원합니다." if qwen
+                                else "사고 설정을 지원하지 않습니다.")
+                app = controller()
+                try:
+                    preset_chat.runtime(app, plan)
+                    runtime_note = "추론 작업기 설정 일치 · 실제 연결은 전송 시 확인"
+                except preset_chat.PresetError as exc:
+                    runtime_note = str(exc)
+                info["split_settings"] = {"front_layers": plan.cut, "rear_layers": plan.layers - plan.cut,
+                                          "peer_registered": any(n.get("id") == plan.peer for n in app.cluster.list_nodes()),
+                                          "runtime_note": runtime_note}
                 return info
             entry = controller().catalog.get(route.removeprefix("illama/"))
             if entry:
                 arch = entry.get("arch")
+                if flash_effort_model(entry):
+                    return dict(controls([False, *FLASH_EFFORTS], source="basalama-flash-prompt"),
+                                note="모델 프롬프트의 사고 강도를 바꿉니다. 사고 토큰 수를 고정하지 않습니다.")
                 if arch == DEEPSEEK_ARCH:
                     if entry.get("format") != "basalt-pack":
                         return dict(controls(source="basalama-native-prompt"),

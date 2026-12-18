@@ -55,13 +55,15 @@ class Peer:
 
 
 @contextmanager
-def fake_app():
+def fake_app(*, flash=False):
     rows = [dict(pc=pc, model=MODEL, start=a, end=b, memory="gpu", gpu=0, structure="auto", expert_placement=True)
             for pc,a,b in (("local",0,36), ("peer",36,48))]
     preset = dict(id="preset-test", name="qfnvfp4", model_id=MODEL, context=16384, kv="fp16",
                   spec_mode="off", layout_rows=rows, think=True)
     f = SimpleNamespace(preset=preset, key=secrets.token_bytes(32), failure=None, closed=0)
     entry = dict(id=MODEL, arch="qwen4exp", layers=48, path="never-read.gguf")
+    if flash:
+        entry["expert_count"] = 512
     models = {MODEL: entry}
     catalog = SimpleNamespace(refresh=lambda: models, get=models.get)
     config = SimpleNamespace(default_engine_exe=Path(sys.executable), cache_dir=Path("unused"))
@@ -96,7 +98,7 @@ def fake_app():
 
     f.rear.step.side_effect = step
     pieces = {1:b"mock thought", 2:b"</thi", 3:b"nk>", 4:b"MOCK ", 5:b"\xec", 6:b"\x84\xb1\xea\xb3\xb5"}
-    tok = SimpleNamespace(encode=encode, token_bytes=pieces.__getitem__)
+    tok = SimpleNamespace(encode=encode, token_bytes=pieces.__getitem__, special_tokens={"<|im_end|>": 99})
     f.launch = Mock(return_value=f.front)
     with (patch.object(ui, "controller", return_value=f.app),
           patch.object(ui, "request_json", side_effect=AssertionError("solo request forbidden")),
@@ -204,3 +206,25 @@ def test_normal_chat_sends_the_saved_context_not_the_previous_solo_context():
         assert payload["options"] == {"num_ctx": 16384, "num_predict": 4096}
         assert math_enabled is False
         f.launch.assert_not_called()
+
+
+def test_flash_effort_reaches_the_real_template_before_mock_split_inference():
+    with fake_app(flash=True) as f:
+        registry = ui.UnifiedThinkingRegistry(lambda:f.local, None, None)
+        info = registry.get(ROUTE)
+        assert [c["id"] for c in info["choices"]] == ["default", "off", "level:low", "level:medium", "level:xhigh"]
+        assert info["split_settings"]["front_layers"] == 36
+        assert info["split_settings"]["rear_layers"] == 12
+        prompts = {}
+        for effort in ("low", "medium", "xhigh"):
+            events = list(f.local.stream(dict(f.payload, think=effort), None))
+            assert events[-1]["done"]
+            assert f.prompt.endswith("<think>\n")
+            assert [f.prompt[a:b] for a,b in f.plain] == ["<|im_end|>"]
+            prompts[effort] = f.prompt
+        assert len(set(prompts.values())) == 3
+        assert "Reasoning effort is set to low." in prompts["low"]
+        assert "Reasoning effort is set to xhigh." in prompts["xhigh"]
+        assert "Reasoning effort is set to" not in prompts["medium"]
+        f.app.native_split = None
+        assert "미설정" in registry.get(ROUTE, refresh=True)["split_settings"]["runtime_note"]

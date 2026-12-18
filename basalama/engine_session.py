@@ -15,6 +15,7 @@ import threading
 import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -179,10 +180,27 @@ def tokenize_chat_prompt(tokenizer, messages, *, think=None, continue_final=None
         args = {"plain": plain} if plain else {}
         return tokenizer.encode(prompt, parse_special=True, **args), in_think
 
+    from .native_thinking import FLASH_EFFORTS
+    if arch == "qwen4exp" and isinstance(think, str) and think in FLASH_EFFORTS:
+        if continue_final:
+            raise ValueError("이어 쓰는 답변의 사고 강도는 바꿀 수 없습니다.")
+        from serve.frontend import literal_tags, mark_think_literals, unmark_think_literals
+        tags = literal_tags(tuple(tokenizer.special_tokens))
+        clean, _, _ = mark_think_literals(messages, None, tags)
+        prompt = _flash_thinking_template().render(clean, reasoning_effort=think, enable_thinking=True)
+        prompt, plain = unmark_think_literals(prompt, tags)
+        return tokenizer.encode(prompt, parse_special=True, plain=plain), prompt.rstrip().endswith("<think>")
+
     prompt = format_chatml_prompt(messages, think=think, continue_final=continue_final,
                                   add_generation_prompt=(continue_final is None), arch=arch)
     return (tokenizer.encode(prompt, parse_special=True),
             prompt.rstrip().endswith("<think>") or continue_final == "reasoning_content")
+
+
+@lru_cache(maxsize=1)
+def _flash_thinking_template():
+    from serve.frontend import ChatTemplate
+    return ChatTemplate.from_file(Path(__file__).resolve().parents[1] / "serve" / "chat_template.jinja")
 
 
 def format_chatml_prompt(

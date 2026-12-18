@@ -298,10 +298,13 @@ class ManagerNativeSplit:
                     raise ValueError("DeepSeek 토크나이저에 EOS가 없습니다.")
             else:
                 endings = ("<turn|>", "<eos>") if arch == "gemma4" else ("<|im_end|>", "<|endoftext|>")
-                plain = []
-                text = format_chatml_prompt(messages, think=think, arch=arch, plain_spans=plain)
-                starts = text.rstrip().endswith("<think>")
-                tokens = tok.encode(text, parse_special=True, plain=plain)
+                if arch == "qwen4exp" and isinstance(think, str):
+                    tokens, starts = tokenize_chat_prompt(tok, messages, think=think, arch=arch)
+                else:
+                    plain = []
+                    text = format_chatml_prompt(messages, think=think, arch=arch, plain_spans=plain)
+                    starts = text.rstrip().endswith("<think>")
+                    tokens = tok.encode(text, parse_special=True, plain=plain)
                 stop = set()
                 for word in endings:
                     eos = tok.encode(word, parse_special=True)

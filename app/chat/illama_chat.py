@@ -1393,6 +1393,15 @@ HTML = r"""
             </div>
           </div>
 
+          <details id="splitRunSettings" class="system-prompt-drawer" hidden open>
+            <summary><span class="system-drawer-title">분산 실행 설정</span></summary>
+            <div class="sampling-drawer-body">
+              <span id="splitLayerStatus"></span>
+              <span id="splitRuntimeStatus" role="status"></span>
+              <span>프리셋 고정: GPU 0 · KV FP16 · 추측 디코딩 끔</span>
+              <span>샘플링: 최고 확률 토큰 선택(Temperature 0) · 나머지 샘플링 조절 미지원</span>
+            </div>
+          </details>
           <details class="system-prompt-drawer sampling-drawer">
             <summary>
               <span class="system-drawer-title">샘플링 설정</span>
@@ -1514,6 +1523,11 @@ function loadThinking(model, preferred = 'default', refresh = false) {
   thinkingModel = model;
   const split = model.startsWith('saved-preset/');
   document.querySelector('.sampling-drawer').hidden = split;
+  const splitPanel = document.getElementById('splitRunSettings');
+  splitPanel.hidden = !split;
+  mathToolsToggle.disabled = split;
+  document.getElementById('splitLayerStatus').textContent = '';
+  document.getElementById('splitRuntimeStatus').textContent = split ? '작업기 설정 확인 중…' : '';
   updatePresetContext(model);
   thinkingPreference = preferred;
   thinkingBounds = null;
@@ -1533,6 +1547,13 @@ function loadThinking(model, preferred = 'default', refresh = false) {
       if (split && Number.isSafeInteger(data.context_limit) && data.context_limit >= 64) {
         presetContextLimits.set(model, data.context_limit);
         updatePresetContext(model);
+      }
+      if (split) {
+        const status = data.split_settings;
+        document.getElementById('splitLayerStatus').textContent = status
+          ? '레이어: 앞단 '+status.front_layers+' · 후단 '+status.rear_layers+' | 상태 조회용 PC '+(status.peer_registered?'등록됨':'미등록')
+          : '저장된 레이어 구성을 확인할 수 없습니다.';
+        document.getElementById('splitRuntimeStatus').textContent = status?.runtime_note || '추론 작업기 설정을 확인할 수 없습니다.';
       }
       if (thinkingBounds) {
         const {min, max, initial} = thinkingBounds;
@@ -1556,6 +1577,7 @@ function loadThinking(model, preferred = 'default', refresh = false) {
     } catch (error) {
       if (revision !== thinkingRevision) return;
       thinkingNote.textContent = '지원 정보를 확인하지 못했습니다. 모델 기본값을 사용합니다.';
+      if (split) document.getElementById('splitRuntimeStatus').textContent = '추론 작업기 설정을 확인할 수 없습니다.';
     }
     window.BoundedSelect?.sync(thinkingSelect);
     if (typeof updateSettingsSummary === "function") updateSettingsSummary();
