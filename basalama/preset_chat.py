@@ -226,8 +226,13 @@ def stream(app, payload, cancel=None):
         options = {}
     if not isinstance(options, dict):
         raise PresetError("분산 채팅 실행 옵션은 JSON 객체여야 합니다.")
-    if options.keys() - {"num_ctx", "num_predict"}:
-        raise PresetError("이 분산 경로는 컨텍스트와 출력 길이만 실행 옵션으로 지원합니다.")
+    allowed_opts = {
+        "num_ctx", "num_predict", "temperature", "top_p", "top_k", "min_p",
+        "repeat_penalty", "presence_penalty", "frequency_penalty",
+        "dry_multiplier", "dry_base", "dry_allowed_length", "seed",
+    }
+    if options.keys() - allowed_opts:
+        raise PresetError("지원하지 않는 분산 채팅 실행 옵션이 포함되어 있습니다.")
     budget = options.get("num_ctx", plan.context)
     if type(budget) is not int or not 64 <= budget <= plan.context:
         raise PresetError(f"컨텍스트는 64~{plan.context} 사이로 지정하세요.")

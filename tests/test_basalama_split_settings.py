@@ -51,7 +51,8 @@ def test_shared_split_settings_reads_saves_and_resets_engram(pair):
     request, app, pid, ident = pair
     view = request()
     assert view["route_model"].endswith(pid)
-    assert view["preset_settings"] == {"distributed": True, "locked_engine": True}
+    assert view["preset_settings"]["distributed"] is True
+    assert view["preset_settings"]["locked_engine"] is False
     assert view["modules"]["mtp_target"]["disabled"]
     target = view["modules"]["engram_targets"][0]
     assert target["pc"] == "local" and target["current"] == "auto"

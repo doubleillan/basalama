@@ -1,5 +1,11 @@
 """Expose saved split settings through the shared chat settings contract."""
-from . import modules, preset_chat, split_engram, split_rank
+from . import modules, preset_chat, split_engram, split_rank, stage_model
+
+_ALLOWED_ENGINE_KEYS = {
+    "kv-cache", "batch", "ubatch", "batch-auto", "prefill-mode", "moe-tier",
+    "threads", "expert-prediction", "mmproj-device", "mmproj-load-mode",
+    "mtp-module", "mmproj-module", "engram-module", "rank-module",
+}
 
 
 def _preset(app, route):
@@ -12,8 +18,15 @@ def _preset(app, route):
 
 def _engram_choices(app, plan):
     model = app.catalog.get(plan.model)
-    return [{"id": row["id"], "label": row["label"]} for row in modules.library(app.catalog).get("engram", [])
-            if row.get("method") == "ple-gguf" and modules.check_engram_compatibility(model, row)[0] == "compatible"]
+    out = []
+    if isinstance(model, dict) and model.get("engram_embedded"):
+        out.append({"id": "embedded", "label": "내장 Engram (본체 포함)"})
+    out.extend(
+        {"id": row["id"], "label": row["label"]}
+        for row in modules.library(app.catalog).get("engram", [])
+        if row.get("method") == "ple-gguf" and modules.check_engram_compatibility(model, row)[0] == "compatible"
+    )
+    return out
 
 
 def _has_front_engram(app, plan):
@@ -47,58 +60,144 @@ def _target(plan, options, current):
                 options=choices, current=current, allow_none=False)
 
 
+def _strip_paths(rows):
+    return [{k: v for k, v in r.items() if k != "path"} for r in rows]
+
+
 def view(app, route):
     preset, plan = _preset(app, route)
+    model = app.catalog.get(plan.model) or {}
     nodes = {n.get("id"): n.get("name") for n in app.cluster.list_nodes() if isinstance(n, dict)}
     last_row = preset["layout_rows"][-1]
     last_pc = "이 PC" if last_row.get("pc") == "local" else (nodes.get(last_row.get("pc")) or "후단")
-    public = {
-        "mtp": [{"id": "none", "label": "분산 미지원"}],
-        "mtp_target": {"pc_name": last_pc, "layer_label": f"{last_row['start']}–{last_row['end'] - 1}층", "disabled": True},
-    }
     local_rows = [r for r in preset["layout_rows"] if r.get("pc") == "local"]
     front = local_rows[0] if local_rows else preset["layout_rows"][0]
+    chosen_engram = (front.get("engram") or [None])[0]
+    chosen_rank = front.get("expert_rank")
+
+    # Build solo-parity module view when catalog has full model info, without leaking raw host paths.
+    if hasattr(app, "local_model_view") and callable(app.local_model_view):
+        solo = app.local_model_view(plan.model)
+        solo_mods = dict(solo.get("modules") or {})
+        public = {
+            "mtp": _strip_paths(solo_mods.get("mtp") or []),
+            "mmproj": _strip_paths(solo_mods.get("mmproj") or []),
+            "engram": _strip_paths(solo_mods.get("engram") or []),
+            "rank": _strip_paths(solo_mods.get("rank") or []),
+            "default_mtp": solo_mods.get("default_mtp", "none"),
+            "default_mmproj": solo_mods.get("default_mmproj", "none"),
+            "default_engram": chosen_engram or solo_mods.get("default_engram", "none"),
+            "default_rank": chosen_rank or solo_mods.get("default_rank", "auto"),
+            "mmproj_devices": solo_mods.get("mmproj_devices", ["cpu", "cuda"]),
+            "default_mmproj_device": solo_mods.get("default_mmproj_device", "cuda"),
+            "mmproj_load_modes": solo_mods.get("mmproj_load_modes", ["sequential", "resident"]),
+            "default_mmproj_load_mode": solo_mods.get("default_mmproj_load_mode", "sequential"),
+            "mtp_target": {"pc_name": last_pc, "layer_label": f"{last_row['start']}–{last_row['end'] - 1}층", "disabled": True},
+        }
+        unified_modules = True
+    else:
+        public = {
+            "mtp": [{"id": "none", "label": "분산 미지원"}],
+            "mtp_target": {"pc_name": last_pc, "layer_label": f"{last_row['start']}–{last_row['end'] - 1}층", "disabled": True},
+        }
+        unified_modules = False
+
     if local_rows and local_rows[0].get("start") == 0 and _has_front_engram(app, plan):
-        chosen = front.get("engram") or []
-        public["engram_targets"] = [_target(plan, _engram_choices(app, plan), chosen[0] if chosen else "auto")]
+        public["engram_targets"] = [_target(plan, _engram_choices(app, plan), chosen_engram or "auto")]
     if local_rows and _has_front_rank(app, plan):
-        public["rank_targets"] = [_target(plan, _rank_choices(app, plan), front.get("expert_rank") or "auto")]
+        public["rank_targets"] = [_target(plan, _rank_choices(app, plan), chosen_rank or "auto")]
+
     kv = getattr(plan, "kv_cache", "fp16")
-    return {"route_model": route, "model": plan.model, "native": True, "kv_v": False, "kv_types": [kv],
-            "settings": {"kv-cache": kv}, "saved": {}, "preset_settings": {"distributed": True, "locked_engine": True},
-            "modules": public}
+    kv_types = (["fp16", "fp8"]
+                if model.get("arch") == "gemma4" and model.get("structure") == "dense" and not model.get("expert_count")
+                else [kv])
+    saved_engine = dict(preset.get("engine_settings") or {})
+    if chosen_engram:
+        saved_engine["engram-module"] = chosen_engram
+    if chosen_rank:
+        saved_engine["rank-module"] = chosen_rank
+    return {
+        "route_model": route,
+        "model": plan.model,
+        "native": True,
+        "kv_v": False,
+        "kv_types": kv_types,
+        "settings": {"kv-cache": kv, **saved_engine},
+        "saved": {"kv-cache": kv, **saved_engine},
+        "preset_settings": {"distributed": True, "locked_engine": False, "unified_modules": unified_modules},
+        "modules": public,
+    }
 
 
 def save(app, route, settings):
     preset, plan = _preset(app, route)
-    if not isinstance(settings, dict) or set(settings) != {"distributed_modules"}:
-        raise ValueError("이 분산 프리셋에서는 지원되는 모듈만 변경할 수 있습니다.")
-    groups = settings["distributed_modules"]
-    if not isinstance(groups, dict) or not groups or not set(groups) <= {"engram", "rank"}:
-        raise ValueError("이 분산 프리셋에서는 지원되는 앞단 모듈만 변경할 수 있습니다.")
+    if not isinstance(settings, dict) or not settings:
+        raise ValueError("이 분산 프리셋에서는 지원되는 설정만 변경할 수 있습니다.")
+    unknown = set(settings) - (_ALLOWED_ENGINE_KEYS | {"distributed_modules"})
+    if unknown:
+        raise ValueError("이 분산 프리셋에서는 지원되는 설정만 변경할 수 있습니다.")
+    model = app.catalog.get(plan.model)
     rows = [dict(row) for row in preset["layout_rows"]]
-    if "engram" in groups:
-        choices = groups["engram"]
-        if (not _has_front_engram(app, plan) or not isinstance(choices, dict) or set(choices) != {"local"}
-                or not isinstance(choices["local"], str)):
-            raise ValueError("앞단 Engram 선택을 확인하십시오.")
-        value = choices["local"]
-        if value == "auto":
-            rows[0].pop("engram", None)
+    local_idx = next((i for i, r in enumerate(rows) if r.get("pc") == "local"), 0)
+    new_kv = preset.get("kv", "fp16")
+    engine_settings = dict(preset.get("engine_settings") or {})
+
+    if "kv-cache" in settings:
+        new_kv = stage_model.validate_kv_cache(model, settings["kv-cache"])
+
+    def _apply_engram(value):
+        if value in ("auto", "none", "", "embedded"):
+            rows[local_idx].pop("engram", None)
         else:
-            split_engram.apply(app.catalog, app.catalog.get(plan.model), value, plan.cut)
-            rows[0]["engram"] = [value]
-    if "rank" in groups:
-        choices = groups["rank"]
-        if (not _has_front_rank(app, plan) or not isinstance(choices, dict) or set(choices) != {"local"}
-                or not isinstance(choices["local"], str)):
-            raise ValueError("앞단 전문가 랭크 선택을 확인하십시오.")
-        value = choices["local"]
-        if value == "auto":
-            rows[0].pop("expert_rank", None)
+            split_engram.apply(app.catalog, model, value, plan.cut)
+            rows[local_idx]["engram"] = [value]
+
+    def _apply_rank(value):
+        if value in ("auto", "none", ""):
+            rows[local_idx].pop("expert_rank", None)
         else:
-            if split_rank.resolve(app.catalog, app.catalog.get(plan.model), value) is None:
+            if split_rank.resolve(app.catalog, model, value) is None:
                 raise ValueError("호환되는 로컬 전문가 랭크를 선택하십시오.")
-            rows[0]["expert_rank"] = value
-    app.presets.save({**preset, "layout_rows": rows})
+            rows[local_idx]["expert_rank"] = value
+
+    if "engram-module" in settings:
+        if not isinstance(settings["engram-module"], str):
+            raise ValueError("앞단 Engram 선택을 확인하십시오.")
+        _apply_engram(settings["engram-module"])
+    if "rank-module" in settings:
+        if not isinstance(settings["rank-module"], str):
+            raise ValueError("앞단 전문가 랭크 선택을 확인하십시오.")
+        _apply_rank(settings["rank-module"])
+
+    if "distributed_modules" in settings:
+        groups = settings["distributed_modules"]
+        if not isinstance(groups, dict) or not groups or not set(groups) <= {"engram", "rank"}:
+            raise ValueError("이 분산 프리셋에서는 지원되는 앞단 모듈만 변경할 수 있습니다.")
+        if "engram" in groups:
+            choices = groups["engram"]
+            if (not _has_front_engram(app, plan) or not isinstance(choices, dict) or set(choices) != {"local"}
+                    or not isinstance(choices["local"], str)):
+                raise ValueError("앞단 Engram 선택을 확인하십시오.")
+            _apply_engram(choices["local"])
+        if "rank" in groups:
+            choices = groups["rank"]
+            if (not _has_front_rank(app, plan) or not isinstance(choices, dict) or set(choices) != {"local"}
+                    or not isinstance(choices["local"], str)):
+                raise ValueError("앞단 전문가 랭크 선택을 확인하십시오.")
+            _apply_rank(choices["local"])
+
+    for key in _ALLOWED_ENGINE_KEYS - {"kv-cache", "engram-module", "rank-module"}:
+        if key in settings:
+            val = settings[key]
+            if val in (None, ""):
+                engine_settings.pop(key, None)
+            else:
+                engine_settings[key] = val
+
+    updated = {**preset, "kv": new_kv, "layout_rows": rows}
+    if engine_settings:
+        updated["engine_settings"] = engine_settings
+    else:
+        updated.pop("engine_settings", None)
+    app.presets.save(updated)
     return {"reload": False, "reload_pending": False}

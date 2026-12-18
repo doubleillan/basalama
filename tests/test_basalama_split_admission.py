@@ -105,7 +105,7 @@ def test_close_failure_without_another_error_must_not_report_success():
     ({"messages": [{"role": "user", "content": " "}]}, "비어 있지 않은"),
     ({"messages": [{"role": "user", "content": "hello", "thinking": []}]}, "텍스트 대화"),
     ({"options": ["bad"]}, "JSON 객체"),
-    ({"options": {"temperature": 0.8}}, "출력 길이만"),
+    ({"options": {"unknown_opt": 1}}, "지원하지 않는"),
     ({"tools": [{"type": "function"}]}, "도구 호출"),
     ({"response_format": {"type": "json_object"}}, "일반 텍스트"),
     ({"continue_final_message": "content"}, "이어쓰기"),

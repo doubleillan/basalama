@@ -204,7 +204,7 @@ def test_normal_chat_sends_the_saved_context_not_the_previous_solo_context():
             }, job)
         payload, _, math_enabled = stream_call.call_args.args
         assert payload["model"] == ROUTE and payload["think"] is False
-        assert payload["options"] == {"num_ctx": 12288, "num_predict": 4096}
+        assert payload["options"] == {"num_ctx": 12288, "num_predict": 4096, "temperature": 1.0}
         assert math_enabled is False
         f.launch.assert_not_called()
 

@@ -1514,9 +1514,9 @@ function loadThinking(model, preferred = 'default', refresh = false) {
   thinkingModel = model;
   const split = model.startsWith('saved-preset/');
   for (const field of document.querySelectorAll('.sampling-drawer input, .sampling-drawer button')) {
-    field.disabled = split;
+    field.disabled = false;
   }
-  mathToolsToggle.disabled = split;
+  mathToolsToggle.disabled = false;
   updatePresetContext(model);
   if (split && presetContextLimits.has(model)) normalizeContextInputs();
   thinkingPreference = preferred;
@@ -1847,10 +1847,6 @@ function applySamplingSettings(settings) {
 }
 
 function updateSamplingPreview() {
-  if (modelSelect.value.startsWith('saved-preset/')) {
-    document.getElementById('samplingPreview').textContent = 'Temperature 0';
-    return;
-  }
   const el = document.getElementById("samplingPreview");
   if (!el) return;
   const active = getSamplingSettings();
@@ -2924,8 +2920,8 @@ function renderRunSettings(view) {
     for (const o of mt.options) if (mtLabels[o.value]) o.textContent = mtLabels[o.value];
     coreSec.grid.append(row('가중치 관리 방식', mt));
   }
-  if (!view.preset_settings?.distributed) coreSec.grid.append(numberControl('threads','CPU 스레드',1,view.dspark?1024:256));
-  if (view.expert_prediction && !view.preset_settings?.distributed)
+  coreSec.grid.append(numberControl('threads','CPU 스레드',1,view.dspark?1024:256));
+  if (view.expert_prediction)
     coreSec.grid.append(row("전문가 예측 (RAM 캐시 · 실험)", onOff("expert-prediction", own["expert-prediction"], "기본값 (끄기)")));
   if (view.preset_settings?.locked_engine) {
     for (const control of coreSec.grid.querySelectorAll('[data-k]')) control.disabled = true;
@@ -2944,7 +2940,7 @@ function renderRunSettings(view) {
     parts.push(specSec.sec);
   }
 
-  if (!view.preset_settings?.distributed) {
+  if (!view.preset_settings?.distributed || view.preset_settings?.unified_modules) {
     const modSec = makeSection("보조 모듈 · 비전 · 전문가 랭크", true);
     for (const [kind,label] of [['mtp','MTP 모듈'],['mmproj','이미지 모듈'],['engram','Engram 모듈'],['rank','전문가 랭크']]) {
       if(!Array.isArray(view.modules?.[kind]))continue;
@@ -3023,7 +3019,7 @@ function renderRunSettings(view) {
   window.__markRunSettingsDirty = (msg) => setDirty(msg);
   const save = async () => {
     const settings = {...own};
-    if(view.preset_settings?.distributed){for(const kind of ['mtp','mmproj','engram','rank'])delete settings[kind+'-module'];delete settings['stage-settings'];}
+    if(view.preset_settings?.distributed && !view.preset_settings?.unified_modules){for(const kind of ['mtp','mmproj','engram','rank'])delete settings[kind+'-module'];delete settings['stage-settings'];}
     for (const el of runSettingsBox.querySelectorAll("[data-k]")) {
       if (el.disabled) continue;
       if(el.dataset.scope){const field=el.dataset.scope,id=el.dataset.group;settings[field]=JSON.parse(JSON.stringify(settings[field]||{}));const value=settings[field][id]||{};if(el.value==='')delete value[el.dataset.k];else value[el.dataset.k]=Number(el.value);if(Object.keys(value).length)settings[field][id]=value;else delete settings[field][id];if(!Object.keys(settings[field]).length)delete settings[field];continue;}
@@ -3427,7 +3423,7 @@ async function generateAssistantFromCurrentHistory(extra = {}) {
     const body = {
       chat_id:chatId, request_id:requestId, background:true, stream:true, model, tps_limit:window.savedDecodeLimit(),
       messages:compactMessagesForOllama(), thinking_selection:thinkingPreference,
-      web_search:webSearchToggle.checked, math_tools:!model.startsWith('saved-preset/') && mathToolsToggle.checked, input_ctx:getInputCtx(),
+      web_search:webSearchToggle.checked, math_tools:mathToolsToggle.checked, input_ctx:getInputCtx(),
       output_ctx:outputCtx, num_predict:outputCtx, num_ctx:getNumCtx(),
       system_prompt:systemPromptInput.value || '', hidden_continue:!!extra.hidden_continue,
       append_to_index:extra.append_to_index, sampling:getSamplingSettings(), settings:currentSettings()
@@ -4735,7 +4731,7 @@ def execute_chat_generation(data, job):
     raw_sampling = data.get("sampling")
     if not isinstance(raw_sampling, dict) and isinstance(data.get("settings"), dict):
         raw_sampling = data["settings"].get("sampling")
-    if isinstance(raw_sampling, dict) and not split_chat:
+    if (isinstance(raw_sampling, dict)):
         sampling_specs = (
             ("temperature", float, 0.0, 2.0),
             ("top_p", float, 0.0, 1.0),
