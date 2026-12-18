@@ -46,7 +46,14 @@ def rear_config(path: Path, key: str):
     if not isinstance(row, dict) or "front_host" not in row:
         raise ValueError("A rear worker requires an allowed front IPv4 address")
     row = dict(row)
-    allowed = private_host(row.pop("front_host"))
+    raw_front = row.pop("front_host")
+    if isinstance(raw_front, str) and "," in raw_front:
+        parts = [p.strip() for p in raw_front.split(",") if p.strip()]
+        if not parts:
+            raise ValueError("A rear worker requires an allowed front IPv4 address")
+        allowed = tuple(private_host(p) for p in parts)
+    else:
+        allowed = private_host(raw_front)
     preload = row.pop("load_model_on_start", False)
     allow_prepare = row.pop("allow_prepare", False)
     if type(preload) is not bool or type(allow_prepare) is not bool:
@@ -54,7 +61,8 @@ def rear_config(path: Path, key: str):
     settings = NativeSplitSettings.parse(row, key)
     if preload and not settings.model:
         raise ValueError("An explicitly configured local model is required")
-    if settings.host == allowed:
+    allowed_set = set(allowed) if isinstance(allowed, tuple) else {allowed}
+    if settings.host in allowed_set:
         raise ValueError("The allowed front must be a different PC")
     return settings, allowed, preload, allow_prepare
 
@@ -100,7 +108,7 @@ class ManagedWorker:
 
     @staticmethod
     def _topology(s):
-        return None if s is None or not s.model else (s.model, s.cut, s.context, s.kv_cache)
+        return None if s is None or not s.model else (s.model, s.cut, s.context, s.kv_cache, s.segments)
 
     def _adapter_owned(self, adapter):
         if adapter is None or getattr(adapter, "owner", None) is None:
@@ -124,18 +132,38 @@ class ManagedWorker:
                     "model or topology mismatch")
             target = s
         else:
-            require(request.keys() in ({"op", "model", "cut", "context"}, {"op", "model", "cut", "context", "kv_cache"}),
+            allowed_keys = {"op", "model", "cut", "context", "kv_cache", "segments"}
+            require({"op", "model", "context"} <= request.keys() <= allowed_keys,
                     "model or topology mismatch")
             model = request["model"]
-            cut = request["cut"]
             context = request["context"]
             kv = request.get("kv_cache", "fp16")
+            raw_segs = request.get("segments")
+            segments = None
+            if raw_segs is not None:
+                require(isinstance(raw_segs, list) and 1 <= len(raw_segs) <= 64, "model or topology mismatch")
+                parsed = []
+                prev = 0
+                for item in raw_segs:
+                    require(isinstance(item, list) and len(item) == 2
+                            and type(item[0]) is int and type(item[1]) is int
+                            and prev <= item[0] < item[1] <= 1024 and item[0] != 1,
+                            "model or topology mismatch")
+                    parsed.append((item[0], item[1]))
+                    prev = item[1]
+                segments = tuple(parsed)
+                cut = request.get("cut", segments[0][0] if segments[0][0] >= 2 else segments[0][1])
+                require(type(cut) is int and 2 <= cut <= 1023, "model or topology mismatch")
+            else:
+                require("cut" in request, "model or topology mismatch")
+                cut = request["cut"]
+                require(type(cut) is int and 2 <= cut <= 1023, "model or topology mismatch")
             require(isinstance(model, str) and bool(model.strip()) and len(model) <= 256
-                    and type(cut) is int and 2 <= cut <= 1023
                     and type(context) is int and 64 <= context <= 131072
                     and kv in ("fp16", "fp8"),
                     "model or topology mismatch")
-            target = replace(s, model=model, cut=cut, context=context, kv_cache=stage_model.parse_kv_cache(kv))
+            target = replace(s, model=model, cut=cut, context=context,
+                             kv_cache=stage_model.parse_kv_cache(kv), segments=segments)
         switched = self._schedule(target)
         if switched == "worker_busy":
             return {"status": "worker_busy"}

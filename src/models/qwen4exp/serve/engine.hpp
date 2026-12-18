@@ -283,8 +283,14 @@ private:
     // Opt-in, single-sequence cross-process execution. No local fast-path dispatch uses these.
     int network_stage_ = 0;
     int network_cut_ = 0;
-    float* network_hand_host_ = nullptr;
+    std::vector<std::pair<int64_t, int64_t>> network_segments_{};
+    std::vector<std::unique_ptr<basalt::core::Verifier>> network_extra_vers_{};
+    float* network_hand_in_host_ = nullptr;
+    float* network_hand_out_host_ = nullptr;
     size_t network_hand_bytes_ = 0;
+    basalt::core::Verifier& network_ver(size_t seg_idx) {
+        return seg_idx == 0 ? ver : *network_extra_vers_[seg_idx - 1];
+    }
     bool init_network_stage();
     int network_stage_loop();
     float* hb_host{};

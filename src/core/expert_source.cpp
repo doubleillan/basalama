@@ -93,7 +93,8 @@ bool make_cache_complement_plan(
     };
     if (!mark_pairs(primary_gpu_pairs, 1, "primary GPU") ||
         !mark_pairs(additional_gpu_pairs, 2, "additional GPU")) return false;
-    for (int64_t layer = layers.begin; layer < layers.upper(n_layers); ++layer) {
+    for (int64_t layer = 0; layer < n_layers; ++layer) {
+        if (!layers.contains(layer, n_layers)) continue;
         if (layer_blob_bytes[(size_t) layer] == 0) {
             err = "FileExpertSource: cache complement layer has zero-sized expert blobs";
             return false;
@@ -101,7 +102,8 @@ bool make_cache_complement_plan(
     }
 
     offsets.assign(count, kNoCacheComplement);
-    for (int64_t layer = layers.begin; layer < layers.upper(n_layers); ++layer) {
+    for (int64_t layer = 0; layer < n_layers; ++layer) {
+        if (!layers.contains(layer, n_layers)) continue;
         const uint64_t blob_bytes = layer_blob_bytes[(size_t) layer];
         for (int64_t expert = 0; expert < n_expert; ++expert) {
             const size_t index = (size_t) layer * (size_t) n_expert + (size_t) expert;
@@ -724,7 +726,8 @@ bool FileExpertSource::plan_cache_complement(
     std::vector<uint8_t> on_gpu((size_t) n_layers_ * (size_t) n_expert_, 0);   // held by the cache (counted when filled)
     primary_gpu_pairs.reserve((size_t) cache.resident());
     pair_slot.reserve((size_t) cache.resident());
-    for (int64_t layer = layers.begin; layer < layers.upper(n_layers_); ++layer) {
+    for (int64_t layer = 0; layer < n_layers_; ++layer) {
+        if (!layers.contains(layer, n_layers_)) continue;
         for (int64_t expert = 0; expert < n_expert_; ++expert) {
             const int32_t slot = cache.slot_of(layer, expert);
             if (slot == kNotResident) continue;
@@ -791,7 +794,8 @@ bool FileExpertSource::plan_cache_complement(
     uint64_t spare_bytes = 0;
     if (spares_want_ > 0) {
         const int64_t layer_count = layers.count(n_layers_);
-        for (int64_t layer = layers.begin; layer < layers.upper(n_layers_); ++layer) {
+        for (int64_t layer = 0; layer < n_layers_; ++layer) {
+            if (!layers.contains(layer, n_layers_)) continue;
             const uint64_t b = layer_blob_bytes_[(size_t) layer];
             if (b == 0) continue;
             auto it = std::find_if(spare_sizes.begin(), spare_sizes.end(), [&](const auto& x) { return x.first == b; });
@@ -969,7 +973,8 @@ bool FileExpertSource::plan_cache_complement(
     }
 
     const double alloc_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - pin_t0).count();
-    for (int64_t layer = layers.begin; layer < layers.upper(n_layers_); ++layer)
+    for (int64_t layer = 0; layer < n_layers_; ++layer) {
+        if (!layers.contains(layer, n_layers_)) continue;
         for (int64_t expert = 0; expert < n_expert_; ++expert) {
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
             if (offsets[index] == kNoComplement) continue;
@@ -981,6 +986,7 @@ bool FileExpertSource::plan_cache_complement(
                 return false;
             }
         }
+    }
     std::vector<uint64_t> bounds;   // where a registration the driver refuses whole may be cut: blob starts
     if (register_arena && !allocation.allocation_pinned()) {
         std::vector<uint64_t> starts;
@@ -996,7 +1002,8 @@ bool FileExpertSource::plan_cache_complement(
     // not placed at all.
     const int load_file = (bytes == 0 || gguf_) ? -1 : (fd_ >= 0 ? load_plan.file_fd(fd_) : load_plan.file(path_));   // the path when the descriptor did not open
     uint64_t read_bytes = 0;
-    for (int64_t layer = layers.begin; layer < layers.upper(n_layers_); ++layer)
+    for (int64_t layer = 0; layer < n_layers_; ++layer) {
+        if (!layers.contains(layer, n_layers_)) continue;
         for (int64_t expert = 0; expert < n_expert_; ++expert) {
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
             if (offsets[index] == kNoComplement) continue;
@@ -1019,6 +1026,7 @@ bool FileExpertSource::plan_cache_complement(
             read_bytes += it.bytes;
             load_plan.add(it);
         }
+    }
     pending_complement_ = PendingComplement{0, false, note, pin, pin_t0, alloc_s, read_bytes, lend, n_slots,
                                             lend_from_slot, additional_gpu_pairs.size(), arena != nullptr && pin,
                                             register_arena, std::move(bounds)};

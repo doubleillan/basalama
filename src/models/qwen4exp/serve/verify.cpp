@@ -176,6 +176,16 @@ int Engine::init_verify() {
         basalt::log::error("basalt serve", "%s", err.c_str());
         return 1;
     }
+    for (size_t seg = 1; seg < network_segments_.size(); ++seg) {
+        auto& extra = network_ver(seg);
+        extra.set_route_tail_skip(o.route.tail_skip);
+        extra.set_route_prior(o.route.prior);
+        extra.set_cpu_warm(drive.d.pool, drive.d.src);
+        if (!extra.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o), err)) {
+            basalt::log::error("basalt serve", "network segment %zu: %s", seg, err.c_str());
+            return 1;
+        }
+    }
     if (df_on && ver.max_t() > dflash2.tap_rows(0)) {
         basalt::log::error("basalt serve", "dflash2: windows of %d rows, the drafter's taps hold %d", ver.max_t(),
                            dflash2.tap_rows(0));

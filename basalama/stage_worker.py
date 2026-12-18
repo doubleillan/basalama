@@ -17,12 +17,35 @@ from . import stage_model
 @contextmanager
 def prepare(config, settings, catalog):
     """Own the local engine and its reference for the lifetime of one adapter."""
+    segments = getattr(settings, "segments", None)
     model, layers, identity, spec = ManagerNativeSplit(None, settings)._model(catalog, rear=True)
     engine = config.default_engine_exe
     if not engine or not engine.is_file():
         raise ValueError("Missing local engine")
     with ExitStack() as resources:
         cache = config.cache_dir / "native-worker"
+        if segments:
+            if model["arch"] != "qwen4exp":
+                raise ValueError("다수 구간 분산 실행은 현재 qwen4exp 모델만 지원합니다.")
+            needs_engram = segments[0][0] == 0
+            if needs_engram:
+                from .engine_session import BasalamaEngineSession
+                from .modules import apply as apply_modules
+                engram_id = BasalamaEngineSession(config, catalog).pick_default_engram(model, catalog=catalog)
+                applied = apply_modules(catalog, model, {"engram-module": engram_id}, allow_unchecked=False)
+                engram = applied.get("engram_path")
+                if not engram:
+                    raise ValueError("첫 구간 작업기에 사용할 호환 Engram 모듈이 없습니다.")
+                ref = open_model_reference(applied, engram, cache)
+            else:
+                ref = open_model_reference(model, None, cache, rear_stage_cut=segments[0][0])
+            manifest = resources.enter_context(ref).manifest_path
+            command = stage_model.command(engine, manifest, settings, True, 128, legacy=True, segments=segments)
+            stage_engine_options(command, model, settings, layers, cache, legacy=True, rear=not needs_engram)
+            native = NativeStage(command, 3, timeout=900)
+            resources.callback(native.close)
+            yield StageWorker(native, identity, layers, segments[0][0], segments=segments)
+            return
         if model["arch"] == "deepseek41":
             manifest = resources.enter_context(stage_model.deepseek_manifest(model, cache, True, spec=spec))
         else:

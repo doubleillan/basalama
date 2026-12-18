@@ -73,7 +73,7 @@ def exact_int(value, low, high):
 
 class NativeStage:
     def __init__(self, command, stage, timeout=120):
-        require(stage in (1, 2), "invalid stage")
+        require(stage in (1, 2, 3), "invalid stage")
         self.stage = stage
         self.timeout = timeout
         self.broken = False
@@ -86,13 +86,32 @@ class NativeStage:
         try:
             with phase("STAGE_READY"):
                 fields = self._expect("STAGE_READY").split()
-                require(len(fields) == 6 and fields[1] == "1", "native protocol mismatch")
-                try:
-                    lo, hi, width, context = map(int, fields[2:])
-                except ValueError:
-                    raise StageError("invalid native shape") from None
-                require(0 <= lo < hi and 0 < width <= MAX_ROW and context > 0, "invalid native shape")
-                self.shape = dict(lo=lo, hi=hi, width=width, context=context)
+                if len(fields) == 6 and fields[1] == "1":
+                    try:
+                        lo, hi, width, context = map(int, fields[2:])
+                    except ValueError:
+                        raise StageError("invalid native shape") from None
+                    require(0 <= lo < hi and 0 < width <= MAX_ROW and context > 0, "invalid native shape")
+                    self.segments = [(lo, hi)]
+                    self.shape = dict(lo=lo, hi=hi, width=width, context=context)
+                elif len(fields) == 5 and fields[1] == "2":
+                    try:
+                        segs = []
+                        prev = 0
+                        for item in fields[2].split(","):
+                            a, b = map(int, item.split(":"))
+                            require(prev <= a < b, "invalid native shape")
+                            segs.append((a, b))
+                            prev = b
+                        width, context = int(fields[3]), int(fields[4])
+                    except ValueError:
+                        raise StageError("invalid native shape") from None
+                    require(bool(segs) and 0 < width <= MAX_ROW and context > 0, "invalid native shape")
+                    self.segments = segs
+                    self.shape = dict(lo=segs[0][0], hi=segs[-1][1], width=width, context=context,
+                                      segments=[[a, b] for a, b in segs])
+                else:
+                    raise StageError("native protocol mismatch")
         except BaseException:
             self.close()
             raise
@@ -155,6 +174,21 @@ class NativeStage:
             fields = self._call(f"STEP {pos} {token} {hidden}", kind).split()
             require(len(fields) == 3 and int(fields[1]) == pos, "native position mismatch")
             if self.stage == 1:
+                return valid_hidden(fields[2], self.shape["width"])
+            return exact_int(int(fields[2]), 0, MAX_TOKEN)
+        except (ValueError, StageError):
+            self.broken = True
+            raise
+
+    def step_segment(self, seg_idx, pos, token, hidden="-", *, emits_token=False):
+        require(0 <= seg_idx < len(self.segments), "invalid native segment")
+        kind = "STAGE_TOKEN" if emits_token else "STAGE_HAND"
+        cmd = (f"STEP {pos} {token} {hidden}" if len(self.segments) == 1 and seg_idx == 0
+               else f"STEP_SEG {seg_idx} {pos} {token} {hidden}")
+        try:
+            fields = self._call(cmd, kind).split()
+            require(len(fields) == 3 and int(fields[1]) == pos, "native position mismatch")
+            if not emits_token:
                 return valid_hidden(fields[2], self.shape["width"])
             return exact_int(int(fields[2]), 0, MAX_TOKEN)
         except (ValueError, StageError):
@@ -232,11 +266,27 @@ def signed_read(sock, key, nonce, tag, timeout):
 
 
 class StageWorker:
-    def __init__(self, native, model, layers, cut, *, lease_seconds=None, clock=time.monotonic):
+    def __init__(self, native, model, layers, cut, *, segments=None, lease_seconds=None, clock=time.monotonic):
         self.native = native
-        self.identity = {"protocol": 1, "model": model, "layers": layers, "cut": cut, **native.shape}
-        require(0 < cut < layers and native.stage == 2 and
-                native.shape["lo"] == cut and native.shape["hi"] == layers, "wrong worker range")
+        self.layers = layers
+        if segments is None:
+            self.segments = [(cut, layers)]
+            self.identity = {"protocol": 1, "model": model, "layers": layers, "cut": cut, **native.shape}
+            require(0 < cut < layers and native.stage == 2 and
+                    native.shape["lo"] == cut and native.shape["hi"] == layers, "wrong worker range")
+        else:
+            segs = [(int(lo), int(hi)) for lo, hi in segments]
+            require(bool(segs) and native.stage in (1, 2, 3), "wrong worker range")
+            prev = 0
+            for lo, hi in segs:
+                require(prev <= lo < hi <= layers, "wrong worker range")
+                prev = hi
+            native_segs = getattr(native, "segments", [(native.shape["lo"], native.shape["hi"])])
+            require(list(native_segs) == segs, "wrong worker range")
+            self.segments = segs
+            self.identity = {"protocol": 2, "model": model, "layers": layers,
+                             "segments": [[lo, hi] for lo, hi in segs],
+                             "width": native.shape["width"], "context": native.shape["context"]}
         if lease_seconds is None:
             # Leave room for a peer doing its own bounded pipe write/read and
             # retrying the transport between two rear-stage operations.
@@ -252,6 +302,7 @@ class StageWorker:
         self.last_id = -1
         self.last_request = self.last_response = None
         self.pos = 0
+        self.seg_pos = [0] * len(self.segments)
         self.poisoned = False
         self.recovery_failed = False
 
@@ -275,6 +326,7 @@ class StageWorker:
             self.poisoned = self.recovery_failed = True
             return False
         self.pos = 0
+        self.seg_pos = [0] * len(self.segments)
         self.poisoned = False
         return True
 
@@ -302,6 +354,17 @@ class StageWorker:
             pos = exact_int(req["pos"], 0, self.identity["context"] - 1)
             token = exact_int(req["token"], 0, MAX_TOKEN)
             hidden = valid_hidden(req["hidden"], self.identity["width"])
+        elif op == "step_seg":
+            require(req.keys() == common | {"id", "seg", "pos", "token", "hidden"}, "invalid step_seg request")
+            seg = exact_int(req["seg"], 0, len(self.segments) - 1)
+            pos = exact_int(req["pos"], 0, self.identity["context"] - 1)
+            token = exact_int(req["token"], 0, MAX_TOKEN)
+            seg_lo, seg_hi = self.segments[seg]
+            if seg_lo == 0:
+                require(req["hidden"] == "-", "invalid hidden-state encoding")
+                hidden = "-"
+            else:
+                hidden = valid_hidden(req["hidden"], self.identity["width"])
         else:
             require(op in ("reset", "release"), "unknown operation")
             require(req.keys() == common | {"id"}, "invalid reset or release request")
@@ -341,6 +404,7 @@ class StageWorker:
                 require(not self.poisoned, "worker requires restart")
                 self.owner = sid
                 self.pos = 0
+                self.seg_pos = [0] * len(self.segments)
                 response = {"opened": True}
             else:
                 require(sid == self.owner, "session does not own worker")
@@ -359,6 +423,24 @@ class StageWorker:
                         response = {"error": "native step failed; reset or restart required", "consumed": True}
                     else:
                         self.pos += 1
+                        self.seg_pos[0] = self.pos
+                elif op == "step_seg":
+                    require(not self.poisoned, "worker stage poisoned, reset required")
+                    require(pos == self.seg_pos[seg], "wrong token position")
+                    emits_token = (seg_hi == self.layers)
+                    try:
+                        out = self.native.step_segment(seg, pos, token, hidden, emits_token=emits_token)
+                        if emits_token:
+                            response = {"token": exact_int(out, 0, MAX_TOKEN)}
+                        else:
+                            response = {"hidden": valid_hidden(out, self.identity["width"])}
+                    except (StageError, ValueError):
+                        self.poisoned = True
+                        response = {"error": "native step failed; reset or restart required", "consumed": True}
+                    else:
+                        self.seg_pos[seg] += 1
+                        if seg == 0:
+                            self.pos = self.seg_pos[0]
                 elif op in ("reset", "release"):
                     if not self._reset_native():
                         response = {"error": "worker reset failed; worker restart required", "consumed": True}
@@ -466,7 +548,11 @@ class WorkerServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
 
     def verify_request(self, request, client_address):
-        return self.allowed_host is None or client_address[0] == self.allowed_host
+        if self.allowed_host is None:
+            return True
+        if isinstance(self.allowed_host, (set, frozenset, tuple, list)):
+            return client_address[0] in self.allowed_host
+        return client_address[0] == self.allowed_host
 
     def __init__(self, address, worker, key, timeout=130, *, allowed_host=None):
         require(bool(key) or ipaddress.ip_address(address[0]).is_loopback,
@@ -566,6 +652,167 @@ def validate_peer_description(row, *, model, layers, cut, context, width=None):
     peer_width = row["width"]
     require(type(peer_width) is int and 1 <= peer_width <= MAX_ROW and (width is None or peer_width == width),
             "model or topology mismatch")
+
+
+def validate_peer_segments(row, *, model, layers, segments, context, width=None):
+    """Check a v2 multi-segment (or arbitrary-range) worker description."""
+    expected_segs = [[int(lo), int(hi)] for lo, hi in segments]
+    expected = dict(protocol=2, model=model, layers=layers, segments=expected_segs, context=context)
+    require(type(row) is dict and row.keys() == expected.keys() | {"width"}
+            and all(type(row[k]) is type(v) and row[k] == v for k, v in expected.items()),
+            "model or topology mismatch")
+    peer_width = row["width"]
+    require(type(peer_width) is int and 1 <= peer_width <= MAX_ROW and (width is None or peer_width == width),
+            "model or topology mismatch")
+
+
+class PipelinePeer:
+    """Session-owning client for one remote PC in an N-PC / multi-segment pipeline."""
+    def __init__(self, peer, model, layers, segments, context, width=None):
+        self.peer = peer
+        self.segments = [(int(lo), int(hi)) for lo, hi in segments]
+        expected = peer.call({"op": "describe"})
+        validate_peer_segments(expected, model=model, layers=layers, segments=self.segments,
+                               context=context, width=width)
+        self.width = expected["width"]
+        self.context = expected["context"]
+        self.session = secrets.token_hex(16)
+        self.sequence = 0
+        self.pending = None
+        self.closed = False
+        try:
+            reply = self._op("open", identity=expected)
+            require(reply.keys() == {"opened"} and reply["opened"] is True, "invalid worker open reply")
+        except BaseException:
+            try:
+                self._sync()
+                if self.sequence:
+                    self._op("release")
+            except (StageError, ValueError, OSError):
+                pass
+            raise
+
+    def _op(self, op, **data):
+        require(self.pending is None, "previous worker request unresolved")
+        self.pending = dict(op=op, session=self.session, id=self.sequence, **data)
+        return self._sync()
+
+    def _sync(self):
+        if self.pending is None:
+            return None
+        request = self.pending
+        value = self.peer.call(request)
+        require(type(value) is dict, "invalid worker reply")
+        if "error" not in value or value.get("consumed") is True:
+            self.sequence = request["id"] + 1
+        self.pending = None
+        if "error" in value:
+            raise StageError(value["error"])
+        return value
+
+    def step_segment(self, seg_idx, pos, token, hidden="-", *, emits_token=False):
+        require(not self.closed, "session closed")
+        value = self._op("step_seg", seg=seg_idx, pos=pos, token=token, hidden=hidden)
+        if emits_token:
+            require(value.keys() == {"token"}, "invalid worker step reply")
+            return exact_int(value["token"], 0, MAX_TOKEN)
+        require(value.keys() == {"hidden"}, "invalid worker step reply")
+        return valid_hidden(value["hidden"], self.width)
+
+    def reset(self, release=False):
+        if self.closed:
+            return
+        target = "release" if release else "reset"
+        recovered = None
+        if self.pending:
+            pending_op = self.pending["op"]
+            try:
+                reply = self._sync()
+            except StageError:
+                if self.pending or pending_op in ("reset", "release"):
+                    raise
+            else:
+                if pending_op == target or pending_op == "release":
+                    recovered = pending_op, reply
+        ack_op, reply = recovered if recovered is not None else (target, self._op(target))
+        require(reply.keys() == {"reset"} and reply["reset"] is True, "invalid worker reset reply")
+        self.closed = ack_op == "release"
+
+
+class PipelineCoordinator:
+    """Multi-PC / multi-segment pipeline supporting arbitrary order and grouped same-PC segments (e.g. 1-2-3-1, 1-2-1-3)."""
+    def __init__(self, steps, layers, context, width):
+        require(bool(steps) and layers > 0 and context > 0 and 0 < width <= MAX_ROW, "invalid pipeline")
+        cursor = 0
+        for _ep, _seg, lo, hi in steps:
+            require(lo == cursor and lo < hi <= layers, "pipeline segments must cover [0, layers) contiguously")
+            cursor = hi
+        require(cursor == layers, "pipeline segments must cover [0, layers) contiguously")
+        self.steps = list(steps)
+        self.layers = layers
+        self.context = context
+        self.width = width
+        self.pos = 0
+        self.poisoned = False
+        self.closed = False
+        self._unique_endpoints = []
+        seen = set()
+        for ep, *_ in self.steps:
+            if id(ep) not in seen:
+                seen.add(id(ep))
+                self._unique_endpoints.append(ep)
+
+    def step(self, token):
+        require(not self.closed and not self.poisoned, "session closed or poisoned")
+        exact_int(self.pos, 0, self.context - 1)
+        exact_int(token, 0, MAX_TOKEN)
+        hidden = "-"
+        try:
+            for ep, seg_idx, lo, hi in self.steps:
+                emits_token = (hi == self.layers)
+                out = ep.step_segment(seg_idx, self.pos, token, hidden, emits_token=emits_token)
+                if emits_token:
+                    result = exact_int(out, 0, MAX_TOKEN)
+                else:
+                    hidden = valid_hidden(out, self.width)
+        except BaseException:
+            self.poisoned = True
+            raise
+        self.pos += 1
+        return result
+
+    def reset(self, release=False):
+        require(not self.closed, "session already closed")
+        self.poisoned = True
+        errors = []
+        for ep in self._unique_endpoints:
+            try:
+                if isinstance(ep, PipelinePeer):
+                    ep.reset(release=release)
+                else:
+                    ep.reset()
+            except (ValueError, StageError, OSError) as exc:
+                errors.append(str(exc))
+        if release:
+            self.closed = True
+        require(not errors, "; ".join(errors))
+        self.pos = 0
+        self.poisoned = False
+
+    def generate(self, prompt, count, stop=(), *, check_cancel=None):
+        require(bool(prompt) and self.pos == 0, "reset required before new prompt")
+        exact_int(count, 1, self.context - len(prompt) + 1)
+        for token in prompt:
+            if check_cancel:
+                check_cancel()
+            predicted = self.step(token)
+        for index in range(count):
+            yield predicted
+            if predicted in stop or index + 1 == count:
+                break
+            if check_cancel:
+                check_cancel()
+            predicted = self.step(predicted)
 
 
 class Coordinator:

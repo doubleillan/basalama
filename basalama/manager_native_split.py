@@ -16,7 +16,8 @@ from pathlib import Path
 from .engine_session import _load_basalt_tokenizer, format_chatml_prompt, native_stop_ids, tokenize_chat_prompt
 from .modules import apply as apply_modules, basalt_expert_profile
 from . import split_engram, split_rank
-from .native_stage import Coordinator, NativeStage, Peer, StageError, validate_peer_description
+from .native_stage import (Coordinator, NativeStage, Peer, PipelineCoordinator, PipelinePeer,
+                           StageError, validate_peer_description, validate_peer_segments)
 from .reference_loader import open_model_reference
 from .runner import default_expert_profile
 
@@ -55,6 +56,7 @@ class NativeSplitSettings:
     expert_profile: Path | None = None
     allow_prepare: bool = False
     kv_cache: str = "fp16"
+    segments: tuple[tuple[int, int], ...] | None = None
 
     @classmethod
     def from_file(cls, path: Path) -> NativeSplitSettings:
@@ -337,6 +339,178 @@ class ManagerNativeSplit:
             if reason or content or tail_reason or tail_content:
                 yield {"content": content + tail_content, "thinking": reason + tail_reason}
         # A terminal event also confirms RESET/release and child cleanup.
+        prompt_ns = max(0, (t_first if t_first is not None else t_end) - t_start)
+        eval_ns = max(0, t_end - t_first) if t_first is not None else 0
+        yield {"done": True, "prompt_eval_count": len(tokens), "eval_count": generated,
+               "prompt_eval_duration": prompt_ns, "eval_duration": eval_ns,
+               "done_reason": "length" if generated == count else "stop"}
+
+    def _prepare_segment_peer(self, peer, model, segments, context, kv_cache, *, cancel=None):
+        request = dict(op="prepare", model=model, context=context,
+                       segments=[[int(lo), int(hi)] for lo, hi in segments])
+        if kv_cache != "fp16":
+            request["kv_cache"] = kv_cache
+        expected_segs = [[int(lo), int(hi)] for lo, hi in segments]
+        deadline = time.monotonic() + 905
+        while True:
+            if cancel:
+                cancel()
+            row = peer.call({"op": "describe"})
+            if (isinstance(row, dict) and row.get("protocol") == 2
+                    and row.get("segments") == expected_segs and row.get("context") == context):
+                return row
+            reply = peer.call(request)
+            status = reply.get("status")
+            if reply.get("error") == "model or topology mismatch":
+                raise StageError("후단의 허용 모델·레이어 범위·컨텍스트가 일치하지 않습니다.")
+            if status == "model_failed":
+                raise StageError("후단 모델 준비 실패")
+            if status == "worker_busy":
+                raise StageError("후단 PC에서 다른 모델을 사용 중입니다.")
+            if status not in ("loading", "ready"):
+                raise StageError("후단이 이 프리셋의 원격 준비를 허용하지 않습니다.")
+            if time.monotonic() >= deadline:
+                raise StageError("후단 모델 준비 시간 초과")
+            if status == "loading":
+                time.sleep(0.5)
+            else:
+                row = peer.call({"op": "describe"})
+                if (isinstance(row, dict) and row.get("protocol") == 2
+                        and row.get("segments") == expected_segs and row.get("context") == context):
+                    return row
+                raise StageError("후단 모델 준비 실패")
+
+    def stream_pipeline(self, messages, count, *, think, plan, peer_hosts, budget=None, cancel=None):
+        """Multi-PC / multi-segment pipeline (e.g. 1-2-3, 1-2-3-1, 1-2-1-3, 2-1) with grouped same-PC segments."""
+        from .engine_session import _ThinkStreamSplitter
+        if cancel:
+            cancel()
+        s = self.settings
+        with ExitStack() as resources:
+            config, catalog = resources.enter_context(self.session.reserve_idle_engine())
+            engine = config.default_engine_exe
+            if engine is None or not engine.is_file():
+                raise ValueError("Basalt 엔진 실행 파일이 없습니다.")
+            model, layers, model_id, spec = self._model(catalog)
+            if model["arch"] != "qwen4exp" or spec is not None:
+                raise StageError("다수 PC·다중 구간 분산 추론은 현재 qwen4exp 모델만 지원합니다.")
+            if (model["arch"], layers, s.model, s.context) != (plan.arch, plan.layers, plan.model, plan.context):
+                raise StageError("saved layout mismatch")
+            # 1. Prepare every unique remote PC with its grouped segments.
+            by_pc = plan.segments_by_pc()
+            remote_peers = {}
+            width = None
+            for pc_id, segs in by_pc.items():
+                if pc_id == "local":
+                    continue
+                host, port = peer_hosts[pc_id]
+                peer = resources.enter_context(
+                    _close_stage_resource(Peer((host, port), s.key, timeout=5), f"peer_close_{pc_id}")
+                )
+                row = self._prepare_segment_peer(peer, s.model, segs, s.context, s.kv_cache, cancel=cancel)
+                validate_peer_segments(row, model=model_id, layers=layers, segments=segs,
+                                       context=s.context, width=width)
+                width = row["width"]
+                if isinstance(getattr(peer, "sock", None), socket.socket):
+                    peer.close()
+                remote_peers[pc_id] = (peer, segs)
+            if cancel:
+                cancel()
+            # 2. Tokenize prompt once on coordinator PC.
+            tok = _load_basalt_tokenizer(Path(model["path"]))
+            arch = model["arch"]
+            endings = ("<|im_end|>", "<|endoftext|>")
+            if isinstance(think, str):
+                tokens, starts = tokenize_chat_prompt(tok, messages, think=think, arch=arch)
+            else:
+                plain = []
+                text = format_chatml_prompt(messages, think=think, arch=arch, plain_spans=plain)
+                starts = text.rstrip().endswith("<think>")
+                tokens = tok.encode(text, parse_special=True, plain=plain)
+            stop = set()
+            for word in endings:
+                eos = tok.encode(word, parse_special=True)
+                if len(eos) == 1:
+                    stop.add(eos[0])
+            if not tokens or len(tokens) + count > (budget if budget is not None else s.context + 1):
+                raise ValueError("입력과 출력 토큰이 설정된 컨텍스트를 초과합니다.")
+            # 3. Launch ONE grouped local NativeStage if local PC owns any segments (e.g. 1-2-3-1 -> 0:12,36:48).
+            local_native = None
+            local_segs = by_pc.get("local")
+            if local_segs:
+                cache = config.cache_dir / "native-manager"
+                needs_engram = local_segs[0][0] == 0
+                applied, engram = model, None
+                if needs_engram:
+                    if plan.engram_id:
+                        applied = split_engram.apply(catalog, model, plan.engram_id, local_segs[0][1])
+                    else:
+                        applied = apply_modules(catalog, model,
+                                                {"engram-module": self.session.pick_default_engram(model, catalog=catalog)},
+                                                allow_unchecked=False)
+                    engram = applied.get("engram_path")
+                    if not engram:
+                        raise ValueError("앞단에 사용할 호환 Engram 모듈을 선택하십시오.")
+                    ref = open_model_reference(applied, engram, cache)
+                else:
+                    ref = open_model_reference(model, None, cache, rear_stage_cut=local_segs[0][0])
+                selected_rank = getattr(plan, "rank_id", None)
+                rank_settings = s
+                if selected_rank is not None:
+                    rank_path = split_rank.resolve(catalog, model, selected_rank)
+                    rank_settings = replace(s, expert_profile=rank_path)
+                engine_options = []
+                stage_engine_options(engine_options, model, rank_settings, layers, cache,
+                                     legacy=True, rear=not needs_engram)
+                manifest = resources.enter_context(ref).manifest_path
+                cmd = stage_model.command(engine, manifest, s, not needs_engram, count,
+                                          legacy=True, segments=local_segs) + engine_options
+                if cancel:
+                    cancel()
+                local_native = resources.enter_context(
+                    _close_stage_resource(NativeStage(cmd, 3, timeout=900), "local_pipeline_close")
+                )
+                if width is None:
+                    width = local_native.shape["width"]
+                elif local_native.shape["width"] != width:
+                    raise StageError("로컬 구간과 원격 구간의 히든 크기가 일치하지 않습니다.")
+            # 4. Open remote sessions and wire PipelineCoordinator in exact plan.steps order.
+            endpoints = {}
+            if local_native is not None:
+                endpoints["local"] = local_native
+            for pc_id, (peer, segs) in remote_peers.items():
+                peer.timeout = 130
+                endpoints[pc_id] = PipelinePeer(peer, model_id, layers, segs, s.context, width=width)
+            ordered_steps = [(endpoints[pc_id], seg_idx, lo, hi) for pc_id, seg_idx, lo, hi in plan.steps]
+            coordinator = PipelineCoordinator(ordered_steps, layers, s.context, width)
+            try:
+                decoder = codecs.getincrementaldecoder("utf-8")("replace")
+                splitter = _ThinkStreamSplitter(starts)
+                generated = 0
+                t_start = time.perf_counter_ns()
+                t_first = None
+                for tid in coordinator.generate(tokens, count, stop, check_cancel=cancel):
+                    if t_first is None:
+                        t_first = time.perf_counter_ns()
+                    if tid in stop:
+                        break
+                    generated += 1
+                    reason, content = splitter.feed(decoder.decode(tok.token_bytes(tid)))
+                    if reason or content:
+                        yield {"content": content, "thinking": reason}
+                t_end = time.perf_counter_ns()
+                reason, content = splitter.feed(decoder.decode(b"", final=True))
+                tail_reason, tail_content = splitter.flush()
+                if reason or content or tail_reason or tail_content:
+                    yield {"content": content + tail_content, "thinking": reason + tail_reason}
+            except BaseException:
+                try:
+                    coordinator.reset(release=True)
+                except Exception as exc:
+                    mark("pipeline_release", "failed", error=exc)
+                raise
+            else:
+                coordinator.reset(release=True)
         prompt_ns = max(0, (t_first if t_first is not None else t_end) - t_start)
         eval_ns = max(0, t_end - t_first) if t_first is not None else 0
         yield {"done": True, "prompt_eval_count": len(tokens), "eval_count": generated,

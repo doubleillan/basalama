@@ -151,8 +151,8 @@ int model(Context& context) {
         range.keep_ranked(profile, g.n_layers);
         const int64_t pairs = range.count(g.n_layers) * g.n_expert;
         if (o.expert_cache > pairs) o.expert_cache = (int) pairs;
-        basalt::log::info("basalt generate", "network stage layers [%lld,%lld): %zu of %zu ranked experts, %lld owned",
-                          (long long) range.begin, (long long) range.upper(g.n_layers), profile.size(), full_rank,
+        basalt::log::info("basalt generate", "network stage layers %s: %zu of %zu ranked experts, %lld owned",
+                          range.describe(g.n_layers).c_str(), profile.size(), full_rank,
                           (long long) pairs);
     }
     // the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only CUDA0's pairs

@@ -39,6 +39,11 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             if (r.ec != std::errc{} || r.ptr != last || n < 1 || n > (a == "--network-stage" ? 2 : 1024)) return 2;
             if (!core::diagnostics().exp.emplace(a.substr(2), n).second) return 2;
         }
+        else if (a == "--network-segments") {
+            const std::string value = next("--network-segments");
+            if (value.empty() || !o.network_segments.empty()) return 2;
+            o.network_segments = value;
+        }
         else if (a == "--tokens") {
             if (have_tokens) { basalt::log::error("basalt", "supply one token input only"); return 2; }
             std::string e;

@@ -28,11 +28,19 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     using namespace basalt::models::qwen4exp::generate;
     const double stage_role = basalt::core::exp_flag("network-stage", 0);
     const double net_cut = basalt::core::exp_flag("network-cut", 0);
+    std::vector<std::pair<int64_t, int64_t>> parsed_segments;
+    const bool has_segments = !o.network_segments.empty();
+    const bool network_mode = has_segments || stage_role != 0;
     bool omit_ple_for_rear_stage = false;
-    if (stage_role != 0) {
-        if ((stage_role != 1 && stage_role != 2) || !o.serve || o.max_running > 1 ||
-            !std::isfinite(net_cut) || net_cut < 2 || std::floor(net_cut) != net_cut)
+    if (network_mode) {
+        if (has_segments) {
+            if (stage_role != 0 || !o.serve || o.max_running > 1 ||
+                !basalt::core::parse_network_segments(o.network_segments, 0, parsed_segments))
+                return fatal_start_error("network segments require --serve, one sequence, and valid lo:hi ranges");
+        } else if ((stage_role != 1 && stage_role != 2) || !o.serve || o.max_running > 1 ||
+            !std::isfinite(net_cut) || net_cut < 2 || std::floor(net_cut) != net_cut) {
             return fatal_start_error("network stage requires --serve, role 1 or 2, one sequence and a cut after layer 1");
+        }
         if (!o.shared_expert_arena.empty())
             return fatal_start_error("network stages cannot use a whole-model shared expert arena");
         // The regular serve flags select a pooled slot by default; external stages use the solo state.
@@ -61,8 +69,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             const auto* ple = ref->get("engram");
             const auto* omit = ref->get("ple_omitted_rear_cut");
             if (omit) {
-                if (stage_role != 2 || !std::isfinite(net_cut) || net_cut < 2 || net_cut > 4096 ||
-                    omit->type != basalt::core::Json::Type::Int || omit->neg || (double) omit->u != net_cut || ple)
+                const int64_t expected_cut = has_segments ? parsed_segments.front().first
+                                                          : (stage_role == 2 && std::isfinite(net_cut) ? (int64_t) net_cut : -1);
+                if (expected_cut < 2 || expected_cut > 4096 ||
+                    omit->type != basalt::core::Json::Type::Int || omit->neg || (int64_t) omit->u != expected_cut || ple)
                     return fatal_start_error("invalid external stage PLE omission");
                 omit_ple_for_rear_stage = true;
             }
@@ -125,12 +135,18 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             } catch (const std::exception& e) {
                 return fatal_start_error(o.model + ": " + e.what());
             }
-            if (stage_role != 0) {
-                if (net_cut >= (double) gm.n_layers)
-                    return fatal_start_error("network stage cut exceeds model geometry");
-                const int64_t cut = (int64_t) net_cut;
-                context.expert_layers = stage_role == 1 ? basalt::core::ExpertLayerRange{0, cut}
-                                                       : basalt::core::ExpertLayerRange{cut, gm.n_layers};
+            if (network_mode) {
+                if (has_segments) {
+                    if (!basalt::core::parse_network_segments(o.network_segments, gm.n_layers, parsed_segments))
+                        return fatal_start_error("network segments exceed model geometry");
+                    context.expert_layers.segments = parsed_segments;
+                } else {
+                    if (net_cut >= (double) gm.n_layers)
+                        return fatal_start_error("network stage cut exceeds model geometry");
+                    const int64_t cut = (int64_t) net_cut;
+                    context.expert_layers = stage_role == 1 ? basalt::core::ExpertLayerRange{0, cut}
+                                                           : basalt::core::ExpertLayerRange{cut, gm.n_layers};
+                }
             }
             dense_pack = gm.dense();
             if (dense_pack) {   // nothing of the expert machinery exists: its options mean nothing

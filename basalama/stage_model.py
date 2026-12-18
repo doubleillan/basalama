@@ -170,13 +170,18 @@ def deepseek_manifest(model, cache, rear, *, spec=None):
         yield path
 
 
-def command(engine, manifest, settings, rear, count, *, legacy=False):
+def command(engine, manifest, settings, rear, count, *, legacy=False, segments=None):
     role = 2 if rear else 1
     mode = parse_kv_cache(settings.kv_cache)
     if legacy and mode != "fp16":
         raise ValueError("Legacy stage requires FP16 KV")
     cmd = [str(engine.resolve()), "--model", str(manifest), "--kv", mode, "--max-context",
            str(settings.context), "--max-new", str(count), "--serve", "--spec", "1"]
+    if segments:
+        spec = ",".join(f"{int(lo)}:{int(hi)}" for lo, hi in segments)
+        if legacy:
+            return cmd + ["--adapt-every", "0", "--network-segments", spec]
+        return cmd + ["--network-segments", spec]
     if legacy:
         return cmd + ["--adapt-every", "0", "--exp", f"network-stage={role}", "--exp", f"network-cut={settings.cut}"]
     return cmd + ["--network-stage", str(role), "--network-cut", str(settings.cut)]

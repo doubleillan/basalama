@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/serve.cpp - Flash-Next's engine handed to the shared server: the slots' sessions, the model they
 // belong to, and the checks that run in place of serving.
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/expert_layer_range.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/model/batch_check.hpp"
@@ -316,50 +317,93 @@ basalt::model::Result Session::prepare() {
 
 bool Engine::init_network_stage() {
     const double raw_role = basalt::core::exp_flag("network-stage", 0);
-    if (raw_role == 0) return true;
+    const bool has_segments = !o.network_segments.empty();
+    if (raw_role == 0 && !has_segments) return true;
     const double raw_cut = basalt::core::exp_flag("network-cut", 0);
-    if ((raw_role != 1 && raw_role != 2) || !std::isfinite(raw_cut) || raw_cut < 2 || raw_cut >= g.n_layers ||
-        std::floor(raw_cut) != raw_cut || !o.serve || o.batch > 0 || !split_devs.empty() || multi_gpu ||
+    if (!o.serve || o.batch > 0 || !split_devs.empty() || multi_gpu ||
         peer.valid() || !xpeers.empty() || mtp_on || df_on || dm_on || o.vram_elastic || o.adapt_every > 0) {
-        basalt::log::error("basalt stage", "needs single GPU, a valid cut after layer 1, no draft or adaptive/elastic mode");
+        basalt::log::error("basalt stage", "needs single GPU, no draft or adaptive/elastic mode");
         return false;
     }
-    network_stage_ = (int) raw_role;
-    network_cut_ = (int) raw_cut;
+    network_segments_.clear();
+    network_extra_vers_.clear();
+    if (has_segments) {
+        if (raw_role != 0 || !basalt::core::parse_network_segments(o.network_segments, g.n_layers, network_segments_)) {
+            basalt::log::error("basalt stage", "invalid --network-segments specification");
+            return false;
+        }
+        network_stage_ = 3;
+        network_cut_ = (int) network_segments_.front().first;
+    } else {
+        if ((raw_role != 1 && raw_role != 2) || !std::isfinite(raw_cut) || raw_cut < 2 || raw_cut >= g.n_layers ||
+            std::floor(raw_cut) != raw_cut) {
+            basalt::log::error("basalt stage", "needs single GPU, a valid cut after layer 1, no draft or adaptive/elastic mode");
+            return false;
+        }
+        network_stage_ = (int) raw_role;
+        network_cut_ = (int) raw_cut;
+        if (network_stage_ == 1) network_segments_.emplace_back(0, network_cut_);
+        else network_segments_.emplace_back(network_cut_, g.n_layers);
+    }
     // Allocate the verifier's capacity, not only the one row the first wire version sends.
     const int64_t nf = basalt::core::Verifier::handoff_floats(g);
     if (nf <= 0 || nf > 65536) return false;
     network_hand_bytes_ = (size_t) nf * sizeof(float);
-    float* device = nullptr;
     const size_t bytes = network_hand_bytes_ * (size_t) basalt::kernels::kVerifyMaxT;
-    if (cudaHostAlloc((void**) &network_hand_host_, bytes, cudaHostAllocMapped) != cudaSuccess) {
-        basalt::log::error("basalt stage", "pinned handoff allocation failed");
+    auto alloc_handoff = [&](float*& host_ptr, float*& dev_ptr) -> bool {
+        if (cudaHostAlloc((void**) &host_ptr, bytes, cudaHostAllocMapped) != cudaSuccess) {
+            basalt::log::error("basalt stage", "pinned handoff allocation failed");
+            return false;
+        }
+        hand_hosts.push_back(host_ptr);
+        if (cudaHostGetDevicePointer((void**) &dev_ptr, host_ptr, 0) != cudaSuccess) {
+            basalt::log::error("basalt stage", "mapped handoff address failed");
+            return false;
+        }
+        std::memset(host_ptr, 0, bytes);
+        return true;
+    };
+    float* dev_in = nullptr;
+    float* dev_out = nullptr;
+    if (!alloc_handoff(network_hand_in_host_, dev_in) || !alloc_handoff(network_hand_out_host_, dev_out)) {
         return false;
     }
-    hand_hosts.push_back(network_hand_host_);
-    if (cudaHostGetDevicePointer((void**) &device, network_hand_host_, 0) != cudaSuccess) {
-        basalt::log::error("basalt stage", "mapped handoff address failed");
-        return false;
+    for (size_t seg = 1; seg < network_segments_.size(); ++seg) {
+        network_extra_vers_.push_back(std::make_unique<basalt::core::Verifier>());
     }
-    std::memset(network_hand_host_, 0, bytes);
-    ver.set_stage(network_stage_ == 1 ? 0 : network_cut_,
-                  network_stage_ == 1 ? network_cut_ : g.n_layers,
-                  network_stage_ == 1 ? nullptr : device,
-                  network_stage_ == 1 ? device : nullptr);
+    for (size_t seg = 0; seg < network_segments_.size(); ++seg) {
+        const auto [lo, hi] = network_segments_[seg];
+        network_ver(seg).set_stage(lo, hi, lo == 0 ? nullptr : dev_in, hi == g.n_layers ? nullptr : dev_out);
+    }
     return true;
 }
 
 int Engine::network_stage_loop() {
     // Private child-process stdin/stdout protocol. Only accept fixed-size frames; never rerun a committed position.
-    const int lo = network_stage_ == 1 ? 0 : network_cut_;
-    const int hi = network_stage_ == 1 ? network_cut_ : (int) g.n_layers;
-    std::printf("STAGE_READY 1 %d %d %zu %lld\n", lo, hi, network_hand_bytes_, (long long) o.max_context);
+    const size_t n_seg = network_segments_.size();
+    bool has_head_seg = false;
+    for (const auto& [lo, hi] : network_segments_) {
+        if (hi == g.n_layers) has_head_seg = true;
+    }
+    if (n_seg == 1) {
+        std::printf("STAGE_READY 1 %lld %lld %zu %lld\n",
+                    (long long) network_segments_[0].first, (long long) network_segments_[0].second,
+                    network_hand_bytes_, (long long) o.max_context);
+    } else {
+        std::string spec;
+        for (size_t i = 0; i < n_seg; ++i) {
+            if (i > 0) spec += ",";
+            spec += std::to_string(network_segments_[i].first) + ":" + std::to_string(network_segments_[i].second);
+        }
+        std::printf("STAGE_READY 2 %s %zu %lld\n", spec.c_str(), network_hand_bytes_, (long long) o.max_context);
+    }
     std::fflush(stdout);
     auto reject = [](const char* why) {
         std::printf("STAGE_ERROR %s\n", why);
         std::fflush(stdout);
     };
-    int64_t next_pos = 0;
+    std::vector<int64_t> next_pos(n_seg, 0);
+    bool slot_zeroed = false;
     bool poisoned = false;
     constexpr int history_cap = basalt::program::serve::Runtime::kPenaltyWindowCap;
     std::vector<int32_t> history((size_t) history_cap);
@@ -370,14 +414,19 @@ int Engine::network_stage_loop() {
     };
     auto sampling = default_sampling();
     std::string line;
-    const size_t max_line = network_hand_bytes_ * 2 + 100;
+    const size_t max_line = network_hand_bytes_ * 2 + 128;
     while (std::getline(std::cin, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line == "EXIT") return 0;
         if (line == "RESET") {
             std::string e;
-            if (!poisoned && ver.wait_commit(e) && zero_slot(0, e)) {
-                next_pos = 0;
+            bool ok = !poisoned;
+            for (size_t seg = 0; ok && seg < n_seg; ++seg) {
+                ok = network_ver(seg).wait_commit(e);
+            }
+            if (ok && zero_slot(0, e)) {
+                std::fill(next_pos.begin(), next_pos.end(), 0);
+                slot_zeroed = false;
                 sampling = default_sampling();
                 std::printf("STAGE_RESET\n");
                 std::fflush(stdout);
@@ -392,38 +441,51 @@ int Engine::network_stage_loop() {
             continue;
         }
         if (line.rfind("SAMPLE ", 0) == 0) {
-            if (network_stage_ != 2 || !parse_network_sampling(line, history_cap, sampling)) {
+            if (!has_head_seg || !parse_network_sampling(line, history_cap, sampling)) {
                 reject("invalid or unsupported SAMPLE parameters");
             } else {
-                std::printf("STAGE_SAMPLER %lld\n", (long long) next_pos);
+                const int64_t head_pos = next_pos.back();
+                std::printf("STAGE_SAMPLER %lld\n", (long long) head_pos);
                 std::fflush(stdout);
             }
             continue;
         }
         std::istringstream in(line);
         std::string op, data, extra;
-        int64_t pos = -1, tok64 = -1;
-        if (!(in >> op >> pos >> tok64 >> data) || (in >> extra) || op != "STEP" ||
-            pos != next_pos || pos >= o.max_context || tok64 < 0 || tok64 >= n_vocab) {
-            reject("STEP expects the next position and an in-range token");
+        int64_t seg_idx = 0, pos = -1, tok64 = -1;
+        bool parsed = false;
+        if (in >> op) {
+            if (op == "STEP") {
+                parsed = bool(in >> pos >> tok64 >> data) && !(in >> extra);
+            } else if (op == "STEP_SEG") {
+                parsed = bool(in >> seg_idx >> pos >> tok64 >> data) && !(in >> extra);
+            }
+        }
+        if (!parsed || seg_idx < 0 || (size_t) seg_idx >= n_seg ||
+            pos != next_pos[(size_t) seg_idx] || pos >= o.max_context || tok64 < 0 || tok64 >= n_vocab) {
+            reject("STEP expects a valid segment, the next position and an in-range token");
             continue;
         }
-        auto* raw = reinterpret_cast<uint8_t*>(network_hand_host_);
-        if (network_stage_ == 1 ? data != "-" : data.size() != network_hand_bytes_ * 2) {
+        const auto [seg_lo, seg_hi] = network_segments_[(size_t) seg_idx];
+        const bool needs_in = seg_lo > 0;
+        const bool emits_token = seg_hi == g.n_layers;
+        auto* raw_in = reinterpret_cast<uint8_t*>(network_hand_in_host_);
+        auto* raw_out = reinterpret_cast<uint8_t*>(network_hand_out_host_);
+        if (!needs_in ? data != "-" : data.size() != network_hand_bytes_ * 2) {
             reject("handoff byte count mismatch");
             continue;
         }
-        if (network_stage_ == 2) {
+        if (needs_in) {
             auto digit = [](char c) -> int { return c >= '0' && c <= '9' ? c - '0' :
                                                    c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
             bool valid = true;
             for (size_t i = 0; i < network_hand_bytes_; ++i) {
                 const int a = digit(data[2*i]), b = digit(data[2*i+1]);
                 if (a < 0 || b < 0) { valid = false; break; }
-                raw[i] = (uint8_t) ((a << 4) | b);
+                raw_in[i] = (uint8_t) ((a << 4) | b);
             }
             for (size_t i = 0; valid && i < network_hand_bytes_ / sizeof(float); ++i)
-                valid = std::isfinite(network_hand_host_[i]);
+                valid = std::isfinite(network_hand_in_host_[i]);
             if (!valid) { reject("invalid handoff values"); continue; }
         }
         std::string e;
@@ -431,14 +493,15 @@ int Engine::network_stage_loop() {
         drive.d.layers = 0;
         drive.d.experts = 0;
         drive.d.failed = false;
-        ver.set_sampling(sampling);
-        if (network_stage_ == 2 && !sampling.greedy &&
+        auto& active_ver = network_ver((size_t) seg_idx);
+        active_ver.set_sampling(sampling);
+        if (emits_token && !sampling.greedy &&
             basalt::kernels::sampler_list_len(sampling.top_k, (int) n_vocab) > basalt::kernels::kSamplerNarrowMax &&
-            !ver.reserve_wide_sampler(e)) {
+            !active_ver.reserve_wide_sampler(e)) {
             reject("wide sampler allocation failed");
             continue;
         }
-        const int hn = network_stage_ == 2
+        const int hn = emits_token
             ? network_sample_history(history.data(), history_cap, pos, (int32_t) tok64, sampling.penalty_last_n,
                                      hist_stage.data()) : 0;
         if (hn > 0) {
@@ -450,23 +513,24 @@ int Engine::network_stage_loop() {
                 continue;
             }
         }
-        ver.set_history(hn > 0 ? d_hist : nullptr, hn);
-        if ((pos == 0 && !zero_slot(0, e)) ||
-            !ver.run_external((int32_t) tok64, pos, win_pool_fn, win_pool_user, &picked, e) || drive.d.failed ||
-            (network_stage_ == 2 && (picked < 0 || picked >= n_vocab))) {
+        active_ver.set_history(hn > 0 ? d_hist : nullptr, hn);
+        if ((!slot_zeroed && !zero_slot(0, e)) ||
+            !active_ver.run_external((int32_t) tok64, pos, win_pool_fn, win_pool_user, emits_token ? &picked : nullptr, e) ||
+            drive.d.failed || (emits_token && (picked < 0 || picked >= n_vocab))) {
             poisoned = true;
             if (!e.empty()) basalt::log::error("basalt stage", "%s", e.c_str());
             reject("stage execution failed; restart the process");
             continue;
         }
-        ++next_pos;
-        sampling = default_sampling(); // opt-in is per row, not silently inherited
-        if (network_stage_ == 1) {
+        slot_zeroed = true;
+        ++next_pos[(size_t) seg_idx];
+        if (emits_token) sampling = default_sampling(); // opt-in is per row, not silently inherited
+        if (!emits_token) {
             constexpr char hex[] = "0123456789abcdef";
             data.resize(network_hand_bytes_ * 2);
             for (size_t i = 0; i < network_hand_bytes_; ++i) {
-                data[2*i] = hex[raw[i] >> 4];
-                data[2*i+1] = hex[raw[i] & 15];
+                data[2*i] = hex[raw_out[i] >> 4];
+                data[2*i+1] = hex[raw_out[i] & 15];
             }
             std::printf("STAGE_HAND %lld %s\n", (long long) pos, data.c_str());
         } else {

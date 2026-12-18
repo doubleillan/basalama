@@ -26,21 +26,23 @@ class Layout:
     engram_id: str | None = None
     rank_id: str | None = None
     kv_cache: str = "fp16"
+    steps: tuple[tuple[str, int, int, int], ...] = ()
+    pc_segments: tuple[tuple[str, tuple[tuple[int, int], ...]], ...] = ()
+    is_pipeline: bool = False
+
+    def segments_by_pc(self):
+        return dict(self.pc_segments)
 
 
 def layout(app, preset):
     if not isinstance(preset, dict) or not isinstance(preset.get("model_id"), str):
         raise PresetError("저장된 분산 프리셋을 찾을 수 없습니다. 모델 목록을 새로 고치세요.")
     rows = preset.get("layout_rows")
-    if not isinstance(rows, list) or len(rows) != 2 or not all(isinstance(r, dict) for r in rows):
-        raise PresetError("분산 채팅은 로컬 앞단과 등록된 후단 PC 두 구간을 지원합니다.")
-    front, rear = rows
-    peer = rear.get("pc")
-    if front.get("pc") != "local" or not isinstance(peer, str) or not peer or peer == "local":
-        raise PresetError("첫 구간은 이 PC, 두 번째 구간은 등록된 작업기를 지정하세요.")
+    if not isinstance(rows, list) or len(rows) < 2 or not all(isinstance(r, dict) for r in rows):
+        raise PresetError("분산 채팅은 2개 이상의 레이어 구간이 필요합니다.")
     mid = preset["model_id"]
     if any(row.get("model") != mid for row in rows):
-        raise PresetError("두 구간의 모델 ID가 프리셋의 원본 모델과 일치해야 합니다.")
+        raise PresetError("모든 구간의 모델 ID가 프리셋의 원본 모델과 일치해야 합니다.")
     if any(r.get("memory") != "gpu" or type(r.get("gpu")) is not int or r["gpu"] != 0
            or r.get("structure", "auto") != "auto" or r.get("expert_placement", True) is not True
            or any(r.get(k) for k in ("projector", "draft_model")) for r in rows):
@@ -57,14 +59,49 @@ def layout(app, preset):
         kv_cache = stage_model.validate_kv_cache(model, preset.get("kv", "fp16"))
     except ValueError:
         raise PresetError("분산 KV는 기본 FP16이며, FP8은 Dense Gemma 4만 지원합니다.") from None
-    cut, context = front.get("end"), preset.get("context")
-    if (any(type(x) is not int for x in (front.get("start"), cut, rear.get("start"), rear.get("end"), layers, context))
-            or not 2 <= cut < layers <= 1024 or (front["start"], rear["start"], rear["end"]) != (0, cut, layers)
-            or not 64 <= context <= 131072):
+    context = preset.get("context")
+    if type(layers) is not int or type(context) is not int or not 2 < layers <= 1024 or not 64 <= context <= 131072:
+        raise PresetError("저장된 레이어 구간이나 컨텍스트를 확인하세요.")
+    # Validate contiguous layer coverage across all segments and group segments by PC
+    # (so 1-2-3-1 or 1-2-1-3 binds all segments of the same PC into one engine process).
+    cursor = 0
+    grouped: dict[str, list[tuple[int, int]]] = {}
+    steps: list[tuple[str, int, int, int]] = []
+    for row in rows:
+        pc = row.get("pc")
+        lo, hi = row.get("start"), row.get("end")
+        if not isinstance(pc, str) or not pc:
+            raise PresetError("각 구간의 실행 PC를 지정하세요.")
+        if type(lo) is not int or type(hi) is not int or lo != cursor or not lo < hi <= layers:
+            raise PresetError("저장된 레이어 구간이나 컨텍스트를 확인하세요.")
+        if arch == "qwen4exp" and lo == 1:
+            raise PresetError("qwen4exp 분산 구간은 0~1층을 같은 구간에 두어야 합니다.")
+        seg_list = grouped.setdefault(pc, [])
+        seg_idx = len(seg_list)
+        seg_list.append((lo, hi))
+        steps.append((pc, seg_idx, lo, hi))
+        cursor = hi
+    if cursor != layers:
+        raise PresetError("저장된 레이어 구간이나 컨텍스트를 확인하세요.")
+    remote_pcs = [pc for pc in grouped if pc != "local"]
+    if not remote_pcs:
+        raise PresetError("분산 채팅에는 등록된 원격 PC가 1대 이상 포함되어야 합니다.")
+    classic_two = (len(rows) == 2 and rows[0]["pc"] == "local" and rows[1]["pc"] != "local")
+    if not classic_two and arch != "qwen4exp":
+        raise PresetError("3개 이상 구간 또는 원격 우선 분산은 현재 qwen4exp 모델만 지원합니다.")
+    cut = rows[0]["end"]
+    if classic_two and not 2 <= cut < layers:
         raise PresetError("저장된 레이어 구간이나 컨텍스트를 확인하세요.")
     try:
-        engram_id = split_engram.selector(front, rear, model, cut)
-        rank_id = split_rank.selector(front, rear, model)
+        if classic_two:
+            engram_id = split_engram.selector(rows[0], rows[1], model, cut)
+            rank_id = split_rank.selector(rows[0], rows[1], model)
+        else:
+            local_rows = [r for r in rows if r["pc"] == "local"]
+            first_local = local_rows[0] if local_rows and local_rows[0]["start"] == 0 else None
+            engram_id = (split_engram.selector(first_local, {}, model, first_local["end"])
+                         if first_local is not None else None)
+            rank_id = split_rank.selector(local_rows[0], {}, model) if local_rows else None
     except (split_engram.SplitEngramError, split_rank.SplitRankError) as exc:
         raise PresetError(str(exc)) from None
     think = preset.get("think") if arch in QWEN_PROMPT_ARCHES else None
@@ -74,7 +111,9 @@ def layout(app, preset):
             think = local_thinking_wire({"think": think}, arch=arch, flash_effort=flash)
         except ValueError as exc:
             raise PresetError(str(exc)) from None
-    return Layout(mid, arch, layers, cut, context, peer, think, flash, engram_id, rank_id, kv_cache)
+    pc_segments = tuple((pc, tuple(segs)) for pc, segs in grouped.items())
+    return Layout(mid, arch, layers, cut, context, remote_pcs[0], think, flash, engram_id, rank_id, kv_cache,
+                  steps=tuple(steps), pc_segments=pc_segments, is_pipeline=not classic_two)
 
 
 def resolve(app, route):
@@ -85,15 +124,45 @@ def resolve(app, route):
     return layout(app, preset)
 
 
+def _peer_hosts(app, plan, stage_port):
+    from .status_worker import registration_host
+    nodes = {n.get("id"): n for n in app.cluster.list_nodes() if isinstance(n, dict) and n.get("id")}
+    resolved = {}
+    for pc_id, _ in plan.pc_segments:
+        if pc_id == "local":
+            continue
+        node = nodes.get(pc_id)
+        if not node:
+            raise PresetError("저장된 원격 PC의 등록이 없습니다. Manager에서 PC 등록을 확인하세요.")
+        url = node.get("url", "")
+        try:
+            if not isinstance(url, str):
+                raise ValueError
+            host, port = registration_host(url), urlsplit(url).port
+        except ValueError:
+            raise PresetError("등록된 원격 PC 주소를 확인하세요.") from None
+        if port == stage_port:
+            raise PresetError("원격 PC 추론 포트가 상태 조회 포트와 같습니다.")
+        resolved[pc_id] = (host, stage_port)
+    return resolved
+
+
 def runtime(app, plan):
-    node = next((n for n in app.cluster.list_nodes() if n.get("id") == plan.peer), None)
-    if not node:
-        raise PresetError("저장된 후단 PC의 등록이 없습니다. Manager에서 PC 등록을 확인하세요.")
     split = getattr(app, "native_split", None)
     if not split:
         raise PresetError("분산 추론 작업기 미설정. PC 상태 조회가 되더라도 추론 작업기가 따로 연결돼야 합니다.")
-    from .status_worker import registration_host
     s = split.settings
+    if plan.is_pipeline:
+        if not s.allow_prepare:
+            raise PresetError("앞단이 연결 확인 전용입니다. 작업기 설정에서 앞단 모드를 ‘저장된 프리셋 사용’으로 지정해야 합니다.")
+        _peer_hosts(app, plan, s.port)
+        from .manager_native_split import ManagerNativeSplit
+        return ManagerNativeSplit(split.session, replace(
+            s, model=plan.model, cut=plan.cut, context=plan.context, kv_cache=plan.kv_cache))
+    node = next((n for n in app.cluster.list_nodes() if n.get("id") == plan.peer), None)
+    if not node:
+        raise PresetError("저장된 후단 PC의 등록이 없습니다. Manager에서 PC 등록을 확인하세요.")
+    from .status_worker import registration_host
     url = node.get("url", "")
     try:
         if not isinstance(url, str):
@@ -176,7 +245,13 @@ def stream(app, payload, cancel=None):
     except (split_engram.SplitEngramError, split_rank.SplitRankError) as exc:
         raise PresetError(str(exc)) from None
     try:
-        yield from split.stream_chat(messages, count, think=think, plan=plan, budget=budget, cancel=cancel)
+        if plan.is_pipeline:
+            peer_hosts = _peer_hosts(app, plan, split.settings.port)
+            yield from split.stream_pipeline(
+                messages, count, think=think, plan=plan, peer_hosts=peer_hosts, budget=budget, cancel=cancel
+            )
+        else:
+            yield from split.stream_chat(messages, count, think=think, plan=plan, budget=budget, cancel=cancel)
     except StageError as exc:
         detail = str(exc)
         if "모델 미준비" in detail:
