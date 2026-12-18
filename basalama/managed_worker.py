@@ -12,6 +12,16 @@ from .stage_worker import prepare
 
 
 _BUSY_RETRY_SECONDS = 5.0
+_REAR_HEALTH_POLL_SECONDS = 1.0
+
+
+def _terminal_adapter_failure(adapter):
+    # A poisoned request might still be cleared by RESET. A dead pipe,
+    # exited child or failed RESET is terminal and must release the engine.
+    if getattr(adapter, "recovery_failed", False):
+        return True
+    native = getattr(adapter, "native", None)
+    return native is not None and (native.broken or native.process.poll() is not None)
 
 
 def configured_key(local_dir):
@@ -74,6 +84,7 @@ class ManagedWorker:
         self.prepared = Event()
         self.loader = None
         self.retry_at = 0.0
+        self._running = False
         self.link = ManagedLink(self._prepare_request)
         self.phase = "configured"
 
@@ -95,7 +106,11 @@ class ManagedWorker:
                 and request.get("kv_cache", "fp16") == s.kv_cache,
                 "model or topology mismatch")
         self._schedule()
-        return {"status": self.phase}
+        phase, adapter = self.phase, self.link.adapter
+        if phase == "ready" and (adapter is None or _terminal_adapter_failure(adapter)):
+            # Never promise a dead adapter is ready while its loader unwinds.
+            return {"status": "model_failed"}
+        return {"status": phase}
 
     def _schedule(self):
         with self.guard:
@@ -109,7 +124,19 @@ class ManagedWorker:
             self.phase = "loading"
             self.prepared.clear()
             self.loader = Thread(target=self._load, name="basalama-native-rear", daemon=True)
-            self.loader.start()
+            try:
+                self.loader.start()
+            except RuntimeError:
+                self.loader = None
+                self._record_failure()
+                self.prepared.set()
+
+    def _record_failure(self):
+        with self.guard:
+            if self.stop.is_set():
+                return
+            self.phase = "model_failed"
+        print("Basalama rear model failed; authenticated link kept available.", flush=True)
 
     def _load(self):
         try:
@@ -120,45 +147,69 @@ class ManagedWorker:
                     # The local engine is in use. Do not queue or repeat a remote
                     # request; an explicit new request can retry after a cooldown.
                     with self.guard:
-                        self.retry_at = time.monotonic() + _BUSY_RETRY_SECONDS
-                        self.phase = "worker_busy"
+                        if not self.stop.is_set():
+                            self.retry_at = time.monotonic() + _BUSY_RETRY_SECONDS
+                            self.phase = "worker_busy"
+                    return
+                if self.stop.is_set():
                     return
                 adapter = engine.enter_context(prepare(config, self.settings, catalog))
-                self.link.replace(adapter)
-                self.phase = "ready"
-                self.prepared.set()
+                with self.guard:
+                    # Shutdown may have won while this adapter was loading.
+                    if self.stop.is_set():
+                        return
+                    self.link.replace(adapter)
+                    self.phase = "ready"
+                    self.prepared.set()
                 try:
-                    self.stop.wait()
+                    # Poll from the loader thread, not from successful token
+                    # dispatch. Do not detach on a recoverable poisoned request.
+                    while not self.stop.wait(_REAR_HEALTH_POLL_SECONDS):
+                        if _terminal_adapter_failure(adapter):
+                            raise RuntimeError("Rear adapter cannot recover")
                 finally:
+                    # replace() waits for a current frame to finish before the
+                    # native context exits and the engine lock is released.
                     self.link.replace(None)
         except Exception:
-            self.phase = "model_failed"
-            print("Basalama rear model did not prepare; authenticated link kept available.", flush=True)
+            self._record_failure()
         finally:
             self.prepared.set()
 
     @contextmanager
     def run(self):
-        self.phase = "starting"
-        with WorkerServer((self.settings.host, self.settings.port), None, self.settings.key,
-                          allowed_host=self.allowed) as server:
-            server.worker = self.link
-            thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
-            thread.start()
-            self.phase = "listening"
-            try:
-                if self.preload:
-                    self._schedule()
-                    self.prepared.wait()
-                yield self
-            finally:
+        with self.guard:
+            if self._running:
+                raise RuntimeError("Rear worker is already running")
+            if self.stop.is_set():
+                # Server handler threads can outlive shutdown briefly. Never
+                # reactivate their callbacks on an old listener instance.
+                raise RuntimeError("Stopped rear worker requires a new listener")
+            self._running = True
+            self.phase = "starting"
+        try:
+            with WorkerServer((self.settings.host, self.settings.port), None, self.settings.key,
+                              allowed_host=self.allowed) as server:
+                server.worker = self.link
+                thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+                thread.start()
+                self.phase = "listening"
                 try:
+                    if self.preload:
+                        self._schedule()
+                        self.prepared.wait()
+                    yield self
+                finally:
                     with self.guard:
                         self.stop.set()
                         loader = self.loader
-                    server.shutdown()
-                    thread.join()
-                    if loader is not None:
-                        loader.join()
-                finally:
-                    self.phase = "stopped"
+                    try:
+                        server.shutdown()
+                        thread.join()
+                    finally:
+                        if loader is not None:
+                            loader.join()
+        finally:
+            with self.guard:
+                self.phase = "stopped"
+                self._running = False

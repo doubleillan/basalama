@@ -51,43 +51,89 @@ def validate_kv_cache(model, value):
     return mode
 
 
-def contract(model, settings, rear=False):
+def _covers(bounds, begin, end, total):
+    return (isinstance(bounds, (tuple, list)) and len(bounds) == 2
+            and all(type(i) is int for i in bounds)
+            and 0 <= bounds[0] <= begin < end <= bounds[1] <= total)
+
+
+def validate_stage_selection(model, settings, *, rear=False):
+    """Reject impossible stage setups using catalog metadata only."""
     kv = validate_kv_cache(model, settings.kv_cache)
+    arch, layers, cut = model.get("arch"), model.get("layers"), settings.cut
+    if arch not in ("qwen4exp", "qwen35", "gemma4", "deepseek41"):
+        raise ValueError("이 모델 아키텍처는 네이티브 분산 추론을 지원하지 않습니다.")
+    if type(layers) is not int or type(cut) is not int or not 0 < cut < layers <= 1024:
+        raise ValueError("분할 경계가 모델의 레이어 범위를 벗어났습니다.")
+    members = model.get("stage_members")
+    if members is not None and (
+        not isinstance(members, (list, tuple)) or any(not isinstance(item, dict) for item in members)
+    ):
+        raise ValueError("모델 파일의 분할 구간 정보가 올바르지 않습니다.")
+    if arch == "deepseek41":
+        from .deepseek_handoff import CACHE_LAYER_CUT, EMBEDDING_WIDTH, LAYER_CUT, MODEL_LAYERS, DeepseekHandoff
+
+        if layers != MODEL_LAYERS or model.get("embedding_length") != EMBEDDING_WIDTH:
+            raise ValueError("DeepSeek 분산 추론은 1214의 모델 구성을 지원합니다.")
+        if cut not in (LAYER_CUT, CACHE_LAYER_CUT):
+            raise ValueError(f"DeepSeek 1214의 분할 경계는 {LAYER_CUT} 또는 {CACHE_LAYER_CUT}이어야 합니다.")
+        handoff = DeepseekHandoff(0, 1, settings.context, cut)
+        pins = settings.stage_pair
+        if (not isinstance(pins, (list, tuple)) or len(pins) != 2
+                or any(not isinstance(pin, str) or len(pin) != 64
+                       or any(c not in "0123456789abcdef" for c in pin) for pin in pins)):
+            raise ValueError("DeepSeek 1214는 해당 분할에 등록된 앞단·후단 파일 검증값(stage_pair)이 필요합니다.")
+        begin, end = (cut, layers) if rear else (0, cut)
+        spans = (item.get("stage") for item in members) if members else (model.get("stage"),)
+        # The real catalog always supplies the stage field. Low-level callers
+        # may omit it and defer extent validation to the GGUF planner.
+        if (members or "stage" in model) and not any(_covers(bounds, begin, end, layers) for bounds in spans):
+            raise ValueError(f"이 PC의 DeepSeek 1214 레이어 파일이 {begin}~{end - 1} 구간을 포함하지 않습니다.")
+        return kv, handoff
+    if arch in ("qwen35", "gemma4") and (model.get("expert_count") or model.get("structure") != "dense"):
+        raise ValueError("Gemma 4와 Qwen35의 네이티브 분산 추론은 Dense 모델만 지원합니다.")
+    bounds = model.get("stage")
+    if members or (bounds is not None and not _covers(bounds, 0, layers, layers)):
+        raise ValueError("이 분산 모델은 각 PC에 전체 모델 파일이 필요합니다.")
+    return kv, None
+
+
+def contract(model, settings, rear=False):
+    kv, handoff = validate_stage_selection(model, settings, rear=rear)
     arch = model["arch"]
     path = Path(model["path"])
     layers = model["layers"]
-    width = model["embedding_length"]
-    if type(width) is not int or type(layers) is not int or width <= 0:
+    width = model.get("embedding_length")
+    if type(width) is not int or width <= 0:
         raise ValueError("Invalid stage geometry")
     bound = None
     if arch == "deepseek41":
-        from .deepseek_handoff import DeepseekHandoff
-        if layers != 40 or width != 5120 or not settings.stage_pair:
-            raise ValueError("DeepSeek 1214 requires a pinned front/rear stage_pair")
-        handoff = DeepseekHandoff(0, 1, settings.context, settings.cut)
         size = handoff.payload_bytes
+        if not 0 < size <= MAX_ROW:
+            raise ValueError("Invalid network payload width")
         bound = bind_stage_source(path, "rear" if rear else "front", cut=settings.cut)
         if bound.pin() != settings.stage_pair[int(rear)]:
             raise StageSourceMismatch("DeepSeek stage source digest mismatch")
         source = settings.stage_pair
         layout = handoff.wire_layout
     elif arch in ("qwen35", "gemma4"):
-        if model.get("expert_count") or model.get("structure") != "dense":
-            raise ValueError("Only dense Gemma4 and Qwen35 are supported")
         from .reference_loader import _ensure_basalt_tools_on_path
         _ensure_basalt_tools_on_path()
         from model_sections import GGUFFile
         gg = GGUFFile(path)
         if gg.metadata.get("general.architecture") != arch:
             raise ValueError("Catalog architecture changed")
+        if gg.metadata.get("split.count", 1) != 1:
+            raise ValueError("이 분산 모델은 한 개의 전체 GGUF 파일이 필요합니다.")
         if arch == "qwen35" and any(t.name == f"blk.{layers-1}.nextn.eh_proj.weight" for t in gg.tensors):
             layers -= 1
         size, layout = ((width * 4, "residual-f32le") if arch == "gemma4" else (width * 2, "residual-bf16le"))
+        # Reject an impossible base-layer cut or row before hashing the full GGUF.
+        if not 0 < settings.cut < layers or not 0 < size <= MAX_ROW:
+            raise ValueError("Invalid network cut or payload width")
         source = _digest([path])
     else:
         raise ValueError("Unsupported native stage architecture")
-    if not 0 < settings.cut < layers or not 0 < size <= MAX_ROW:
-        raise ValueError("Invalid network cut or payload width")
     # Bind source bytes (including quantization), geometry and representation
     # in the existing v1 identity field. No new fields on the wire.
     data = [arch, source, layers, settings.cut, layout, size, f"kv-{kv}"]

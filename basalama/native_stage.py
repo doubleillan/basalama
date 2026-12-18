@@ -316,10 +316,15 @@ class StageWorker:
             # A successful release replay is safe even with no owner. No
             # cached reply or stale heartbeat may resurrect an expired owner.
             if self.last_request == req:
-                if self.owner == sid and not expired:
-                    if not self.recovery_failed:
-                        self._renew()
-                    return self.last_response
+                if self.owner == sid:
+                    if not expired:
+                        if not self.recovery_failed:
+                            self._renew()
+                        return self.last_response
+                    if op == "step":
+                        # The step already consumed this sequence. Let the
+                        # old coordinator release it without reviving the lease.
+                        return {"error": "worker lease expired", "consumed": True}
                 if op == "release" and self.owner is None:
                     return self.last_response
             if op == "open":
@@ -339,7 +344,9 @@ class StageWorker:
                 response = {"opened": True}
             else:
                 require(sid == self.owner, "session does not own worker")
-                require(not expired, "worker lease expired")
+                # Cleanup can relinquish an expired lease, but can never
+                # reset the new owner's state after a takeover.
+                require(not expired or op == "release", "worker lease expired")
                 require(not self.recovery_failed, "worker restart required")
                 require(sequence == self.last_id + 1, "stale or out-of-order request")
                 if op == "step":
@@ -540,6 +547,11 @@ class Peer:
             except (OSError, EOFError, ValueError, StageError) as exc:
                 failure = exc
                 self.close()
+            except BaseException:
+                # The in-flight request might have reached the worker.
+                # Resolve it later on a fresh frame counter, never this socket.
+                self.close()
+                raise
         else:
             raise StageError("peer outcome uncertain: " + str(failure)) from failure
         return value
@@ -575,13 +587,14 @@ class Coordinator:
         try:
             reply = self._op("open", identity=expected)
             require(reply.keys() == {"opened"} and reply["opened"] is True, "invalid worker open reply")
-        except StageError:
-            # If open's response was lost, resolve the same request then
-            # release ownership, never open a second session in its place.
+        except BaseException:
+            # The constructor may be cancelled before the caller's cleanup
+            # runs. Resolve the exact OPEN if needed and release only if consumed.
             try:
                 self._sync()
-                self._op("release")
-            except StageError:
+                if self.sequence:
+                    self._op("release")
+            except (StageError, ValueError, OSError):
                 pass
             raise
 
@@ -594,11 +607,14 @@ class Coordinator:
         if self.pending is None:
             return None
         # Keep the exact request only if no authenticated response came back.
-        value = self.peer.call(self.pending)
+        request = self.pending
+        value = self.peer.call(request)
         require(type(value) is dict, "invalid worker reply")
-        self.pending = None
         if "error" not in value or value.get("consumed") is True:
-            self.sequence += 1
+            # Set from the operation's id so interruption before clearing
+            # pending does not advance the sequence a second time on replay.
+            self.sequence = request["id"] + 1
+        self.pending = None
         if "error" in value:
             raise StageError(value["error"])
         return value
@@ -612,7 +628,8 @@ class Coordinator:
             value = self._op("step", pos=self.pos, token=token, hidden=hidden)
             require(value.keys() == {"token"}, "invalid worker step reply")
             result = exact_int(value.get("token"), 0, MAX_TOKEN)
-        except (ValueError, StageError):
+        except BaseException:
+            # Cancellation may leave one side ahead or a reply in flight.
             self.poisoned = True
             raise
         self.pos += 1
@@ -624,21 +641,31 @@ class Coordinator:
         errors = []
         try:
             self.native.reset()
-        except (ValueError, StageError) as exc:
+        except (ValueError, StageError, OSError) as exc:
             errors.append(str(exc))
         try:
+            target = "release" if release else "reset"
+            recovered = None
             if self.pending:
+                pending_op = self.pending["op"]
                 try:
-                    self._sync()
+                    reply = self._sync()
                 except StageError:
-                    if self.pending:
+                    # A definitively rejected STEP still lets us clean up.
+                    # Do not repeat a failed RESET or RELEASE at a new id.
+                    if self.pending or pending_op in ("reset", "release"):
                         raise
-            reply = self._op("release" if release else "reset")
+                else:
+                    if pending_op == target or pending_op == "release":
+                        recovered = pending_op, reply
+            ack_op, reply = recovered if recovered is not None else (target, self._op(target))
             require(reply.keys() == {"reset"} and reply["reset"] is True, "invalid worker reset reply")
-        except (ValueError, StageError) as exc:
+            # The remote lease is gone even if resetting the local stage failed.
+            self.closed = ack_op == "release"
+            require(release or not self.closed, "session already released")
+        except (ValueError, StageError, OSError) as exc:
             errors.append(str(exc))
         require(not errors, "; ".join(errors))
-        self.closed = release
         self.pos = 0
         self.poisoned = False
 

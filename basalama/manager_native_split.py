@@ -150,6 +150,25 @@ def stage_engine_options(command, model, settings, layers, cache, *, legacy, rea
 
 
 @contextmanager
+def _close_stage_resource(resource, trace_phase):
+    """Close on exit without replacing the request's original error."""
+    try:
+        yield resource
+    except BaseException:
+        try:
+            resource.close()
+        except Exception as exc:
+            mark(trace_phase, "failed", error=exc)
+        raise
+    else:
+        try:
+            resource.close()
+        except Exception as exc:
+            mark(trace_phase, "failed", error=exc)
+            raise StageError("분산 작업 종료를 확인하지 못했습니다.") from None
+
+
+@contextmanager
 def _split_session(native, peer, model_id, layers, cut):
     coordinator = Coordinator(native, peer, model_id, layers, cut)
     try:
@@ -157,10 +176,10 @@ def _split_session(native, peer, model_id, layers, cut):
     except BaseException:
         try:
             coordinator.reset(release=True)
-        except (StageError, ValueError, OSError):
+        except Exception as exc:
             # Keep the original failure visible; worker ownership remains
             # protected by the lease if a release couldn't be confirmed.
-            mark("peer_release", "failed")
+            mark("peer_release", "failed", error=exc)
         raise
     else:
         coordinator.reset(release=True)
@@ -204,15 +223,22 @@ class ManagerNativeSplit:
         s = self.settings
         return probe(Endpoint(s.host, s.port, s.key))
 
-    def _preflight(self, resources, *, prepare_worker=False, cancel=None):
+    def _preflight(self, resources, *, prepare_worker=False, before_prepare=None, cancel=None):
         if self.settings.model is None:
             raise ValueError("연결 전용 설정입니다. 모델과 분할 설정이 필요합니다.")
-        peer = self._peer()
-        resources.callback(peer.close)
+        if cancel:
+            cancel()
+        peer = resources.enter_context(_close_stage_resource(self._peer(), "peer_close"))
         # A v1 describe also works on workers predating hello. Do this before
         # refreshing the catalog, fingerprinting the GGUF or reading the PLE.
         row = peer.call({"op": "describe"})
         if row == {"error": "model not ready"} and prepare_worker and self.settings.allow_prepare:
+            # A ready rear may be probed without a local reservation. But never
+            # ask it to load a model while this PC cannot run the front stage.
+            if cancel:
+                cancel()
+            if before_prepare is not None:
+                before_prepare()
             s = self.settings
             request = dict(op="prepare", model=s.model, cut=s.cut, context=s.context)
             if s.kv_cache != "fp16":
@@ -304,8 +330,27 @@ class ManagerNativeSplit:
     def _running(self, messages, count, think, plan=None, cancel=None, budget=None):
         s = self.settings
         with ExitStack() as resources:
-            peer, row = self._preflight(resources, prepare_worker=plan is not None, cancel=cancel)
-            config, catalog = resources.enter_context(self.session.reserve_idle_engine())
+            local = None
+
+            def reserve_front():
+                nonlocal local
+                if cancel:
+                    cancel()
+                config, catalog = resources.enter_context(self.session.reserve_idle_engine())
+                engine = config.default_engine_exe
+                if engine is None or not engine.is_file():
+                    raise ValueError("Basalt 엔진 실행 파일이 없습니다.")
+                local = (config, catalog, engine)
+
+            # Both explicit generation entry points honor the local prepare
+            # opt-in; check()/connect() do not. Keep model reads after authenticated
+            # readiness, even when the front reservation had to happen earlier.
+            peer, row = self._preflight(resources, prepare_worker=True, before_prepare=reserve_front, cancel=cancel)
+            if local is None:
+                reserve_front()
+            if cancel:
+                cancel()
+            config, catalog, engine = local
             model, layers, model_id, spec = self._model(catalog)
             if plan and (model["arch"], layers, s.model, s.cut, s.context) != (
                     plan.arch, plan.layers, plan.model, plan.cut, plan.context):
@@ -324,9 +369,6 @@ class ManagerNativeSplit:
                 engram = applied.get("engram_path")
                 if not engram:
                     raise ValueError("앞단에 사용할 호환 Engram 모듈을 선택하십시오.")
-            engine = config.default_engine_exe
-            if engine is None or not engine.is_file():
-                raise ValueError("Basalt 엔진 실행 파일이 없습니다.")
             tok = _load_basalt_tokenizer(Path(applied["path"]))
             arch = model["arch"]
             if arch == "deepseek41":
@@ -371,8 +413,7 @@ class ManagerNativeSplit:
             cmd += engine_options
             if cancel:
                 cancel()
-            native = NativeStage(cmd, 1, timeout=900)
-            resources.callback(native.close)
+            native = resources.enter_context(_close_stage_resource(NativeStage(cmd, 1, timeout=900), "front_close"))
             if spec:
                 stage_model.check_shape(native, s, spec, False)
             peer.timeout = 130

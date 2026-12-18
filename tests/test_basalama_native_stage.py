@@ -308,3 +308,166 @@ def test_release_retry_stays_idempotent_after_owner_clears():
     with pytest.raises(StageError, match="does not own"):
         worker.handle(release)
     assert native.reset_calls == 1
+
+
+class CleanupFront:
+    stage = 1
+    shape = {"lo": 0, "hi": 2, "width": 2, "context": 8}
+
+    def __init__(self):
+        self.reset_error = None
+
+    def step(self, pos, token):
+        return f"{token:04x}"
+
+    def reset(self):
+        if self.reset_error:
+            raise self.reset_error
+
+
+class CleanupPeer:
+    """An authenticated worker exchange stub with a reply lost after mutation."""
+
+    def __init__(self, worker):
+        self.worker = worker
+        self.calls = []
+        self.drop = None
+
+    def call(self, req):
+        self.calls.append(dict(req))
+        try:
+            value = self.worker.handle(req)
+        except StageError as exc:
+            return {"error": str(exc)}
+        if self.drop is not None and req["op"] == self.drop[0]:
+            _, exc = self.drop
+            self.drop = None
+            raise exc
+        return value
+
+
+def test_recover_lost_release_ack_without_a_new_release():
+    worker, native, _ = lease_fixture()
+    peer = CleanupPeer(worker)
+    runner = Coordinator(CleanupFront(), peer, "fixture-sha256", 4, 2)
+    assert runner.step(2) == 3
+    peer.drop = ("release", StageError("test lost release reply"))
+    with pytest.raises(StageError, match="lost release"):
+        runner.reset(release=True)
+    assert worker.owner is None and native.reset_calls == 1
+    runner.reset(release=True)
+    releases = [call for call in peer.calls if call["op"] == "release"]
+    assert len(releases) == 2 and releases[0] == releases[1]
+    assert runner.closed and runner.pos == 0 and native.reset_calls == 1
+
+
+def test_recover_lost_reset_ack_without_resetting_again():
+    worker, native, _ = lease_fixture()
+    peer = CleanupPeer(worker)
+    runner = Coordinator(CleanupFront(), peer, "fixture-sha256", 4, 2)
+    assert runner.step(2) == 3
+    peer.drop = ("reset", StageError("test lost reset reply"))
+    with pytest.raises(StageError, match="lost reset"):
+        runner.reset()
+    runner.reset()
+    resets = [call for call in peer.calls if call["op"] == "reset"]
+    assert len(resets) == 2 and resets[0] == resets[1]
+    assert worker.owner == runner.session and native.reset_calls == 1
+    assert runner.step(4) == 5
+
+
+def test_local_reset_io_failure_does_not_skip_rear_release():
+    worker, native, _ = lease_fixture()
+    local = CleanupFront()
+    runner = Coordinator(local, CleanupPeer(worker), "fixture-sha256", 4, 2)
+    local.reset_error = OSError("test front reset I/O failure")
+    with pytest.raises(StageError, match="front reset I/O failure"):
+        runner.reset(release=True)
+    assert worker.owner is None and native.reset_calls == 1
+    assert runner.closed and runner.poisoned
+
+
+def test_open_interrupted_after_rear_acquires_releases_exact_owner():
+    worker, native, _ = lease_fixture()
+    peer = CleanupPeer(worker)
+    peer.drop = ("open", KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        Coordinator(CleanupFront(), peer, "fixture-sha256", 4, 2)
+    assert worker.owner is None and native.reset_calls == 1
+    _, first, replay, release = peer.calls
+    assert replay == first and release == {"op": "release", "id": 1, "session": first["session"]}
+
+
+def test_expired_owner_can_only_release_until_a_new_owner_takes_over():
+    worker, native, clock = lease_fixture()
+    worker.handle(open_request(worker, "a"))
+    assert worker.handle(step_request("a")) == {"token": 3}
+    clock.advance(10)
+    with pytest.raises(StageError, match="lease expired"):
+        worker.handle(step_request("a", step=2))
+    with pytest.raises(StageError, match="does not own"):
+        worker.handle(dict(op="release", session="b" * 32, id=2))
+    with pytest.raises(StageError, match="out-of-order"):
+        worker.handle(dict(op="release", session="a" * 32, id=1))
+    release = dict(op="release", session="a" * 32, id=2)
+    assert worker.handle(release) == {"reset": True}
+    assert worker.owner is None and not native.steps and native.reset_calls == 1
+    assert worker.handle(open_request(worker, "b")) == {"opened": True}
+    assert worker.handle(step_request("b", token=4)) == {"token": 5}
+    with pytest.raises(StageError, match="does not own"):
+        worker.handle(release)
+    assert worker.owner == "b" * 32 and native.steps == [(0, 4, "0004")]
+
+
+def test_aborted_step_with_lost_reply_can_be_released_after_lease_expires():
+    worker, native, clock = lease_fixture()
+    peer = CleanupPeer(worker)
+    runner = Coordinator(CleanupFront(), peer, "fixture-sha256", 4, 2)
+    peer.drop = ("step", KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        runner.step(2)
+    assert runner.poisoned and worker.pos == 1
+    clock.advance(10)
+    runner.reset(release=True)
+    steps = [call for call in peer.calls if call["op"] == "step"]
+    assert len(steps) == 2 and steps[0] == steps[1]
+    assert worker.owner is None and native.reset_calls == 1 and runner.closed
+
+
+def test_release_ack_recovery_cannot_reopen_the_retired_session():
+    worker, native, _ = lease_fixture()
+    peer = CleanupPeer(worker)
+    runner = Coordinator(CleanupFront(), peer, "fixture-sha256", 4, 2)
+    peer.drop = ("release", StageError("test lost release reply"))
+    with pytest.raises(StageError, match="lost release"):
+        runner.reset(release=True)
+    with pytest.raises(StageError, match="already released"):
+        runner.reset()
+    assert runner.closed and runner.poisoned and worker.owner is None
+    assert native.reset_calls == 1
+    assert [call["op"] for call in peer.calls] == ["describe", "open", "release", "release"]
+
+
+def test_interrupted_exchange_discards_socket_without_another_send(monkeypatch):
+    import basalama.native_stage as wire
+
+    class TrackedSocket:
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    conn = TrackedSocket()
+    peer = Peer(("127.0.0.1", 0), b"test-key")
+    peer.sock = conn
+    peer.nonce = b"0" * 32
+    sends = []
+    monkeypatch.setattr(wire, "signed_send", lambda *args: sends.append(args))
+
+    def interrupt(*_):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(wire, "signed_read", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        peer.call({"op": "step"})
+    assert conn.closed and peer.sock is None and len(sends) == 1

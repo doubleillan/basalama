@@ -43,6 +43,7 @@ class Peer:
         self.f.closed += 1
 
     def call(self, request):
+        self.f.calls.append(request["op"])
         if self.f.failure == "offline":
             raise wire.StageError("peer outcome uncertain: private-path")
         tag = struct.pack("!Q", self.index)
@@ -60,7 +61,7 @@ def fake_app(*, flash=False):
             for pc,a,b in (("local",0,36), ("peer",36,48))]
     preset = dict(id="preset-test", name="qfnvfp4", model_id=MODEL, context=16384, kv="fp16",
                   spec_mode="off", layout_rows=rows, think=True)
-    f = SimpleNamespace(preset=preset, key=secrets.token_bytes(32), failure=None, closed=0)
+    f = SimpleNamespace(preset=preset, key=secrets.token_bytes(32), failure=None, closed=0, calls=[])
     entry = dict(id=MODEL, arch="qwen4exp", layers=48, path="never-read.gguf")
     if flash:
         entry["expert_count"] = 512
@@ -236,3 +237,30 @@ def test_flash_effort_reaches_the_real_template_before_mock_split_inference():
         assert "Reasoning effort is set to" not in prompts["medium"]
         f.app.native_split = None
         assert "미설정" in registry.get(ROUTE, refresh=True)["split_settings"]["runtime_note"]
+
+
+def test_failed_decode_releases_both_stages_and_next_chat_is_not_poisoned():
+    with fake_app() as f:
+        f.payload["think"] = False
+        f.failure = "step"
+        with pytest.raises(LocalInferenceError):
+            list(f.local.stream(f.payload, None))
+        assert f.worker.owner is None and f.worker.pos == 0
+        f.front.close.assert_called_once()
+        f.rear.reset.assert_called_once()
+        assert f.closed == 1 and "step" in f.calls
+
+        f.failure = None
+        f.calls.clear()
+        f.front.reset_mock()
+        f.rear.reset_mock()
+        events = list(f.local.stream(f.payload, None))
+        assert events[-1]["done"] is True
+        assert "".join(e["message"]["content"] for e in events) == "MOCK 성공"
+        first = f.calls.index("step")
+        last = len(f.calls) - 1 - f.calls[::-1].index("step")
+        # Control frames are allowed at setup or cleanup, never between normal
+        # decode tokens. There is still exactly one rear step per front step.
+        assert all(op == "step" for op in f.calls[first:last + 1])
+        assert last - first + 1 == f.front.step.call_count == f.rear.step.call_count
+        assert f.worker.owner is None and f.worker.pos == 0 and f.closed == 2

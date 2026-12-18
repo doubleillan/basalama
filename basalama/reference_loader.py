@@ -933,8 +933,11 @@ def open_gguf_reference(
     }
 
     uid = uuid.uuid4().hex
-    manifest = work_dir / f"reference-gguf-{uid}.basalt"
-    try:
+    # Own the directory before opening the exclusive writer: its constructor
+    # can fail after creating a partial file. Never clean up another session's
+    # path, even on a filename collision.
+    with tempfile.TemporaryDirectory(prefix="reference-gguf-", dir=work_dir, ignore_cleanup_errors=True) as owned:
+        manifest = Path(owned) / f"reference-gguf-{uid}.basalt"
         meta = {
             "format": "basalt",
             "version": 2,
@@ -947,11 +950,14 @@ def open_gguf_reference(
             },
         }
         wr = ModelWriter(str(manifest), exclusive=True)
-        with tempfile.TemporaryDirectory(dir=work_dir) as temp:
-            for item in convert.export_tokenizer(base, Path(temp)):
-                wr.add_bytes("tokenizer/" + item.name, item.read_bytes())
-        wr.add_bytes("meta", json.dumps(meta, separators=(",", ":")).encode("utf-8"))
-        wr.close()
+        # Finalize on success, but also release the Windows file handle if
+        # tokenizer export, section writing, or finalization raises.
+        with wr.f:
+            with tempfile.TemporaryDirectory(dir=work_dir) as temp:
+                for item in convert.export_tokenizer(base, Path(temp)):
+                    wr.add_bytes("tokenizer/" + item.name, item.read_bytes())
+            wr.add_bytes("meta", json.dumps(meta, separators=(",", ":")).encode("utf-8"))
+            wr.close()
 
         check = ModelFile(str(manifest))
         if not all(check.verify(section) for section in check.names()):
@@ -969,11 +975,6 @@ def open_gguf_reference(
             manifest_bytes=msize,
             tag=f"gguf-{uid}",
         )
-    finally:
-        try:
-            manifest.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 @contextmanager

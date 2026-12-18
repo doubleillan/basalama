@@ -29,7 +29,7 @@ class Layout:
 
 
 def layout(app, preset):
-    if not preset or not isinstance(preset.get("model_id"), str):
+    if not isinstance(preset, dict) or not isinstance(preset.get("model_id"), str):
         raise PresetError("저장된 분산 프리셋을 찾을 수 없습니다. 모델 목록을 새로 고치세요.")
     rows = preset.get("layout_rows")
     if not isinstance(rows, list) or len(rows) != 2 or not all(isinstance(r, dict) for r in rows):
@@ -78,8 +78,10 @@ def layout(app, preset):
 
 
 def resolve(app, route):
+    if not isinstance(route, str) or not route.startswith(PREFIX) or route == PREFIX:
+        raise PresetError("저장된 분산 프리셋을 찾을 수 없습니다. 모델 목록을 새로 고치세요.")
     pid = route.removeprefix(PREFIX)
-    preset = next((p for p in app.presets.list_presets() if p.get("id") == pid), None)
+    preset = next((p for p in app.presets.list_presets() if isinstance(p, dict) and p.get("id") == pid), None)
     return layout(app, preset)
 
 
@@ -93,7 +95,13 @@ def runtime(app, plan):
     from .status_worker import registration_host
     s = split.settings
     url = node.get("url", "")
-    if registration_host(url) != s.host or urlsplit(url).port == s.port:
+    try:
+        if not isinstance(url, str):
+            raise ValueError
+        host, port = registration_host(url), urlsplit(url).port
+    except ValueError:
+        raise PresetError("등록된 후단 PC 주소를 확인하세요.") from None
+    if host != s.host or port == s.port:
         raise PresetError("등록된 후단 PC와 추론 주소가 다르거나 상태 조회 포트를 지정했습니다.")
     if not s.model:
         if not s.allow_prepare:
@@ -108,17 +116,34 @@ def runtime(app, plan):
     return split
 
 
-def stream(app, payload, cancel=None):
-    route = payload["model"]
-    plan = resolve(app, route)
-    if payload.get("format") or payload.get("illama_continue_reasoning") is not None:
+def _text_messages(payload):
+    if (payload.get("format") or payload.get("response_format") not in (None, {"type": "text"})
+            or payload.get("illama_continue_reasoning") is not None
+            or payload.get("continue_final_message") is not None):
         raise PresetError("분산 채팅은 일반 텍스트만 지원합니다. 출력 형식과 정확한 이어쓰기를 해제하세요.")
+    if payload.get("tools") or payload.get("tool_choice") not in (None, "none"):
+        raise PresetError("분산 채팅은 도구 호출을 지원하지 않습니다.")
     messages = payload.get("messages")
     if not messages or not isinstance(messages, list) or any(
             not isinstance(m, dict) or m.get("role") not in ("system", "user", "assistant")
             or not isinstance(m.get("content"), str) or m.get("images") or m.get("attachments")
-            or m.get("tool_calls") for m in messages):
+            or m.get("tool_calls") or m.get("function_call")
+            or any(m.get(k) is not None and not isinstance(m[k], str)
+                   for k in ("thinking", "reasoning_content")) for m in messages):
         raise PresetError("분산 채팅은 첨부 파일 없는 텍스트 대화만 지원합니다.")
+    if not any(m["content"].strip() or (m.get("reasoning_content") or m.get("thinking") or "").strip()
+               for m in messages):
+        raise PresetError("비어 있지 않은 텍스트 프롬프트가 필요합니다.")
+    return messages
+
+
+def stream(app, payload, cancel=None):
+    if cancel:
+        cancel()
+    if not isinstance(payload, dict):
+        raise PresetError("분산 채팅 요청은 JSON 객체여야 합니다.")
+    messages = _text_messages(payload)
+    plan = resolve(app, payload.get("model"))
     try:
         think = local_thinking_wire(payload, arch=plan.arch, flash_effort=plan.flash_effort)
     except ValueError as exc:
@@ -127,13 +152,22 @@ def stream(app, payload, cancel=None):
         think = plan.think
     if plan.flash_effort and (think is None or think is True):
         think = "xhigh"
-    options = payload.get("options") or {}
+    options = payload.get("options")
+    if options is None:
+        options = {}
+    if not isinstance(options, dict):
+        raise PresetError("분산 채팅 실행 옵션은 JSON 객체여야 합니다.")
+    if options.keys() - {"num_ctx", "num_predict"}:
+        raise PresetError("이 분산 경로는 컨텍스트와 출력 길이만 실행 옵션으로 지원합니다.")
     budget = options.get("num_ctx", plan.context)
     if type(budget) is not int or not 64 <= budget <= plan.context:
         raise PresetError(f"컨텍스트는 64~{plan.context} 사이로 지정하세요.")
     count = options.get("num_predict", min(1024, budget // 2))
     if type(count) is not int or not 1 <= count <= budget - min(1024, budget // 2):
         raise PresetError("출력 토큰 수를 줄여 입력 공간을 남겨 주세요.")
+    split = runtime(app, plan)
+    if cancel:
+        cancel()
     try:
         if plan.engram_id:
             split_engram.apply(app.catalog, app.catalog.get(plan.model) or {}, plan.engram_id, plan.cut)
@@ -141,7 +175,6 @@ def stream(app, payload, cancel=None):
             split_rank.resolve(app.catalog, app.catalog.get(plan.model) or {}, plan.rank_id)
     except (split_engram.SplitEngramError, split_rank.SplitRankError) as exc:
         raise PresetError(str(exc)) from None
-    split = runtime(app, plan)
     try:
         yield from split.stream_chat(messages, count, think=think, plan=plan, budget=budget, cancel=cancel)
     except StageError as exc:
@@ -149,7 +182,8 @@ def stream(app, payload, cancel=None):
         if "모델 미준비" in detail:
             reason = "작업기는 연결됐지만 후단 모델이 준비되지 않았습니다."
         elif detail in ("후단 모델 준비 실패", "후단 모델 준비 시간 초과",
-                        "후단이 이 프리셋의 원격 준비를 허용하지 않습니다.", "후단 PC에서 다른 모델을 사용 중입니다."):
+                        "후단이 이 프리셋의 원격 준비를 허용하지 않습니다.", "후단 PC에서 다른 모델을 사용 중입니다.",
+                        "분산 작업 종료를 확인하지 못했습니다."):
             reason = detail
         elif "일치하지" in detail or "mismatch" in detail:
             reason = "후단 모델·분할·컨텍스트·KV 형식 또는 프로토콜이 일치하지 않습니다."
@@ -160,8 +194,11 @@ def stream(app, payload, cancel=None):
         raise PresetError(reason) from None
     except (split_engram.SplitEngramError, split_rank.SplitRankError) as exc:
         raise PresetError(str(exc)) from None
+    except InterruptedError:
+        raise
     except (ValueError, RuntimeError, OSError, EOFError) as exc:
         if str(exc) in ("이 PC의 Basalama 엔진이 사용 중입니다.", "분산 테스트 전에 이 PC의 단독 실행 모델을 내려야 합니다.",
-                        "입력과 출력 토큰이 설정된 컨텍스트를 초과합니다.", "앞단에 사용할 호환 Engram 모듈을 선택하십시오."):
+                        "입력과 출력 토큰이 설정된 컨텍스트를 초과합니다.", "앞단에 사용할 호환 Engram 모듈을 선택하십시오.",
+                        "Basalt 엔진 실행 파일이 없습니다."):
             raise PresetError(str(exc)) from None
         raise PresetError("분산 추론을 시작하거나 계속할 수 없습니다. 작업기 연결과 로컬 모델·엔진 설정을 확인하세요.") from None

@@ -2424,13 +2424,16 @@ async function loadChats(preferredId) {
 }
 
 async function createChatOnServer() {
+  const model = modelSelect.value || "";
+  const settings = currentSettings();
+  // Preserve the chosen budget for fixed-layout presets; standalone chats keep their default.
+  if (!model.startsWith("saved-preset/")) {
+    Object.assign(settings, {context_limit:262144, input_ctx:262144-settings.output_ctx, num_ctx:262144});
+  }
   const res = await fetch("/chats", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({
-      model: modelSelect.value || "",
-      settings: {...currentSettings(),context_limit:262144,input_ctx:262144-getOutputCtx(),num_ctx:262144}
-    })
+    body: JSON.stringify({model, settings})
   });
 
   const data = await res.json();

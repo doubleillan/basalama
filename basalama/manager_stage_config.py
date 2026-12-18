@@ -6,7 +6,7 @@ import tempfile
 from .managed_worker import configured_key, rear_config
 from .manager_native_split import NativeSplitSettings
 from .stage_link import read_settings
-from .stage_model import validate_kv_cache
+from .stage_model import validate_stage_selection
 
 _FIELDS = {"host", "port", "front_host", "model", "cut", "context", "kv_cache", "allow_prepare"}
 
@@ -40,10 +40,6 @@ def save_config(local_dir, role, row, catalog):
         entry = catalog.get(model)
         if not isinstance(entry, dict):
             raise ValueError("이 PC에 등록된 모델을 선택하세요.")
-        validate_kv_cache(entry, cfg["kv_cache"])
-        layers = entry.get("layers")
-        if type(layers) is not int or type(cfg["cut"]) is not int or not 2 <= cfg["cut"] < layers:
-            raise ValueError("분할 경계가 모델의 레이어 범위를 벗어났습니다.")
     else:
         if cfg["allow_prepare"] and role == "rear":
             raise ValueError("후단에서 추론 준비를 허용하려면 고정 모델을 선택하세요.")
@@ -63,8 +59,15 @@ def save_config(local_dir, role, row, catalog):
         for k in ("resident_budget_gib", "stage_pair", "expert_profile", "load_model_on_start"):
             if k in previous and (k != "load_model_on_start" or role == "rear"):
                 cfg[k] = previous[k]
-    local_dir.mkdir(parents=True, exist_ok=True)
     key = configured_key(local_dir)
+    if model:
+        # Validate the same pinned topology as the runtime, without opening a
+        # model, fingerprinting, or starting the worker.
+        parsed = NativeSplitSettings.parse(
+            {k: v for k, v in cfg.items() if k not in {"front_host", "load_model_on_start"}}, key,
+        )
+        validate_stage_selection(entry, parsed, rear=role == "rear")
+    local_dir.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=".stage-manager-", suffix=".json", dir=local_dir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:

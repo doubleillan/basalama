@@ -41,7 +41,8 @@ def test_source_and_layout(monkeypatch, tmp_path, arch, layers, cut, width):
         stage_model.contract(dict(model, structure="moe", expert_count=128), s)
 
 
-def test_deepseek_pinned_pair(monkeypatch,tmp_path):
+@pytest.mark.parametrize("catalog_bounds", [None, [0, 40]])
+def test_deepseek_pinned_pair(monkeypatch, tmp_path, catalog_bounds):
     from dataclasses import replace
     from basalama import deepseek_stage_weights as plans
     paths = [tmp_path / role for role in ("front","rear")]
@@ -51,6 +52,8 @@ def test_deepseek_pinned_pair(monkeypatch,tmp_path):
     planner = Mock(side_effect=lambda path, role, *, cut: SimpleNamespace(shards=[(path,path.stat().st_size)]))
     monkeypatch.setattr(plans, "plan_deepseek1214_stage_weights", planner)
     model = dict(arch="deepseek41", layers=40, embedding_length=5120, path=paths[0])
+    if catalog_bounds is not None:
+        model["stage"] = catalog_bounds
     s = replace(settings(20), stage_pair=pair)
     a = stage_model.contract(model,s)
     assert a.width == 82016
@@ -142,7 +145,7 @@ def test_verified_deepseek_manifest_reuses_source_and_rejects_replacement(monkey
     monkeypatch.setattr(plans, "plan_deepseek1214_stage_weights", planner)
     pin = hashlib.sha256(hashlib.sha256(b"A").digest()).hexdigest()
     s = replace(settings(20),stage_pair=("0"*64,pin))
-    model = dict(path=source, context_length=4096, arch="deepseek41", layers=40, embedding_length=5120)
+    model = dict(path=source, context_length=4096, arch="deepseek41", layers=40, embedding_length=5120, stage=[20, 40])
     spec = stage_model.contract(model,s,True)
     cache = tmp_path / "cache"
     with stage_model.deepseek_manifest(model,cache,True,spec=spec) as manifest:
@@ -159,3 +162,29 @@ def test_verified_deepseek_manifest_reuses_source_and_rejects_replacement(monkey
 
     with pytest.raises(stage_model.StageSourceMismatch):
         stage_model.contract(model,s,True)
+
+
+
+@pytest.mark.parametrize("arch,extra,tensors,cut,error", [
+    ("qwen35", {}, ["blk.31.nextn.eh_proj.weight"], 31, "Invalid network cut"),
+    ("gemma4", {"split.count": 2}, [], 16, "GGUF"),
+])
+def test_impossible_dense_split_is_rejected_before_full_weight_read(
+        monkeypatch, arch, extra, tensors, cut, error):
+    from basalama.reference_loader import _ensure_basalt_tools_on_path
+    _ensure_basalt_tools_on_path()
+    import model_sections
+
+    header = Mock(return_value=SimpleNamespace(
+        metadata={"general.architecture": arch, **extra},
+        tensors=[SimpleNamespace(name=name) for name in tensors],
+    ))
+    monkeypatch.setattr(model_sections, "GGUFFile", header)
+    digest = Mock(side_effect=AssertionError("Invalid selection must not read weight bytes"))
+    monkeypatch.setattr(stage_model, "_digest", digest)
+    model = dict(arch=arch, layers=32, structure="dense", path="fixture",
+                 embedding_length=4096)
+    with pytest.raises(ValueError, match=error):
+        stage_model.contract(model, settings(cut), rear=True)
+    header.assert_called_once()
+    digest.assert_not_called()
