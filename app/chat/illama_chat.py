@@ -1777,7 +1777,7 @@ function updatePresetContext(model) {
   inputCtxInput.step = isPreset ? '1' : '1024';
   numPredictInput.min = isPreset ? '1' : '128';
   numPredictInput.step = isPreset ? '1' : '128';
-  numPredictInput.max = String(isPreset ? getMaxCtx() - inputReserve(getMaxCtx()) : MAX_CONTEXT - 1024);
+  numPredictInput.max = String(MAX_CONTEXT - 1024);
   for (const group of document.querySelectorAll('.ctx-presets')) {
     const max = group.dataset.ctxTarget === 'numPredictInput' ? numPredictInput.max : inputCtxInput.max;
     for (const button of group.querySelectorAll('.ctx-preset-btn')) button.disabled = Number(button.dataset.val) > Number(max);
@@ -1785,20 +1785,13 @@ function updatePresetContext(model) {
 }
 function getOutputCtx() {
   const n = parseInt(numPredictInput.value || "4096", 10);
-  if (modelSelect.value.startsWith('saved-preset/')) {
-    const total = getMaxCtx(), max = total - inputReserve(total);
-    return Math.max(1, Number.isFinite(n) && n <= max ? n : Math.min(4096, Math.floor(total / 2)));
-  }
   if (!Number.isFinite(n)) return 4096;
-  return Math.max(128, Math.min(n, MAX_CONTEXT - 1024));
+  const minOut = modelSelect.value.startsWith('saved-preset/') ? 1 : 128;
+  return Math.max(minOut, Math.min(n, MAX_CONTEXT - 1024));
 }
 
 function getMaxCtx() {
-  const preset = presetContextLimits.get(modelSelect.value);
   const n = parseInt(inputCtxInput.value || "262144", 10);
-  if (modelSelect.value.startsWith('saved-preset/')) {
-    return Math.max(64, Math.min(Number.isFinite(n) ? n : (preset || 262144), MAX_CONTEXT));
-  }
   return Math.max(getOutputCtx() + 1024, Math.min(Number.isFinite(n) ? n : 262144, MAX_CONTEXT));
 }
 function getInputCtx() { return getMaxCtx() - getOutputCtx(); }
@@ -4657,9 +4650,10 @@ def execute_chat_generation(data, job):
             num_ctx = max(64, min(int(legacy_total_ctx), MAX_CONTEXT))
         except (TypeError, ValueError, OverflowError):
             num_ctx = local_inference().split_context_limit(model)
-        limit = num_ctx - min(1024, num_ctx // 2)
-        output_ctx = max(1, requested_output_ctx if requested_output_ctx <= limit else min(4096, num_ctx // 2))
-        input_ctx = num_ctx - output_ctx
+        output_ctx = max(1, min(requested_output_ctx, MAX_CONTEXT - 1024))
+        if output_ctx >= num_ctx:
+            num_ctx = min(MAX_CONTEXT, output_ctx + 1024)
+        input_ctx = max(1, num_ctx - output_ctx)
         math_tools_enabled = False
     else:
         num_ctx = input_ctx + output_ctx

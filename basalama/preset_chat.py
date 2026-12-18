@@ -238,7 +238,7 @@ def stream(app, payload, cancel=None):
     if type(budget) is not int or not 64 <= budget <= max_budget:
         raise PresetError(f"컨텍스트는 64~{max_budget} 사이로 지정하세요.")
     count = options.get("num_predict", min(1024, budget // 2))
-    if type(count) is not int or not 1 <= count <= budget - min(1024, budget // 2):
+    if type(count) is not int or not 1 <= count < budget:
         raise PresetError("출력 토큰 수를 줄여 입력 공간을 남겨 주세요.")
     effective_plan = replace(plan, context=budget) if budget != plan.context else plan
     split = runtime(app, effective_plan)
