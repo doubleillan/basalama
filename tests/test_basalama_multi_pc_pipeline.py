@@ -268,3 +268,43 @@ def test_front_and_rear_load_concurrently():
             pass
 
     assert events == ["rear_prepare_kicked", "front_native_started"]
+
+
+def test_preset_store_persists_engine_settings_and_resident_split(tmp_path):
+    from contextlib import ExitStack
+    from unittest.mock import MagicMock
+    from basalama.presets import PresetStore
+    from basalama.engine_session import BasalamaEngineSession
+
+    store = PresetStore(tmp_path / "presets.json")
+    saved = store.save({
+        "id": "preset-test1",
+        "name": "qfnvfp4",
+        "model_id": "qwen3.8-flash-next-nvfp4",
+        "kv": "k8v5",
+        "context": 16384,
+        "engine_settings": {"mtp-module": "asset:abc123", "batch": 512},
+    })
+    assert saved["engine_settings"]["mtp-module"] == "asset:abc123"
+    reloaded = store.get("preset-test1")
+    assert reloaded["engine_settings"] == {"mtp-module": "asset:abc123", "batch": 512}
+
+    # Resident distributed front stage stays alive across turns and unloads cleanly.
+    cfg = MagicMock()
+    cfg.default_engine_exe = None
+    sess = BasalamaEngineSession(cfg, MagicMock())
+    fake_native = MagicMock()
+    fake_native.broken = False
+    fake_native.process.poll.return_value = None
+    closed = []
+    stack = ExitStack()
+    stack.callback(closed.append, "closed")
+    key = ("v1", "mid", 36, 16384, "fp16", "", "", "")
+    sess.set_resident_split(key, fake_native, stack, model_id="qwen3.8-flash-next-nvfp4", arch="qwen4exp", context=16384, kv="fp16")
+    assert sess.get_resident_split(key) is fake_native
+    st = sess.status()
+    assert st["loaded"] is True and st["model"] == "qwen3.8-flash-next-nvfp4"
+    sess.unload()
+    assert closed == ["closed"]
+    assert sess.get_resident_split(key) is None
+    assert sess.status()["loaded"] is False

@@ -68,6 +68,8 @@ class PresetStore:
         }
         if payload.get("layout_rows") is not None:
             record["layout_rows"] = payload["layout_rows"]
+        if isinstance(payload.get("engine_settings"), dict) and payload["engine_settings"]:
+            record["engine_settings"] = dict(payload["engine_settings"])
         rows = [r for r in rows if r.get("id") != pid and r.get("name") != name]
         rows.append(record)
         self._write(rows)

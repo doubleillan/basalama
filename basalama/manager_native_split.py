@@ -349,12 +349,12 @@ class ManagerNativeSplit:
                     "prompt_tokens": len(tokens), "output_tokens": len(output),
                     "elapsed_s": round(time.perf_counter() - begin, 3), "text": tok.decode(output)}
 
-    def stream_chat(self, messages, count, *, think, plan, budget=None, cancel=None):
+    def stream_chat(self, messages, count, *, think, plan, budget=None, cancel=None, keep_resident=True):
         from .engine_session import _ThinkStreamSplitter
         if cancel:
             cancel()
         t_load_start = time.perf_counter_ns()
-        with self._running(messages, count, think, plan, cancel, budget) as (_, coordinator, tok, tokens, stop, starts):
+        with self._running(messages, count, think, plan, cancel, budget, keep_resident=keep_resident) as (_, coordinator, tok, tokens, stop, starts):
             load_ns = max(0, time.perf_counter_ns() - t_load_start)
             decoder = codecs.getincrementaldecoder("utf-8")("replace")
             splitter = _ThinkStreamSplitter(starts)
@@ -514,9 +514,10 @@ class ManagerNativeSplit:
                     stop.add(eos[0])
             if not tokens or len(tokens) + count > (budget if budget is not None else s.context + 1):
                 raise ValueError("입력과 출력 토큰이 설정된 컨텍스트를 초과합니다.")
-            # 3. Launch ONE grouped local NativeStage concurrently while remote PCs finish loading.
+            # 3. Reuse resident local NativeStage or launch ONE grouped local NativeStage concurrently.
             local_native = None
             local_segs = by_pc.get("local")
+            can_cache_local = hasattr(self.session, "get_resident_split") and hasattr(self.session, "set_resident_split")
             if local_segs:
                 cache = config.cache_dir / "native-manager"
                 needs_engram = local_segs[0][0] == 0
@@ -531,25 +532,44 @@ class ManagerNativeSplit:
                     engram = applied.get("engram_path")
                     if not engram:
                         raise ValueError("앞단에 사용할 호환 Engram 모듈을 선택하십시오.")
-                    ref = open_model_reference(applied, engram, cache)
-                else:
-                    ref = open_model_reference(model, None, cache, rear_stage_cut=local_segs[0][0])
                 selected_rank = getattr(plan, "rank_id", None)
                 rank_settings = s
                 if selected_rank is not None:
                     rank_path = split_rank.resolve(catalog, model, selected_rank)
                     rank_settings = replace(s, expert_profile=rank_path)
-                engine_options = []
-                stage_engine_options(engine_options, model, rank_settings, layers, cache,
-                                     legacy=True, rear=not needs_engram)
-                manifest = resources.enter_context(ref).manifest_path
-                cmd = stage_model.command(engine, manifest, s, not needs_engram, count,
-                                          legacy=True, segments=local_segs) + engine_options
-                if cancel:
-                    cancel()
-                local_native = resources.enter_context(
-                    _close_stage_resource(NativeStage(cmd, 3, timeout=900), "local_pipeline_close")
-                )
+                local_key = ("v2", model_id, tuple(local_segs), s.context, s.kv_cache,
+                             str(engram or ""), str(rank_settings.expert_profile or ""))
+                local_native = self.session.get_resident_split(local_key) if can_cache_local else None
+                if local_native is None:
+                    if can_cache_local:
+                        self.session.unload_split()
+                    front_stack = ExitStack()
+                    try:
+                        if needs_engram:
+                            ref = open_model_reference(applied, engram, cache)
+                        else:
+                            ref = open_model_reference(model, None, cache, rear_stage_cut=local_segs[0][0])
+                        engine_options = []
+                        stage_engine_options(engine_options, model, rank_settings, layers, cache,
+                                             legacy=True, rear=not needs_engram)
+                        manifest = front_stack.enter_context(ref).manifest_path
+                        cmd = stage_model.command(engine, manifest, s, not needs_engram, count,
+                                                  legacy=True, segments=local_segs) + engine_options
+                        if cancel:
+                            cancel()
+                        local_native = front_stack.enter_context(
+                            _close_stage_resource(NativeStage(cmd, 3, timeout=900), "local_pipeline_close")
+                        )
+                    except BaseException:
+                        front_stack.close()
+                        raise
+                    if can_cache_local:
+                        self.session.set_resident_split(
+                            local_key, local_native, front_stack,
+                            model_id=s.model, arch=arch, context=s.context, kv=s.kv_cache,
+                        )
+                    else:
+                        resources.callback(front_stack.close)
             # Wait for all remote PCs that were loading in parallel, then validate shapes.
             width = local_native.shape["width"] if local_native is not None else None
             for pc_id, fut in pending_futures.items():
@@ -620,15 +640,19 @@ class ManagerNativeSplit:
                     coordinator.reset(release=True)
                 except Exception as exc:
                     mark("pipeline_release", "failed", error=exc)
+                if local_native is not None and getattr(local_native, "broken", False) and can_cache_local:
+                    self.session.unload_split()
                 raise
             else:
                 coordinator.reset(release=True)
+                if local_native is not None and getattr(local_native, "broken", False) and can_cache_local:
+                    self.session.unload_split()
         yield {"done": True, "load_duration": load_ns, "prompt_eval_count": prompt_len, "eval_count": generated,
                "prompt_eval_duration": prompt_ns, "eval_duration": eval_ns,
                "done_reason": "length" if generated == count else "stop"}
 
     @contextmanager
-    def _running(self, messages, count, think, plan=None, cancel=None, budget=None):
+    def _running(self, messages, count, think, plan=None, cancel=None, budget=None, *, keep_resident=False):
         s = self.settings
         t_load_start = time.perf_counter_ns()
         with ExitStack() as resources:
@@ -739,22 +763,49 @@ class ManagerNativeSplit:
                 if selected_rank is None:
                     raise
                 raise split_rank.SplitRankError("선택한 전문가 순위 파일을 앞단 엔진에 적용할 수 없습니다.") from None
-            if arch == "deepseek41":
-                manifest = resources.enter_context(stage_model.deepseek_manifest(model, cache, False, spec=spec))
-            else:
-                manifest = resources.enter_context(open_model_reference(applied, engram, cache)).manifest_path
-            cmd = stage_model.command(engine, manifest, s, False, count, legacy=spec is None)
-            cmd += engine_options
-            if cancel:
-                cancel()
-            native = resources.enter_context(_close_stage_resource(NativeStage(cmd, 1, timeout=900), "front_close"))
-            if spec:
-                stage_model.check_shape(native, s, spec, False)
+            can_cache_front = (keep_resident and hasattr(self.session, "get_resident_split")
+                               and hasattr(self.session, "set_resident_split"))
+            front_key = ("v1", model_id, s.cut, s.context, s.kv_cache,
+                         str(engram or ""), str(rank_settings.expert_profile or ""),
+                         spec.identity if spec else "")
+            native = self.session.get_resident_split(front_key) if can_cache_front else None
+            if native is None:
+                if can_cache_front:
+                    self.session.unload_split()
+                front_stack = ExitStack()
+                try:
+                    if arch == "deepseek41":
+                        manifest = front_stack.enter_context(stage_model.deepseek_manifest(model, cache, False, spec=spec))
+                    else:
+                        manifest = front_stack.enter_context(open_model_reference(applied, engram, cache)).manifest_path
+                    cmd = stage_model.command(engine, manifest, s, False, count, legacy=spec is None)
+                    cmd += engine_options
+                    if cancel:
+                        cancel()
+                    native = front_stack.enter_context(
+                        _close_stage_resource(NativeStage(cmd, 1, timeout=900), "front_close")
+                    )
+                    if spec:
+                        stage_model.check_shape(native, s, spec, False)
+                except BaseException:
+                    front_stack.close()
+                    raise
+                if can_cache_front:
+                    self.session.set_resident_split(
+                        front_key, native, front_stack,
+                        model_id=s.model, arch=arch, context=s.context, kv=s.kv_cache,
+                    )
+                else:
+                    resources.callback(front_stack.close)
             if rear_future is not None:
                 rear_row = rear_future.result()
                 ready = self._describe(peer, layers, model_id, row=rear_row, spec=spec)
                 if isinstance(getattr(peer, "sock", None), socket.socket):
                     peer.close()
             peer.timeout = 130
-            coordinator = resources.enter_context(_split_session(native, peer, model_id, layers, s.cut))
-            yield ready, coordinator, tok, tokens, stop, starts
+            try:
+                coordinator = resources.enter_context(_split_session(native, peer, model_id, layers, s.cut))
+                yield ready, coordinator, tok, tokens, stop, starts
+            finally:
+                if can_cache_front and getattr(native, "broken", False):
+                    self.session.unload_split()

@@ -518,6 +518,7 @@ class BasalamaEngineSession:
         self.active_modules: dict[str, str] = {}
         self.spec_mode: str = "off"
         self.saved_settings_getter = None
+        self._split_resident: Optional[dict[str, Any]] = None
 
     def expert_activity(self) -> dict[str, Any]:
         st = self.status()
@@ -715,6 +716,52 @@ class BasalamaEngineSession:
         if current:
             self._progress = {**current, "step": step, **updates}
 
+    def get_resident_split(self, key: tuple[Any, ...]):
+        """Return a live resident distributed NativeStage matching `key`, or None."""
+        with self._lock:
+            entry = self._split_resident
+            if not entry:
+                return None
+            native = entry.get("native")
+            alive = native is not None and not getattr(native, "broken", False) and native.process.poll() is None
+            if not alive:
+                self._split_resident = None
+                try:
+                    entry["stack"].close()
+                except Exception:
+                    pass
+                return None
+            return native if entry.get("key") == key else None
+
+    def set_resident_split(self, key: tuple[Any, ...], native, stack: ExitStack, *,
+                           model_id: str, arch: str, context: int, kv: str) -> None:
+        with self._lock:
+            old = self._split_resident
+            self._split_resident = {
+                "key": key,
+                "native": native,
+                "stack": stack,
+                "model_id": model_id,
+                "arch": arch,
+                "context": context,
+                "kv": kv,
+            }
+        if old is not None and old.get("stack") is not stack:
+            try:
+                old["stack"].close()
+            except Exception:
+                pass
+
+    def unload_split(self) -> None:
+        with self._lock:
+            entry = self._split_resident
+            self._split_resident = None
+        if entry is not None:
+            try:
+                entry["stack"].close()
+            except Exception:
+                pass
+
     def status(self) -> dict[str, Any]:
         if not self._lock.acquire(timeout=0.02):
             progress = self._progress or {"started": time.monotonic()}
@@ -735,17 +782,30 @@ class BasalamaEngineSession:
                 inference_paused = native_control and self._native_paused
                 inference_phase = self._native_inference_phase if native_control else None
                 pause_wanted = self._native_pause_wanted if native_control else not self._pause_event.is_set()
+            split_entry = self._split_resident
+            split_alive = False
+            if split_entry is not None:
+                sn = split_entry.get("native")
+                split_alive = sn is not None and not getattr(sn, "broken", False) and sn.process.poll() is None
+                if not split_alive:
+                    self._split_resident = None
+                    try:
+                        split_entry["stack"].close()
+                    except Exception:
+                        pass
+                    split_entry = None
+            solo_loaded = bool(self.state and alive)
             return {
                 "service": "basalama",
                 "online": True,
-                "loaded": bool(self.state and alive),
-                "phase": self.phase,
-                "model": self.state.model_id if self.state and alive else "",
-                "engram": Path(self.state.engram_path).name if self.state and alive else "",
-                "context": self.state.context if self.state and alive else 0,
-                "kv": self.state.kv if self.state and alive else "",
-                "load_s": round(self.state.load_s, 2) if self.state and alive else 0.0,
-                "engine_exe": self.state.engine_exe if self.state and alive else (str(self.config.default_engine_exe) if self.config.default_engine_exe else ""),
+                "loaded": solo_loaded or split_alive,
+                "phase": self.phase if solo_loaded else ("ready" if split_alive else self.phase),
+                "model": self.state.model_id if solo_loaded else (split_entry["model_id"] if split_alive else ""),
+                "engram": Path(self.state.engram_path).name if solo_loaded else "",
+                "context": self.state.context if solo_loaded else (split_entry["context"] if split_alive else 0),
+                "kv": self.state.kv if solo_loaded else (split_entry["kv"] if split_alive else ""),
+                "load_s": round(self.state.load_s, 2) if solo_loaded else 0.0,
+                "engine_exe": self.state.engine_exe if solo_loaded else (str(self.config.default_engine_exe) if self.config.default_engine_exe else ""),
                 "paused": pause_wanted,
                 "inference_control_supported": native_control,
                 "inference_paused": inference_paused,
@@ -756,7 +816,7 @@ class BasalamaEngineSession:
                 "active_modules": dict(self.active_modules),
                 "error": self.last_error,
                 "request_error": self.last_request_error,
-                "arch": self.state.arch if self.state and alive else "",
+                "arch": self.state.arch if solo_loaded else (split_entry["arch"] if split_alive else ""),
             }
         finally:
             self._lock.release()
@@ -785,6 +845,7 @@ class BasalamaEngineSession:
         kv: Optional[str] = None,
     ) -> dict[str, Any]:
         with self._loading(model_id):
+            self.unload_split()
             self.catalog.refresh()
             model = self.catalog.get(model_id)
             if not model:
@@ -1140,6 +1201,7 @@ class BasalamaEngineSession:
             finally:
                 if stack is not None:
                     stack.close()
+                self.unload_split()
             return self.status()
 
     def cancel_active(self) -> None:
