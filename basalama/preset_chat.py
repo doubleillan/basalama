@@ -271,6 +271,10 @@ def stream(app, payload, cancel=None):
             reason = "후단 모델·분할·컨텍스트·KV 형식 또는 프로토콜이 일치하지 않습니다."
         elif "authentication" in detail:
             reason = "작업기 인증에 실패했습니다. 양쪽 추론 전용 키를 확인하세요."
+        elif "timed out" in detail.lower() or "timeout" in detail.lower():
+            reason = "후단 작업기 연결 시간 초과. 양쪽 PC의 현재 LAN IP·네트워크 연결·방화벽을 확인하세요."
+        elif "refused" in detail.lower() or "10061" in detail:
+            reason = "후단 작업기 포트 연결이 거부됐습니다. 후단 PC에서 Basalama가 실행 중인지와 포트를 확인하세요."
         else:
             reason = "작업기 연결 또는 분산 단계 실행에 실패했습니다. 후단 상태와 추론 포트를 확인하세요."
         raise PresetError(reason) from None

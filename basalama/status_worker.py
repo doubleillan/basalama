@@ -28,7 +28,7 @@ STATUS_KEY = "BASALAMA_STATUS_KEY"
 STATUS_PATH = "/worker/health"
 CATALOG_PATH = "/worker/catalog"
 MAX_BODY = 256 * 1024
-MAX_SKEW = 30
+MAX_SKEW = 300
 NONCE_HEADER = "X-Basalama-Status-Nonce"
 TIME_HEADER = "X-Basalama-Status-Time"
 MAC_HEADER = "X-Basalama-Status-Mac"
@@ -210,6 +210,8 @@ class _StatusServer(ThreadingHTTPServer):
         super().__init__(address, handler)
 
     def verify_request(self, request, client_address):
+        if isinstance(self.allowed_host, (set, frozenset, tuple, list)):
+            return client_address[0] in self.allowed_host
         return client_address[0] == self.allowed_host
 
     def process_request(self, request, client_address):
@@ -331,7 +333,14 @@ def _make_server(host: str, port: int, allowed_host: str, key: bytes,
 
 def make_status_server(name: str | None, host: str, port: int, allow_host: str, key: bytes,
                        catalog_provider=None) -> _StatusServer:
-    host, allowed_host = private_host(host), private_host(allow_host)
+    host = private_host(host)
+    if isinstance(allow_host, str) and "," in allow_host:
+        parts = [p.strip() for p in allow_host.split(",") if p.strip()]
+        if not parts:
+            raise ValueError("사설 LAN의 숫자 IPv4 주소만 사용할 수 있습니다.")
+        allowed_host = tuple(private_host(p) for p in parts)
+    else:
+        allowed_host = private_host(allow_host)
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("port: 1~65535 범위의 정수가 필요합니다.")
     if not isinstance(key, bytes) or len(key) != 32:

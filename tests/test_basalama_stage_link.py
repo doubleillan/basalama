@@ -100,7 +100,7 @@ def test_empty_worker_cannot_run_model(operation):
 def test_preflight_precedes_catalog(monkeypatch, method):
     sock = Loop(wire.WorkerLink())
     connect(monkeypatch, sock)
-    settings = NativeSplitSettings("private", HOST, PORT, 32, 512, KEY)
+    settings = NativeSplitSettings("private", HOST, PORT, 32, 512, KEY, allow_prepare=False)
     session = Mock()
     manager = ManagerNativeSplit(session, settings)
     with pytest.raises(wire.StageError, match="모델 미준비"):
