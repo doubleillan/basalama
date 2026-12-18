@@ -111,12 +111,16 @@ def stream(app, payload, cancel=None):
         think = plan.think
     if plan.flash_effort and (think is None or think is True):
         think = "xhigh"
-    count = (payload.get("options") or {}).get("num_predict", 1024)
-    if type(count) is not int or count < 1 or count > plan.context:
-        raise PresetError(f"출력 토큰 수를 프리셋 컨텍스트({plan.context}) 안으로 줄이세요.")
+    options = payload.get("options") or {}
+    budget = options.get("num_ctx", plan.context)
+    if type(budget) is not int or not 64 <= budget <= plan.context:
+        raise PresetError(f"컨텍스트는 64~{plan.context} 사이로 지정하세요.")
+    count = options.get("num_predict", min(1024, budget // 2))
+    if type(count) is not int or not 1 <= count <= budget - min(1024, budget // 2):
+        raise PresetError("출력 토큰 수를 줄여 입력 공간을 남겨 주세요.")
     split = runtime(app, plan)
     try:
-        yield from split.stream_chat(messages, count, think=think, plan=plan, cancel=cancel)
+        yield from split.stream_chat(messages, count, think=think, plan=plan, budget=budget, cancel=cancel)
     except StageError as exc:
         detail = str(exc)
         if "모델 미준비" in detail:

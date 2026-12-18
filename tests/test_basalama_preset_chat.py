@@ -198,13 +198,21 @@ def test_normal_chat_sends_the_saved_context_not_the_previous_solo_context():
               pytest.raises(InterruptedError)):
             chat.execute_chat_generation({
                 "model": ROUTE, "messages": f.payload["messages"], "thinking_selection": "off",
-                "num_ctx": 262144, "input_ctx": 258048, "output_ctx": 4096,
+                "num_ctx": 12288, "input_ctx": 8192, "output_ctx": 4096,
                 "sampling": {"temperature": 1}, "math_tools": True,
             }, job)
         payload, _, math_enabled = stream_call.call_args.args
         assert payload["model"] == ROUTE and payload["think"] is False
-        assert payload["options"] == {"num_ctx": 16384, "num_predict": 4096}
+        assert payload["options"] == {"num_ctx": 12288, "num_predict": 4096}
         assert math_enabled is False
+        f.launch.assert_not_called()
+
+
+def test_preset_context_keeps_input_space_and_rejects_out_of_range_requests():
+    with fake_app() as f:
+        for options in ({"num_ctx": 16384, "num_predict": 16383}, {"num_ctx": 20000, "num_predict": 1}):
+            with pytest.raises(LocalInferenceError):
+                list(f.local.stream(dict(f.payload, options=options), None))
         f.launch.assert_not_called()
 
 

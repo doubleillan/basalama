@@ -1172,7 +1172,6 @@ HTML = r"""
     .thinking-effort-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(72px,100px);align-items:center;gap:8px}
     .thinking-effort-row[hidden]{display:none}
     .ctx-presets{display:flex;gap:4px;flex-wrap:wrap}
-    .ctx-presets[hidden],.sampling-drawer[hidden]{display:none}
     .ctx-preset-btn{padding:2px 7px;min-height:22px;font-size:11px;font-weight:600;border-radius:6px;background:var(--panel-inset);border:1px solid var(--border);color:var(--muted);cursor:pointer}
     .ctx-preset-btn:hover{color:var(--text);border-color:var(--accent)}
     .ctx-preset-btn.active{color:var(--accent);border-color:var(--accent);background:var(--action-bg)}
@@ -1373,7 +1372,6 @@ HTML = r"""
                 </div>
               </div>
               <input id="inputCtxInput" type="number" min="1152" max="1048576" step="1024" value="262144">
-              <output id="splitContextDisplay" hidden></output>
             </div>
 
             <div class="setting-card">
@@ -1393,15 +1391,6 @@ HTML = r"""
             </div>
           </div>
 
-          <details id="splitRunSettings" class="system-prompt-drawer" hidden open>
-            <summary><span class="system-drawer-title">분산 실행 설정</span></summary>
-            <div class="sampling-drawer-body">
-              <span id="splitLayerStatus"></span>
-              <span id="splitRuntimeStatus" role="status"></span>
-              <span>프리셋 고정: GPU 0 · KV FP16 · 추측 디코딩 끔</span>
-              <span>샘플링: 최고 확률 토큰 선택(Temperature 0) · 나머지 샘플링 조절 미지원</span>
-            </div>
-          </details>
           <details class="system-prompt-drawer sampling-drawer">
             <summary>
               <span class="system-drawer-title">샘플링 설정</span>
@@ -1522,13 +1511,12 @@ function loadThinking(model, preferred = 'default', refresh = false) {
   const revision = ++thinkingRevision;
   thinkingModel = model;
   const split = model.startsWith('saved-preset/');
-  document.querySelector('.sampling-drawer').hidden = split;
-  const splitPanel = document.getElementById('splitRunSettings');
-  splitPanel.hidden = !split;
+  for (const field of document.querySelectorAll('.sampling-drawer input, .sampling-drawer button')) {
+    field.disabled = split;
+  }
   mathToolsToggle.disabled = split;
-  document.getElementById('splitLayerStatus').textContent = '';
-  document.getElementById('splitRuntimeStatus').textContent = split ? '작업기 설정 확인 중…' : '';
   updatePresetContext(model);
+  if (split && presetContextLimits.has(model)) normalizeContextInputs();
   thinkingPreference = preferred;
   thinkingBounds = null;
   thinkingSelect.disabled = true;
@@ -1546,14 +1534,7 @@ function loadThinking(model, preferred = 'default', refresh = false) {
       thinkingBounds = data.numeric_range || null;
       if (split && Number.isSafeInteger(data.context_limit) && data.context_limit >= 64) {
         presetContextLimits.set(model, data.context_limit);
-        updatePresetContext(model);
-      }
-      if (split) {
-        const status = data.split_settings;
-        document.getElementById('splitLayerStatus').textContent = status
-          ? '레이어: 앞단 '+status.front_layers+' · 후단 '+status.rear_layers+' | 상태 조회용 PC '+(status.peer_registered?'등록됨':'미등록')
-          : '저장된 레이어 구성을 확인할 수 없습니다.';
-        document.getElementById('splitRuntimeStatus').textContent = status?.runtime_note || '추론 작업기 설정을 확인할 수 없습니다.';
+        normalizeContextInputs();
       }
       if (thinkingBounds) {
         const {min, max, initial} = thinkingBounds;
@@ -1572,12 +1553,11 @@ function loadThinking(model, preferred = 'default', refresh = false) {
       }
       updateThinkingInput();
       thinkingPreference = thinkingSelection();
-      thinkingNote.textContent = data.note || '';
+      thinkingNote.textContent = split ? '' : data.note || '';
       thinkingSelect.disabled = thinkingSelect.options.length < 2;
     } catch (error) {
       if (revision !== thinkingRevision) return;
       thinkingNote.textContent = '지원 정보를 확인하지 못했습니다. 모델 기본값을 사용합니다.';
-      if (split) document.getElementById('splitRuntimeStatus').textContent = '추론 작업기 설정을 확인할 수 없습니다.';
     }
     window.BoundedSelect?.sync(thinkingSelect);
     if (typeof updateSettingsSummary === "function") updateSettingsSummary();
@@ -1787,26 +1767,35 @@ function restoreChatScroll(position) {
 // The largest context any local engine here serves (DeepSeek V4.1); 262,144 stays the default for a new chat.
 const MAX_CONTEXT = 1048576;
 const presetContextLimits = new Map();
+function inputReserve(total) { return Math.min(1024, Math.floor(total / 2)); }
 function updatePresetContext(model) {
   const context = presetContextLimits.get(model);
-  const display = document.getElementById('splitContextDisplay');
-  inputCtxInput.hidden = Boolean(context);
-  document.querySelector('.ctx-presets[data-ctx-target="inputCtxInput"]').hidden = Boolean(context);
-  display.hidden = !context;
-  display.textContent = context ? context.toLocaleString() + ' 토큰 · 프리셋 고정' : '';
+  inputCtxInput.min = context ? '64' : '1152';
+  inputCtxInput.max = String(context || MAX_CONTEXT);
+  inputCtxInput.step = context ? '1' : '1024';
+  numPredictInput.min = context ? '1' : '128';
+  numPredictInput.step = context ? '1' : '128';
+  numPredictInput.max = String(context ? getMaxCtx() - inputReserve(getMaxCtx()) : MAX_CONTEXT - 1024);
+  for (const group of document.querySelectorAll('.ctx-presets')) {
+    const max = group.dataset.ctxTarget === 'numPredictInput' ? numPredictInput.max : inputCtxInput.max;
+    for (const button of group.querySelectorAll('.ctx-preset-btn')) button.disabled = Number(button.dataset.val) > Number(max);
+  }
 }
 function getOutputCtx() {
   const n = parseInt(numPredictInput.value || "4096", 10);
   const preset = presetContextLimits.get(modelSelect.value);
-  if (preset) return Math.max(1, Math.min(Number.isFinite(n) ? n : 4096, preset - 1));
+  if (preset) {
+    const total = getMaxCtx(), max = total - inputReserve(total);
+    return Math.max(1, Number.isFinite(n) && n <= max ? n : Math.min(4096, Math.floor(total / 2)));
+  }
   if (!Number.isFinite(n)) return 4096;
   return Math.max(128, Math.min(n, MAX_CONTEXT - 1024));
 }
 
 function getMaxCtx() {
   const preset = presetContextLimits.get(modelSelect.value);
-  if (preset) return preset;
   const n = parseInt(inputCtxInput.value || "262144", 10);
+  if (preset) return Math.max(64, Math.min(Number.isFinite(n) ? n : preset, preset));
   return Math.max(getOutputCtx() + 1024, Math.min(Number.isFinite(n) ? n : 262144, MAX_CONTEXT));
 }
 function getInputCtx() { return getMaxCtx() - getOutputCtx(); }
@@ -1856,6 +1845,10 @@ function applySamplingSettings(settings) {
 }
 
 function updateSamplingPreview() {
+  if (modelSelect.value.startsWith('saved-preset/')) {
+    document.getElementById('samplingPreview').textContent = 'Temperature 0';
+    return;
+  }
   const el = document.getElementById("samplingPreview");
   if (!el) return;
   const active = getSamplingSettings();
@@ -1899,8 +1892,9 @@ function updateSettingsSummary() {
 }
 
 function normalizeContextInputs() {
-  if (!presetContextLimits.has(modelSelect.value)) inputCtxInput.value = String(getMaxCtx());
+  inputCtxInput.value = String(getMaxCtx());
   numPredictInput.value = String(getOutputCtx());
+  updatePresetContext(modelSelect.value);
   updateSettingsSummary();
 }
 
@@ -4636,8 +4630,13 @@ def execute_chat_generation(data, job):
     # Ollama의 num_ctx는 입력과 출력이 함께 사용하는 전체 컨텍스트다.
     input_ctx = max(1024, min(input_ctx, MAX_CONTEXT - output_ctx))
     if split_chat:
-        num_ctx = local_inference().split_context_limit(model)
-        output_ctx = max(1, min(requested_output_ctx, num_ctx - 1))
+        upper = local_inference().split_context_limit(model)
+        try:
+            num_ctx = max(64, min(int(legacy_total_ctx), upper))
+        except (TypeError, ValueError, OverflowError):
+            num_ctx = upper
+        limit = num_ctx - min(1024, num_ctx // 2)
+        output_ctx = max(1, requested_output_ctx if requested_output_ctx <= limit else min(4096, num_ctx // 2))
         input_ctx = num_ctx - output_ctx
         math_tools_enabled = False
     else:

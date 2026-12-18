@@ -269,11 +269,11 @@ class ManagerNativeSplit:
                     "prompt_tokens": len(tokens), "output_tokens": len(output),
                     "elapsed_s": round(time.perf_counter() - begin, 3), "text": tok.decode(output)}
 
-    def stream_chat(self, messages, count, *, think, plan, cancel=None):
+    def stream_chat(self, messages, count, *, think, plan, budget=None, cancel=None):
         from .engine_session import _ThinkStreamSplitter
         if cancel:
             cancel()
-        with self._running(messages, count, think, plan, cancel) as (_, coordinator, tok, tokens, stop, starts):
+        with self._running(messages, count, think, plan, cancel, budget) as (_, coordinator, tok, tokens, stop, starts):
             decoder = codecs.getincrementaldecoder("utf-8")("replace")
             splitter = _ThinkStreamSplitter(starts)
             generated = 0
@@ -293,7 +293,7 @@ class ManagerNativeSplit:
                "done_reason": "length" if generated == count else "stop"}
 
     @contextmanager
-    def _running(self, messages, count, think, plan=None, cancel=None):
+    def _running(self, messages, count, think, plan=None, cancel=None, budget=None):
         s = self.settings
         with ExitStack() as resources:
             peer, row = self._preflight(resources, prepare_worker=plan is not None, cancel=cancel)
@@ -337,7 +337,7 @@ class ManagerNativeSplit:
                     eos = tok.encode(word, parse_special=True)
                     if len(eos) == 1:
                         stop.add(eos[0])
-            if not tokens or len(tokens) + count - 1 > s.context:
+            if not tokens or len(tokens) + count > (budget if budget is not None else s.context + 1):
                 raise ValueError("입력과 출력 토큰이 설정된 컨텍스트를 초과합니다.")
             cache = config.cache_dir / "native-manager"
             if arch == "deepseek41":
