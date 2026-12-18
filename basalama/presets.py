@@ -66,6 +66,8 @@ class PresetStore:
             "tps_limit": payload.get("tps_limit"),
             "updated_at": time.time(),
         }
+        if payload.get("layout_rows") is not None:
+            record["layout_rows"] = payload["layout_rows"]
         rows = [r for r in rows if r.get("id") != pid and r.get("name") != name]
         rows.append(record)
         self._write(rows)

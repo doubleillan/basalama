@@ -120,6 +120,42 @@ def _manager_preset_modules(model: dict[str, Any], rows: Any) -> dict[str, str]:
     return result
 
 
+def _preset_pcs(controller: BasalamaController) -> list[dict[str, str]]:
+    return [{"id": "local", "name": socket.gethostname() + " (이 PC)"}] + [
+        {"id": n["id"], "name": n["name"]} for n in controller.cluster.list_nodes()
+    ]
+
+
+def _planning_rows(rows: Any, pcs: list[dict[str, str]], layers: int) -> list[dict[str, Any]]:
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 256 or layers < 1:
+        raise ValueError("유효한 모델과 실행 구간을 선택하십시오.")
+    allowed = {pc["id"] for pc in pcs}
+    result = []
+    cursor = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("실행 구간 형식이 올바르지 않습니다.")
+        pc, model, lo, hi = (row.get(k) for k in ("pc", "model", "start", "end"))
+        mem, gpu = row.get("memory"), row.get("gpu")
+        if (not isinstance(pc, str) or pc not in allowed or not isinstance(model, str)
+                or not model.strip() or len(model) > 512):
+            raise ValueError("등록된 PC와 해당 PC의 모델 이름을 확인하십시오.")
+        if type(lo) is not int or type(hi) is not int or lo != cursor or not lo < hi <= layers:
+            raise ValueError("레이어는 0부터 끝까지 빈 곳이나 중복 없이 연결해야 합니다.")
+        if mem not in ("gpu", "ram") or (mem == "gpu" and (type(gpu) is not int or not 0 <= gpu <= 31)):
+            raise ValueError("적재 메모리와 GPU 번호를 확인하십시오.")
+        clean = {"pc": pc, "model": model.strip(), "start": lo, "end": hi,
+                 "memory": mem, "gpu": gpu if mem == "gpu" else None}
+        for key in ("structure", "expert_placement", "expert_rank", "projector", "draft_model", "engram"):
+            if key in row:
+                clean[key] = row[key]
+        result.append(clean)
+        cursor = hi
+    if cursor != layers:
+        raise ValueError("마지막 구간은 모델의 끝 레이어까지 지정하십시오.")
+    return result
+
+
 def _pc_web_profile(controller: BasalamaController) -> dict[str, Any]:
     models_dict = controller.catalog.refresh()
     lib = module_library(controller.catalog)
@@ -173,6 +209,7 @@ def _pc_web_profile(controller: BasalamaController) -> dict[str, Any]:
             "profile_layout_transaction": True,
             "target_layout": False,
             "free_layer_order": False,
+            "preset_pc_layouts": True,
             "chimera_presets": False,
             "local_full_model_presets": True,
             "model_references": 1,
@@ -363,20 +400,30 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                         self._send_manager_json(_pc_web_profile(controller))
                         return True
                     if sub == "/api/layout/models":
-                        self._send_manager_json(_pc_web_profile(controller))
+                        pc = body.get("pc") or "local"
+                        if pc == "local":
+                            data = _pc_web_profile(controller)
+                        elif any(n["id"] == pc for n in controller.cluster.list_nodes()):
+                            # The native worker does not serve a remote file catalog here.
+                            data = {"models": [], "rank_modules": [], "mtp_modules": [], "mmproj_modules": []}
+                        else:
+                            raise ValueError("등록된 PC를 선택하십시오.")
+                        self._send_manager_json(data)
                         return True
                     if sub == "/api/layout/info":
                         mid = str(body.get("model") or "")
                         preset = controller.presets.get(mid)
                         m = controller.catalog.get(preset["model_id"] if preset else mid)
                         layers = int(m.get("layers") or 0) if m else 0
-                        rows = _manager_preset_row(m, (preset or {}).get("modules") or {}) if m else []
-                        pcs = [{"id": "local", "name": socket.gethostname() + " (이 PC)"}]
-                        self._send_manager_json({"model": mid, "layers": layers, "rows": rows, "pcs": pcs})
+                        rows = preset.get("layout_rows") if preset else None
+                        if rows is None:
+                            rows = _manager_preset_row(m, (preset or {}).get("modules") or {}) if m else []
+                        self._send_manager_json({"model": mid, "layers": layers, "rows": rows,
+                                                 "pcs": _preset_pcs(controller)})
                         return True
                     if sub == "/api/engram/list":
                         lib = module_library(controller.catalog)
-                        self._send_manager_json({"assets": lib.get("engram", [])})
+                        self._send_manager_json({"assets": lib.get("engram", []) if body.get("pc") in (None, "", "local") else []})
                         return True
                     if sub == "/api/presets/save":
                         pid = body.get("preset_id") or body.get("id")
@@ -387,6 +434,18 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                             raise ValueError("선택한 모델을 찾을 수 없습니다.")
                         same = prior if prior and prior.get("model_id") == mid else {}
                         defaults = controller.get_saved_model_settings(mid)
+                        if body.get("plan_only") is True:
+                            rows = _planning_rows(body.get("rows"), _preset_pcs(controller), int(model.get("layers") or 0))
+                            rec = controller.presets.save({
+                                **same, "id": pid, "name": body.get("name"), "model_id": mid,
+                                "layout_rows": rows, "modules": same.get("modules") or {},
+                                "spec_mode": same.get("spec_mode") or "off",
+                                "kv": same.get("kv") or defaults.get("kv-cache") or "fp16",
+                                "context": same.get("context") or defaults.get("context") or 16384,
+                            })
+                            self._send_manager_json({"ok": True, "preset": {**rec, "base_model": mid, "rows": rows},
+                                                     "profile": _pc_web_profile(controller)})
+                            return True
                         modules = _manager_preset_modules(model, body.get("rows"))
                         embedded_dspark = (model.get("arch") == "deepseek41" and model.get("format") == "basalt-pack"
                                             and model.get("dspark_embedded") is True)
@@ -394,7 +453,21 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                             default_mode = "dspark" if defaults.get("dspark") is True else "off"
                         else:
                             default_mode = "lookup" if defaults.get("draft") is True else "off"
-                        spec_mode = str(body.get("spec_mode") or same.get("spec_mode") or default_mode)
+                        if "spec_mode" not in body:
+                            selected = modules.get("mtp-module")
+                            previous = (same.get("modules") or {}).get("mtp-module")
+                            existing = same.get("spec_mode") if selected == previous else None
+                            if selected not in (None, "none") and existing not in ("mtp", "dflash", "dflash2"):
+                                asset = next((r for r in module_library(controller.catalog).get("mtp", [])
+                                              if r["id"] == selected), None)
+                                if not asset or asset["method"] not in {"mtp", "dflash"}:
+                                    raise ValueError("선택한 MTP / DFlash2 모듈을 확인하십시오.")
+                                existing = asset["method"]
+                            if selected == "none" and existing in ("mtp", "dflash", "dflash2"):
+                                existing = None
+                            spec_mode = str(existing or default_mode)
+                        else:
+                            spec_mode = str(body.get("spec_mode") or same.get("spec_mode") or default_mode)
                         if spec_mode not in {"off", "lookup", "mtp", "dflash", "dflash2", "dspark"}:
                             raise ValueError("추측 디코딩 모드를 확인하십시오.")
                         selected_draft = modules.get("mtp-module") not in (None, "none")
@@ -417,7 +490,7 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                             raise ValueError("외부 추측 모듈을 사용하려면 MTP 또는 DFlash2 모드를 선택하십시오.")
                         rec = controller.presets.save({
                             **same, "id": pid, "name": body.get("name"), "model_id": mid,
-                            "modules": modules,
+                            "modules": modules, "layout_rows": None,
                             "kv": same.get("kv") or defaults.get("kv-cache") or "fp16",
                             "context": same.get("context") or defaults.get("context") or 16384,
                             "spec_mode": spec_mode,
@@ -438,6 +511,8 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                         preset = controller.presets.get(pid)
                         if not preset:
                             raise ValueError("프리셋을 찾을 수 없습니다.")
+                        if preset.get("layout_rows") is not None:
+                            raise ValueError("이 프리셋은 레이어 배치 계획입니다. 이 PC 실행 버튼으로 분산 추론을 시작할 수 없습니다.")
                         t0 = time.monotonic()
                         mods = preset.get("modules") or {}
                         st = controller.session.load(

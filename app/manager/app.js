@@ -32,6 +32,13 @@ showTab(location.hash.slice(1)||(()=>{try{return localStorage.getItem('illama-ta
 // ---- registered PCs + live status + per-PC execution settings (unified)
 let lastMonitorPcs=[],lastPcExec=null;
 const pcExecOpenSet=new Set();
+function nodeStatusError(node,error){
+ let local=false;
+ try{const host=new URL(node?.url).hostname;local=host==='localhost'||host.startsWith('127.')||host==='[::1]';}catch{}
+ if(local)return '등록된 주소가 이 PC를 가리킵니다. 다른 PC를 등록하려면 그 PC의 LAN 주소와 작업기 포트를 입력하십시오.';
+ if(String(error).toLowerCase().includes('timed out'))return '상대 PC의 상태 응답 시간이 초과됐습니다. 등록 주소와 작업기 실행 상태를 확인하십시오.';
+ return error||'상대 PC에 연결할 수 없습니다.';
+}
 function renderNodes(){
  if(lastMonitorPcs.length)renderMonitor(lastMonitorPcs,false,lastPcExec,true);
 }
@@ -121,12 +128,12 @@ function renderMonitor(pcs,forceResidency=false,pcExec=null,fromNodes=false){
    const head=el('div','pc-card-head');
    const titleWrap=el('div','pc-card-title');
    const dot=el('span','dot'+(pc.error?' bad':pc.online!==false?' on':' bad'));
-   if(pc.error)dot.title=pc.error;
+   if(pc.error)dot.title=nodeStatusError(node,pc.error);
    titleWrap.append(dot,el('strong','',pc.id?pc.name:`${pc.name} (이 PC)`));
    head.append(titleWrap);
    if(node){
     const acts=el('div','pc-card-actions');
-    const chkBtn=button('연결 확인',async()=>{const r=await api('/api/nodes/check',{id:node.id});notice(r.online?node.name+': '+(r.worker?.executes_layers===true?'실제 레이어 실행 지원':r.worker?.stage_backend==='simulation'?'시뮬레이션 작업기 연결 확인':'작업기 연결 확인 (실제 레이어 실행 미확인)'):r.error,!r.online);await pollMonitor(false);},'secondary compact');
+    const chkBtn=button('연결 확인',async()=>{const r=await api('/api/nodes/check',{id:node.id});notice(r.online?node.name+': '+(r.worker?.executes_layers===true?'실제 레이어 실행 지원':r.worker?.stage_backend==='simulation'?'시뮬레이션 작업기 연결 확인':'작업기 연결 확인 (실제 레이어 실행 미확인)'):nodeStatusError(node,r.error),!r.online);await pollMonitor(false);},'secondary compact');
     const more=el('details','more'),menu=el('div','menu');more.append(el('summary','','⋯'),menu);
     menu.append(
      button('수정',()=>editNode(node)),
@@ -139,7 +146,7 @@ function renderMonitor(pcs,forceResidency=false,pcExec=null,fromNodes=false){
    if(pc.id&&pc.online)box.append(el('small','hint',pc.executes_layers===true?'실제 레이어 실행 지원':pc.stage_backend==='simulation'?'연결됨 · 시뮬레이션 전용':'연결됨 · 실제 레이어 실행 미확인'));
    const previousMemory=pc.error?residencyPcs.find(last=>last.id===pc.id)?.memory:null;
    if(pc.error&&!previousMemory){
-    box.append(el('small','error',pc.error));
+    box.append(el('small','error',nodeStatusError(node,pc.error)));
    }else{
     const m=pc.memory||previousMemory||{};
     if(m.ram_total!=null){const used=m.ram_total-m.ram_free;box.append(meter('RAM',used,m.ram_total,`${used.toFixed(1)} / ${m.ram_total} GiB`,90));}
@@ -2758,7 +2765,7 @@ let profile=null,profileId='',profileRevision=0,profileDirty=false,profileSaving
 let layerLayout=null,layoutRevision=0,rowRevision=0,modelLists=new Map();
 const chatModel=m=>!['clip','dflash','mtp','qwen4exp-mtp'].includes(m.arch)&&!String(m.arch).endsWith('-mtp');
 const sourceModels=()=>profile?.models.filter(chatModel).filter(m=>!m.recipe_base)||[];
-const freeLayout=()=>!!profile?.capabilities?.chimera_presets&&!!profile?.capabilities?.free_layer_order;
+const freeLayout=()=>profile?.capabilities?.preset_pc_layouts===true||(!!profile?.capabilities?.chimera_presets&&!!profile?.capabilities?.free_layer_order);
 function modelLabel(m,models){const same=models.filter(x=>(x.name||x.id)===(m.name||m.id)).length>1;return `${same?m.id:m.name||m.id}${m.size?' · '+m.size:''}`;}
 function dirty(value=true){profileDirty=value;if($('profile-dirty'))$('profile-dirty').textContent=value?'● 저장하지 않은 변경 사항 있음':'';saveDraft();}
 // the preset being edited, kept in this browser: opening the tab again shows it as it was left
@@ -2811,14 +2818,14 @@ function rowModule(field,owner,kind,value,eligible,revision,modelSelect){
  modelSelect.addEventListener('change',()=>{if(revision===rowRevision)fill(catalog,true)});
  pcModels(owner).then(data=>{if(revision===rowRevision){catalog=data;fill(data)}}).catch(()=>{});
 }
-function saveDraft(){if(!layerLayout||!$('layout-rows').querySelector('.layout-row'))return;try{localStorage.setItem(DRAFT_KEY,JSON.stringify({editingPreset,selectedModel,name:$('preset-name').value,specMode:$('preset-spec-mode').value,rows:layoutValues(),dirty:profileDirty,list:$('preset-list').value}));}catch{}}
+function saveDraft(){if(!layerLayout||!$('layout-rows').querySelector('.layout-row'))return;try{localStorage.setItem(DRAFT_KEY,JSON.stringify({editingPreset,selectedModel,name:$('preset-name').value,rows:layoutValues(),dirty:profileDirty,list:$('preset-list').value}));}catch{}}
 function readDraft(){try{return JSON.parse(localStorage.getItem(DRAFT_KEY)||'null');}catch{return null;}}
 function clearDraft(){try{localStorage.removeItem(DRAFT_KEY);}catch{}}
 async function restoreDraft(){
  const d=readDraft();if(!d||!Array.isArray(d.rows)||!d.rows.length||!(profile?.models||[]).some(m=>m.id===d.selectedModel))return false;
  if(d.editingPreset&&!(profile.presets||[]).some(p=>p.id===d.editingPreset))d.editingPreset='';   // deleted meanwhile: a new one
  const ticket=++layoutRevision,data=await api('/api/layout/info',{id:'',model:d.editingPreset||d.selectedModel});if(ticket!==layoutRevision)return true;
- editingPreset=d.editingPreset||'';selectedModel=d.selectedModel;layerLayout=data;$('preset-name').value=d.name||'';$('preset-spec-mode').value=d.specMode||'';
+ editingPreset=d.editingPreset||'';selectedModel=d.selectedModel;layerLayout=data;$('preset-name').value=d.name||'';
  renderLayerLayout(upgradeRows(freeLayout()||d.rows.length===1&&d.rows[0].pc==='local'&&d.rows[0].start===0&&d.rows[0].end===data.layers&&d.rows[0].memory==='gpu'&&d.rows[0].gpu===0 ? d.rows : data.rows,d.components));fillPresets(d.list??editingPreset);dirty(!!d.dirty);return true;
 }
 function confirmDiscard(){
@@ -2878,31 +2885,27 @@ function layoutSummary(){
    pipe.append(step);
   });
  }
- const row=rows[0],model=profile?.models.find(m=>m.id===row?.model);
- const local=profile?.capabilities?.local_full_model_presets===true&&rows.length===1&&row.pc==='local'&&row.start===0&&row.end===model?.layers&&row.memory==='gpu'&&row.gpu===0;
+ const local=localPresetRows(rows);
  const supported=freeLayout()||local;
- const spec=$('preset-spec-mode'),mode=spec.value,draft=row?.draft_model&&row.draft_model!=='none';
- const dspark=spec.querySelector('option[value="dspark"]'),embedded=local&&model?.dspark_embedded===true;
- if(dspark){
-  dspark.disabled=!embedded;
-  dspark.hidden=!embedded&&mode!=='dspark';
-  dspark.textContent=embedded&&model.settings?.draft===true?'DSpark + Lookup (내장)':'DSpark (내장)';
+ if(rows.some(r=>!layerLayout.pcs.some(p=>p.id===r.pc)))issues.push('등록된 PC를 선택하십시오.');
+ if(!local&&rows.length&&layerLayout.layers>0){
+  if(rows.some((r,i)=>r.start!==(i?rows[i-1].end:0))||rows.at(-1).end!==layerLayout.layers){
+   issues.push('레이어는 0부터 끝까지 빈 곳이나 중복 없이 연결하십시오.');
+  }
  }
- if(mode==='dspark'&&!embedded)issues.push('DSpark는 내장 추측 가중치가 있는 DeepSeek 전체 팩의 단독 실행만 지원합니다.');
- const lookup=spec.querySelector('option[value="lookup"]');
- if(lookup)lookup.disabled=embedded;
- if(mode==='lookup'&&embedded)issues.push('DSpark 내장 팩은 Lookup만 따로 쓸 수 없습니다. DSpark 또는 끄기를 선택하십시오.');
- if(mode==='dflash'&&(model?.arch!=='qwen4exp'||!draft))issues.push('DFlash2를 쓰려면 Qwen4 모델과 외부 추측 모듈을 선택하십시오.');
- if(!['dflash','mtp'].includes(mode)&&draft)issues.push('외부 추측 모듈을 쓰려면 MTP 또는 DFlash2 모드를 선택하십시오.');
- if(mode==='mtp'&&draft&&model?.arch!=='qwen4exp')issues.push('외부 MTP는 Qwen Flash Next 모델만 지원합니다.');
- if(mode==='mtp'&&!draft&&!model?.draft)issues.push('호환 MTP 모듈을 선택하거나 내장 MTP가 있는 모델을 사용하십시오.');
- $('layout-help').textContent=issues.join(' ');
- $('layout-help').hidden=!issues.length;
- $('layout-help').classList.toggle('error',issues.length>0);
+ const help=$('layout-help');
+ help.textContent=issues.length?issues.join(' '):!local&&rows.length?'레이어 배치 계획으로 저장합니다. 이 화면에서 분산 추론을 시작하지 않습니다.':'';
+ help.hidden=!help.textContent;
+ help.classList.toggle('error',issues.length>0);
 
  $('preset-save').disabled=profileSaving||issues.length>0||!supported;
  $('preset-update').disabled=$('preset-save').disabled||!editingPreset||editingPreset!==$('preset-list').value;
  saveDraft();
+}
+function localPresetRows(rows){
+ const row=rows[0],model=profile?.models.find(m=>m.id===row?.model);
+ return profile?.capabilities?.local_full_model_presets===true&&rows.length===1&&row.pc==='local'&&
+  row.start===0&&row.end===model?.layers&&row.memory==='gpu'&&row.gpu===0&&row.structure==='auto'&&row.expert_placement===true;
 }
 async function pcModels(pc){
  if(!modelLists.has(pc)){
@@ -2915,6 +2918,10 @@ async function pcModels(pc){
 function renderLayerLayout(rows){
  // one stack of layers, top to bottom = execution order (like illama): each layer picks its PC, model and range,
  // and is dragged by its handle to another place
+ if(profile?.capabilities?.preset_pc_layouts===true){
+  const local=layerLayout.pcs.find(p=>p.id==='local');
+  layerLayout.pcs=[local||{id:'local',name:profile.name+' (이 PC)'},...(state?.nodes||[]).map(({id,name})=>({id,name}))];
+ }
  const host=$('layout-rows');host.replaceChildren();const revision=++rowRevision;
  const stack=el('div','illama-stack');
  // the actions on the checked layers, above the stack
@@ -2929,15 +2936,14 @@ function renderLayerLayout(rows){
   if(out.length>256)throw Error('실행 구간은 최대 256개입니다.');editSequence(out);});
  const remove=button('선택 구간 삭제',()=>{const picked=checked();if(!picked.length)throw Error('삭제할 층을 체크하십시오.');const all=layoutValues().filter((_,i)=>!picked.includes(i));if(!all.length)throw Error('층이 하나는 남아야 합니다.');editSequence(all);});
  remove.classList.add('danger');
- const addLayer=()=>{const all=layoutValues();if(all.length>=256)throw Error('실행 구간은 최대 256개입니다.');const prev=all.at(-1);const start=prev&&prev.end<(layerLayout.layers||0)?prev.end:0;all.push({pc:prev?.pc||'local',model:prev?.model||layoutBaseId(),start,end:start+1,memory:prev?.memory||'gpu',gpu:prev?.gpu??0});editSequence(all);};
- const addTop=button('＋ 구간 추가',addLayer);
- tools.append(checkAllWrap,split,remove,addTop,el('span','hint','체크한 구간에 적용됩니다. 왼쪽 핸들(⠿)을 끌어 실행 순서를 바꿀 수 있습니다.'));if(freeLayout())host.append(tools);
+ const addLayer=()=>{const all=layoutValues();if(all.length>=256)throw Error('실행 구간은 최대 256개입니다.');const prev=all.at(-1);const count=layerLayout.layers||0;if(!count)throw Error('먼저 이 PC의 기준 모델을 선택하십시오.');const start=prev?Math.min(prev.end,count-1):0;all.push({pc:prev?.pc||'local',model:prev?.model||layoutBaseId(),start,end:start+1,memory:prev?.memory||'gpu',gpu:prev?.gpu??0,...(prev?.draft_model?{draft_model:prev.draft_model}:{})});if(prev)delete prev.draft_model;editSequence(all);};
+ tools.append(checkAllWrap,split,remove,el('span','hint','체크한 구간에 적용됩니다. 왼쪽 핸들(⠿)을 끌어 실행 순서를 바꿀 수 있습니다.'));if(freeLayout())host.append(tools);
  const names=el('div','stratum-line illama-columns'),namesBox=el('div','stratum'),namesHead=el('div','head'),namesGrid=el('div','grid');
  namesHead.append(el('span','stratum-handle','⠿'));for(const n of ['적재할 PC','원본 모델','시작 레이어','끝 레이어 (포함)','적재 메모리','GPU 번호'])namesGrid.append(el('span','',n));
  namesBox.append(namesHead,namesGrid);names.append(el('span','layout-check'),namesBox);host.append(names,stack);
  let dragging=null;
  const infos=[],facts=el('div','illama-facts');
- function showFacts(){const seen=new Map();for(const x of infos){if(!x||!x.info.classList.contains('model-warning'))continue;const name=x.own.selectedOptions[0]?.textContent.replace(/ · [^·]*$/,'')||x.own.value||'모델 미선택',key=name+'|'+x.info.textContent;if(!seen.has(key))seen.set(key,[name,x.info]);}
+ function showFacts(){const seen=new Map();for(const x of infos){if(!x||!x.info.classList.contains('model-warning'))continue;const name=x.own.selectedOptions?.[0]?.textContent.replace(/ · [^·]*$/,'')||x.own.value||'모델 미선택',key=name+'|'+x.info.textContent;if(!seen.has(key))seen.set(key,[name,x.info]);}
   facts.replaceChildren(...[...seen.values()].map(([name,i])=>{const p=el('p','hint model-warning');p.append(el('strong','',name+': '),i.textContent);return p;}));}
  rows.forEach((r,index)=>{
   const box=el('div','ds-file layout-row stratum'),head=el('div','head'),grid=el('div','grid'),last=index===rows.length-1;box.dataset.index=index;
@@ -2956,8 +2962,9 @@ function renderLayerLayout(rows){
   box.ondrop=e=>{e.preventDefault();if(dragging===null)return;const below=box.classList.contains('drop-below'),from=dragging;let to=index+(below?1:0);if(from<to)to--;
    if(to!==from){const all=layoutValues(),[own]=all.splice(from,1);all.splice(to,0,own);editSequence(all);}};
   function field(label,input){input.setAttribute('aria-label',label);const wrap=el('label','stratum-field');wrap.append(el('span','field-caption',label),input);grid.append(wrap);}
-  const pc=el('select');pc.className='layout-pc';for(const p of layerLayout.pcs){const o=el('option','',p.name);o.value=p.id;pc.append(o);}pc.value=r.pc;field('적재할 PC',pc);
-  const own=el('select');own.className='layout-model';const def=el('option','','모델 선택');def.value='';own.append(def);if(r.model||layoutBaseId()){r={...r,model:r.model||layoutBaseId()};const o=el('option','',r.model+' (목록 확인 중)');o.value=r.model;own.append(o);own.value=r.model;}field('원본 모델',own);
+  const pc=el('select');pc.className='layout-pc';for(const p of layerLayout.pcs){const o=el('option','',p.name);o.value=p.id;pc.append(o);}if(r.pc&&!Array.from(pc.options).some(o=>o.value===r.pc))pc.append(new Option(r.pc+' (등록 정보 없음)',r.pc));pc.value=r.pc;field('적재할 PC',pc);
+  const remote=r.pc!=='local'&&profile?.capabilities?.preset_pc_layouts===true;
+  const own=el(remote?'input':'select');own.className='layout-model';const def=el('option','','모델 선택');def.value='';if(!remote)own.append(def);if(remote){own.placeholder='상대 PC의 모델 이름';own.maxLength=512;own.value=r.model||layoutBaseId();}else if(r.model||layoutBaseId()){r={...r,model:r.model||layoutBaseId()};const o=el('option','',r.model+' (목록 확인 중)');o.value=r.model;own.append(o);own.value=r.model;}field('원본 모델',own);
   for(const [key,label,value] of [['start','시작 레이어',r.start],['end','끝 레이어 (포함)',r.end-1]]){const input=el('input');input.type='number';input.className='layout-'+key;input.min=0;input.max=4095;input.step=1;input.value=value;field(label,input);}
   const memory=el('select');memory.className='layout-memory';for(const [value,label] of [['gpu','GPU'],['ram','RAM']]){const o=el('option','',label);o.value=value;memory.append(o);}memory.value=r.memory;field('적재 메모리',memory);
   const gpu=el('input');gpu.type='number';gpu.className='layout-gpu';gpu.min=0;gpu.max=31;gpu.value=r.gpu??0;gpu.disabled=r.memory!=='gpu';field('GPU 번호',gpu);
@@ -2991,7 +2998,7 @@ function renderLayerLayout(rows){
   for(const input of [structure,experts,engram])input.addEventListener('change',()=>{describe();layoutSummary();dirty();});
   let models=[],ticket=0;
   function describe(){const m=(infos[index].model=models.find(x=>x.id===(own.value||layoutBaseId()))),base=infos.find(x=>x?.model)?.model,mismatch=m&&base&&['arch','embedding_length','layers'].some(k=>m[k]!=null&&base[k]!=null&&m[k]!==base[k]);infos[index].model=m;structure.options[0].textContent='자동 ('+(m?.structure==='moe'?'MoE':m?.structure==='dense'?'Dense':'미확인')+')';experts.disabled=!freeLayout()||(structure.value==='auto'?m?.structure:structure.value)==='dense';info.textContent=m?`${m.arch} · 구조 ${m.structure||'미확인'}${m.expert_count?' · 전문가 '+m.expert_count+'개/레이어':''} · ${m.layers==null?'레이어 수 미확인':`레이어 ${m.layers}개 (0–${m.layers-1})`}${m.file_layers?` · 이 파일: ${m.file_layers[0]}–${m.file_layers[1]-1}층`:''}${m.mtp_layers?` + MTP ${m.mtp_layers}개(마지막 구간에 자동 포함)`:''} · 폭 ${m.embedding_length??'미확인'}${mismatch?' · 구조가 다른 모델입니다. 저장은 허용하며 실행 시 텐서 호환 오류가 날 수 있습니다.':''}`:'이 구간의 원본 모델을 선택하십시오. 모델이 없으면 실행 시 오류가 납니다.';info.classList.toggle('model-warning',!!mismatch);box.classList.toggle('stratum-warning',!!mismatch);own.title=info.textContent;showFacts();}
-  async function fillModels(){const current=++ticket,keep=own.value;own.disabled=true;try{const result=await pcModels(pc.value);if(revision!==rowRevision||current!==ticket)return;models=result.models.filter(chatModel).filter(x=>!x.recipe_base);own.replaceChildren(def);for(const m of models){const o=el('option','',`${modelLabel(m,models)} · ${m.arch}`);o.value=m.id;own.append(o);}if(keep&&!models.some(m=>m.id===keep)){const o=el('option','',keep+' (해당 PC에서 미확인)');o.value=keep;own.append(o);}own.value=keep;for(const x of infos)x?.describe();layoutSummary();}catch(e){if(revision===rowRevision&&current===ticket){info.textContent='모델 목록 확인 실패: '+e.message;info.classList.add('model-warning');box.classList.add('stratum-warning');showFacts();}}finally{if(revision===rowRevision&&current===ticket)own.disabled=false;}}
+  async function fillModels(){if(remote){own.title='상대 PC의 모델 이름을 직접 입력하십시오.';layoutSummary();return;}const current=++ticket,keep=own.value;own.disabled=true;try{const result=await pcModels(pc.value);if(revision!==rowRevision||current!==ticket)return;models=result.models.filter(chatModel).filter(x=>!x.recipe_base);own.replaceChildren(def);for(const m of models){const o=el('option','',`${modelLabel(m,models)} · ${m.arch}`);o.value=m.id;own.append(o);}if(keep&&!models.some(m=>m.id===keep)){const o=el('option','',keep+' (해당 PC에서 미확인)');o.value=keep;own.append(o);}own.value=keep;for(const x of infos)x?.describe();layoutSummary();}catch(e){if(revision===rowRevision&&current===ticket){info.textContent='모델 목록 확인 실패: '+e.message;info.classList.add('model-warning');box.classList.add('stratum-warning');showFacts();}}finally{if(revision===rowRevision&&current===ticket)own.disabled=false;}}
   if(!freeLayout()){
    for(const control of [pick,pc,memory,gpu,structure,experts,...grid.querySelectorAll('input')])control.disabled=true;
    handle.onmousedown=null;handle.title='';
@@ -3001,7 +3008,7 @@ function renderLayerLayout(rows){
  });
  // a new layer goes to the bottom, starting where the last one ends
  const bottomActions=el('div','illama-bottom-actions');
- bottomActions.append(button('＋ 마지막에 실행 구간 추가',addLayer));
+ const addRange=button('＋ 구간 추가',addLayer);addRange.id='preset-add-range';addRange.disabled=!layerLayout.layers;bottomActions.append(addRange);
  host.append(facts);if(freeLayout())host.append(bottomActions);
  layoutSummary();
 }
@@ -3010,11 +3017,11 @@ function fillPresets(preferred){
  const sel=$('preset-list'),keep=preferred===undefined?sel.value:preferred;sel.replaceChildren();const empty=el('option','','프리셋 선택');empty.value='';sel.append(empty);
  for(const p of profile?.presets||[]){const o=el('option','',p.name);o.value=p.id;sel.append(o);}if((profile?.presets||[]).some(p=>p.id===keep))sel.value=keep;
  const chosen=(profile?.presets||[]).find(p=>p.id===sel.value);$('preset-load').disabled=!chosen||profileSaving;$('preset-delete').disabled=!chosen||profileSaving;
- $('preset-apply').disabled=!chosen||profileSaving||!profile?.capabilities?.local_full_model_presets;
+ $('preset-apply').disabled=!chosen||profileSaving||!profile?.capabilities?.local_full_model_presets||Array.isArray(chosen?.layout_rows);
  if(layerLayout)layoutSummary();
 }
 async function newPreset(){
- presetFeedback('');editingPreset='';selectedModel=sourceModels()[0]?.id||'';$('preset-name').value='';$('preset-spec-mode').value='';fillPresets('');
+ presetFeedback('');editingPreset='';selectedModel=sourceModels()[0]?.id||'';$('preset-name').value='';fillPresets('');
  if(!selectedModel){layerLayout={model:'',layers:0,pcs:[{id:'local',name:profile.name+' (이 PC)'},...state.nodes.map(n=>({id:n.id,name:n.name}))]};renderLayerLayout([]);$('layout-help').textContent='이 PC에 레이어 실행을 지원하는 모델을 등록하십시오.';$('layout-help').hidden=false;dirty(false);return;}
  const ticket=++layoutRevision;const data=await api('/api/layout/info',{id:'',model:selectedModel});if(ticket!==layoutRevision)return;
  layerLayout=data;renderLayerLayout(data.rows);dirty(false);
@@ -3022,15 +3029,16 @@ async function newPreset(){
 async function loadPreset(){
  const ident=$('preset-list').value,p=(profile?.presets||[]).find(p=>p.id===ident);if(!p||!await confirmDiscard())return;
  const ticket=++layoutRevision,data=await api('/api/layout/info',{id:'',model:ident});if(ticket!==layoutRevision)return;
- presetFeedback('');editingPreset=ident;selectedModel=p.base_model;layerLayout=data;$('preset-name').value=p.name;$('preset-spec-mode').value=p.spec_mode==='dflash2'?'dflash':p.spec_mode||'';renderLayerLayout(upgradeRows(data.rows,p.components).map(r=>({...r,model:r.model||p.base_model})));fillPresets(ident);dirty(false);
+ presetFeedback('');editingPreset=ident;selectedModel=p.base_model;layerLayout=data;$('preset-name').value=p.name;renderLayerLayout(upgradeRows(data.rows,p.components).map(r=>({...r,model:r.model||p.base_model})));fillPresets(ident);dirty(false);
 }
 async function savePreset(update){
  if(!layerLayout||profileSaving||$('preset-save').disabled)return;
  const rows=layoutValues(),known=new Set(sourceModels().map(m=>m.id));
- const source=[...rows].reverse().find(r=>r.pc==='local'&&known.has(r.model))?.model||rows.find(r=>known.has(r.model))?.model||selectedModel;
+ const plan=!localPresetRows(rows)&&profile?.capabilities?.preset_pc_layouts===true;
+ const source=plan?selectedModel:([...rows].reverse().find(r=>r.pc==='local'&&known.has(r.model))?.model||selectedModel);
  if(update&&(!editingPreset||$('preset-list').value!==editingPreset))throw Error('갱신할 프리셋을 먼저 불러오십시오.');
  profileSaving=true;layoutSummary();
- try{const result=await api('/api/presets/save',{id:'',name:$('preset-name').value,model:source,rows,spec_mode:$('preset-spec-mode').value,...(update?{preset_id:editingPreset}:{})});profile=result.profile;modelLists.clear();editingPreset=result.preset.id;selectedModel=result.preset.base_model;layerLayout.model=editingPreset;fillPresets(editingPreset);dirty(false);presetFeedback(`${result.preset.name} 프리셋을 저장했습니다.`);}
+ try{const result=await api('/api/presets/save',{id:'',name:$('preset-name').value,model:source,rows,...(plan?{plan_only:true}:{}),...(update?{preset_id:editingPreset}:{})});profile=result.profile;modelLists.clear();editingPreset=result.preset.id;selectedModel=result.preset.base_model;layerLayout.model=editingPreset;fillPresets(editingPreset);dirty(false);presetFeedback(`${result.preset.name} 프리셋을 저장했습니다.`);}
  finally{profileSaving=false;fillPresets(editingPreset||undefined);}
 }
 $('preset-list').onchange=()=>fillPresets();
@@ -3038,7 +3046,7 @@ $('preset-apply').onclick=()=>action(async()=>{
  const id=$('preset-list').value;
  if(!id||profileSaving)return;
  const chosen=profile?.presets.find(p=>p.id===id);
- if(!chosen||!confirm(chosen.name+' 프리셋을 이 PC에 적재하시겠습니까? 실행 중인 모델을 교체합니다.'))return;
+ if(!chosen||Array.isArray(chosen.layout_rows)||!confirm(chosen.name+' 프리셋을 이 PC에 적재하시겠습니까? 실행 중인 모델을 교체합니다.'))return;
  profileSaving=true;fillPresets(id);
  try{
   const result=await api('/api/presets/apply',{preset_id:id});
@@ -3058,10 +3066,9 @@ $('preset-save').onclick=()=>action(()=>savePreset(false));$('preset-update').on
 $('preset-new').onclick=()=>action(async()=>{if(await confirmDiscard())await newPreset();});
 $('preset-reload').onclick=()=>action(async()=>{if(await confirmDiscard()){clearDraft();await loadProfile();}});
 $('preset-name').oninput=()=>dirty();
-$('preset-spec-mode').onchange=()=>{dirty();layoutSummary();};
 async function loadProfile(){
  const ticket=++profileRevision;const r=await api('/api/profile/info',{id:''});if(ticket!==profileRevision)return;
- profile=r;$('layout-support').hidden=freeLayout();modelLists.clear();const m=r.memory||{};$('preset-owner').textContent=`${r.name} · RAM ${m.ram_total??'미확인'} GiB${r.loaded_model?` · 실행 중: ${r.loaded_model}`:''}`;if(!await restoreDraft().catch(()=>false))await newPreset();
+ profile=r;$('layout-support').textContent=r.capabilities?.preset_pc_layouts===true?'PC별 배치를 저장할 수 있습니다. 여러 PC에 배정한 구성은 배치 계획으로 저장됩니다.':$('layout-support').textContent;$('layout-support').hidden=freeLayout()&&!r.capabilities?.preset_pc_layouts;modelLists.clear();const m=r.memory||{};$('preset-owner').textContent=`${r.name} · RAM ${m.ram_total??'미확인'} GiB${r.loaded_model?` · 실행 중: ${r.loaded_model}`:''}`;if(!await restoreDraft().catch(()=>false))await newPreset();
 }
 function fillSettings(){loadProfile().catch(e=>notice(e.message,true));}
 

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from basalama.cluster import ClusterCoordinator
 from basalama.presets import PresetStore
 from basalama_app import make_unified_handler
 
@@ -16,7 +17,7 @@ class BasalamaManagerPresetTest(TestCase):
         self.model = {"id": "sample", "arch": "qwen4exp", "layers": 40, "path": "sample.gguf"}
         self.session = SimpleNamespace(status=lambda: {"loaded": False}, load=Mock(return_value={"loaded": True}))
         ctl = SimpleNamespace(
-            session=self.session, presets=self.store,
+            session=self.session, presets=self.store, cluster=ClusterCoordinator(Path(tmp.name) / "nodes.json"),
             catalog=SimpleNamespace(get=lambda mid: self.model if mid == "sample" else None,
                                     refresh=lambda: {"sample": self.model}),
             config=SimpleNamespace(modules_dir=Path(tmp.name)),
@@ -85,6 +86,36 @@ class BasalamaManagerPresetTest(TestCase):
         self.assertEqual(code, 200, applied)
         self.assertEqual(self.session.load.call_args.kwargs["spec_mode"], "dflash")
         self.assertEqual(self.session.load.call_args.kwargs["mtp"], "dflash-module")
+
+    def test_remote_pc_register_plan_roundtrip_and_cannot_apply_as_local(self):
+        code, reg = self.post("nodes/save", {"name": "rear", "url": "http://192.168.137.177:19542"})
+        self.assertEqual(code, 200, reg)
+        peer = reg["node"]["id"]
+        self.assertEqual(self.post("layout/info", {"model": "sample"})[1]["pcs"][-1],
+                         {"id": peer, "name": "rear"})
+        self.assertEqual(self.post("layout/models", {"pc": peer})[1]["models"], [])
+        rows = [{**self.local, "end": 20}, {**self.local, "pc": peer, "model": "other-rear", "start": 20}]
+        payload = {"model": "sample", "name": "Split", "rows": rows, "plan_only": True}
+        code, saved = self.post("presets/save", payload)
+        self.assertEqual(code, 200, saved)
+        pid = saved["preset"]["id"]
+        self.assertEqual(self.post("layout/info", {"model": pid})[1]["rows"], rows)
+        self.assertEqual(self.post("presets/apply", {"preset_id": pid})[0], 400)
+        self.session.load.assert_not_called()
+        for invalid in ({**rows[1], "start": 21}, {**rows[1], "pc": "removed"}, {**rows[1], "end": 39}):
+            self.assertEqual(self.post("presets/save", {**payload, "rows": [rows[0], invalid]})[0], 400)
+
+    def test_draft_mode_inferred_without_frontend_selector(self):
+        payload = {"model": "sample", "name": "Inferred", "rows": [
+            {**self.local, "draft_model": {"module": "draft-asset"}}]}
+        with patch("basalama_app.module_library", return_value={"mtp": [{"id": "draft-asset", "method": "dflash"}]}):
+            code, data = self.post("presets/save", payload)
+        self.assertEqual(code, 200, data)
+        self.assertEqual(data["preset"]["spec_mode"], "dflash")
+        pid = data["preset"]["id"]
+        code, updated = self.post("presets/save", {**payload, "preset_id": pid})
+        self.assertEqual(code, 200, updated)
+        self.assertEqual(updated["preset"]["spec_mode"], "dflash")
 
     def test_external_mtp_preset_roundtrips_without_embedded_flag(self):
         payload = {"model": "sample", "name": "MTP", "spec_mode": "mtp",
