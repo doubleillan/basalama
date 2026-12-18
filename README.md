@@ -104,6 +104,8 @@ During a supported generation with those same settings, localhost Chat can offer
 
 #### Native two-PC test in Manager (opt-in)
 
+**Integrated worker.** On the rear PC, place its config in `.local/native_worker.json` (or pass `--native-worker-config`). The normal app owns the private authenticated listener, and closes it when the app exits. Set `host` to the rear's private address, `front_host` to the one allowed front address, and `port` to a dedicated inference port. With only these fields the worker is connection-only. Local administrators can opt into loading a locally configured model when the app starts by supplying the existing rear model settings and `load_model_on_start: true`. A network peer cannot choose or start a model. The front can read its existing split settings from `.local/native_front.json` instead of requiring a CLI flag. Both apps accept the inference-only key in `BASALAMA_STAGE_KEY` or their local `.local/native_stage.key` file. Keep this file out of Git and accessible only to the local operator. PC telemetry is unchanged.
+
 **Connection only.** Use the existing configured private IPv4 endpoint and the same process-local `BASALAMA_STAGE_KEY` on both PCs (32–128 UTF-8 bytes). The key stays out of JSON. Do not start a second listener on an occupied port. These commands are for an authorized private LAN session. They do not discover peers or launch remote processes.
 
 - A worker with no model uses `python -m basalama.stage_link worker worker.json`. Its local JSON contains only `host` (its own private bind IP), `port`, and `front_host` (the one allowed front IP). It accepts a signed link check and rejects model operations. It cannot load models. A current model-serving worker already implements the same check.

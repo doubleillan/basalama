@@ -19,6 +19,7 @@ import threading
 import time
 import urllib.parse
 import webbrowser
+from contextlib import ExitStack
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,8 @@ from basalama.controller import BasalamaController
 from basalama.config import LOCAL_DIR
 from basalama.status_worker import make_status_server, status_key
 from basalama.manager_native_split import ManagerNativeSplit, NativeSplitSettings
+from basalama.managed_worker import ManagedWorker, configured_key, rear_config
+from basalama.stage_link import read_settings
 from basalama.modules import library as module_library
 
 
@@ -389,6 +392,9 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                             "paths": controller.paths_info(),
                             "capabilities": {"pc_exec_settings": False, "global_lru_policy": False},
                             "status": st,
+                            "native_worker": (controller.native_worker.status() if getattr(controller, "native_worker", None)
+                                              else {"phase": getattr(controller, "native_worker_phase", "not_configured"),
+                                                    "model_ready": False}),
                             **({"native_split": {"model": native_split.settings.model, "token": native_split_token}}
                                if native_split is not None and self._native_split_origin() else {}),
                         }
@@ -668,6 +674,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--engine", default=None, help="Override basalt.exe path")
     p.add_argument("--native-split-config", type=Path, default=None,
                    help="Opt-in Manager native split test: local JSON (host, port; optionally model, cut, context); requires BASALAMA_STAGE_KEY")
+    p.add_argument("--native-worker-config", type=Path, default=None,
+                   help="Optional integrated rear worker configuration; defaults to .local/native_worker.json if present")
     p.add_argument("--no-browser", action="store_true", help="Do not open browser automatically")
     args = p.parse_args(argv)
 
@@ -678,8 +686,26 @@ def main(argv: list[str] | None = None) -> int:
     import illama_chat as chat  # type: ignore
 
     controller = BasalamaController(args.models_dir, args.modules_dir, args.engine)
-    native_split = (ManagerNativeSplit(controller.session, NativeSplitSettings.from_file(args.native_split_config))
-                    if args.native_split_config is not None else None)
+    front_config = args.native_split_config or LOCAL_DIR / "native_front.json"
+    native_split = None
+    if args.native_split_config is not None or front_config.is_file():
+        try:
+            native_split = ManagerNativeSplit(controller.session,
+                NativeSplitSettings.parse(read_settings(front_config), configured_key(LOCAL_DIR)))
+        except (TypeError, OSError, ValueError):
+            if args.native_split_config is not None:
+                raise
+            print("Basalama native front configuration is invalid; ordinary chat is still available.", flush=True)
+    controller.native_worker = None
+    controller.native_worker_phase = "not_configured"
+    worker_config = args.native_worker_config or LOCAL_DIR / "native_worker.json"
+    if args.native_worker_config is not None or worker_config.is_file():
+        try:
+            worker_settings, worker_allowed, worker_preload = rear_config(worker_config, configured_key(LOCAL_DIR))
+            controller.native_worker = ManagedWorker(controller.session, worker_settings, worker_allowed, worker_preload)
+        except (KeyError, TypeError, OSError, ValueError):
+            controller.native_worker_phase = "invalid_configuration"
+            print("Basalama native worker configuration is invalid; ordinary chat is still available.", flush=True)
     chat.UNIFIED_CONTROLLER = controller
 
     api_server = make_api_server(controller.session, "127.0.0.1", args.api_port)
@@ -711,8 +737,16 @@ def main(argv: list[str] | None = None) -> int:
         webbrowser.open(gui_url)
 
     try:
-        while all(t.is_alive() for t in threads):
-            threading.Event().wait(1.0)
+        with ExitStack() as local_services:
+            if controller.native_worker is not None:
+                try:
+                    local_services.enter_context(controller.native_worker.run())
+                except OSError:
+                    controller.native_worker_phase = "listener_failed"
+                    controller.native_worker = None
+                    print("Basalama native worker could not bind its configured address.", flush=True)
+            while all(t.is_alive() for t in threads):
+                threading.Event().wait(1.0)
     except KeyboardInterrupt:
         pass
     finally:

@@ -75,8 +75,10 @@ def runtime(app, plan):
     if not node:
         raise PresetError("저장된 후단 PC의 등록이 없습니다. Manager에서 PC 등록을 확인하세요.")
     split = getattr(app, "native_split", None)
-    if not split or not split.settings.model:
+    if not split:
         raise PresetError("분산 추론 작업기 미설정. PC 상태 조회가 되더라도 추론 작업기가 따로 연결돼야 합니다.")
+    if not split.settings.model:
+        raise PresetError("분산 작업기가 연결 확인 전용으로 설정돼 있습니다. 추론용 모델은 준비되지 않았습니다.")
     from .status_worker import registration_host
     s = split.settings
     url = node.get("url", "")
