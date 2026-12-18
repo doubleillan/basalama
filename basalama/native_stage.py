@@ -71,6 +71,39 @@ def exact_int(value, low, high):
     return value
 
 
+def _stage_process_env(command):
+    """Ensure Windows child processes can locate CUDA runtime DLLs (e.g. cublas64_13.dll) beside basalt.exe or in CUDA_PATH."""
+    if os.name != "nt" or not command:
+        return None
+    env = os.environ.copy()
+    extras = []
+    try:
+        exe_dir = Path(command[0]).resolve().parent
+        if exe_dir.is_dir():
+            extras.append(str(exe_dir))
+    except OSError:
+        pass
+    cuda_path = env.get("CUDA_PATH")
+    if cuda_path:
+        for sub in ("bin\\x64", "bin"):
+            cand = Path(cuda_path) / sub
+            if cand.is_dir():
+                extras.append(str(cand))
+    toolkit_root = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+    if toolkit_root.is_dir():
+        for ver in sorted(toolkit_root.iterdir(), reverse=True):
+            for sub in ("bin\\x64", "bin"):
+                cand = ver / sub
+                if cand.is_dir():
+                    extras.append(str(cand))
+    if not extras:
+        return None
+    cur = env.get("PATH", "")
+    prefix = os.pathsep.join(dict.fromkeys(extras))
+    env["PATH"] = f"{prefix}{os.pathsep}{cur}" if cur else prefix
+    return env
+
+
 class NativeStage:
     def __init__(self, command, stage, timeout=120):
         require(stage in (1, 2, 3), "invalid stage")
@@ -78,7 +111,8 @@ class NativeStage:
         self.timeout = timeout
         self.broken = False
         with phase("native_spawn"):
-            self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            env=_stage_process_env(command))
         mark("native_pid", "observed", self.process.pid)
         self.lines = queue.Queue(maxsize=64)
         self.reader = threading.Thread(target=self._read, daemon=True)

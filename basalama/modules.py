@@ -227,16 +227,23 @@ def library(catalog: ModelCatalog) -> dict[str, list[dict[str, Any]]]:
         for p in _walk_attachments(attachments / sub, (".gguf",)):
             add("mtp", p, method)
 
-    # Expert placement ranks
-    rank_root = attachments / "rank"
-    if rank_root.is_dir():
-        for p in _walk_attachments(rank_root, (".bin", ".prof")):
+    # Expert placement ranks: attachments/rank, model directories (e.g. DeepSeek-1214/*.prof), and shipped data/profiles.
+    from .config import REPO_ROOT
+    rank_roots = [attachments / "rank", catalog.config.models_dir, REPO_ROOT / "data" / "profiles"]
+    for root in rank_roots:
+        if not root or not root.is_dir():
+            continue
+        for p in _walk_attachments(root, (".bin", ".prof")):
+            # Avoid scanning non-rank binaries outside attachments/rank.
+            if root != attachments / "rank" and p.suffix.lower() != ".prof":
+                continue
             try:
                 info = inspect_rank_file(p)
                 add("rank", p, info["format"], extra=info)
             except (OSError, ValueError, struct.error):
-                # Keep unparsed .prof or non-STRP files visible as unchecked rather than crashing
-                add("rank", p, "profile" if p.suffix.lower() == ".prof" else "unknown")
+                if root == attachments / "rank":
+                    # Keep unparsed .prof or non-STRP files visible as unchecked rather than crashing
+                    add("rank", p, "profile" if p.suffix.lower() == ".prof" else "unknown")
 
     return {k: list(v.values()) for k, v in groups.items()}
 
@@ -390,6 +397,16 @@ def view(catalog: ModelCatalog, model: dict[str, Any]) -> dict[str, Any]:
     }
     for kind, rows in lib.items():
         annotated = []
+        if kind == "engram" and model.get("engram_embedded"):
+            annotated.append({
+                "id": "embedded",
+                "label": "내장 Engram (본체 포함)",
+                "path": model["path"],
+                "relpath": "embedded",
+                "method": "embedded",
+                "compatibility": "compatible",
+                "reason": "본체 모델 파일에 Engram(PLE) 테이블이 내장되어 있습니다.",
+            })
         for row in rows:
             if kind == "engram":
                 state, reason = check_engram_compatibility(model, row)
@@ -490,7 +507,11 @@ def apply(
         kind: {"id": row["id"], "label": row["label"], "path": row["path"], "reason": row["reason"]}
         for kind, row in selected.items()
     }
-    result["engram_path"] = selected["engram"]["path"] if "engram" in selected else None
+    result["engram_path"] = (
+        selected["engram"]["path"]
+        if "engram" in selected and selected["engram"].get("method") != "embedded"
+        else None
+    )
     result["mmproj_path"] = selected["mmproj"]["path"] if "mmproj" in selected else None
     result["mtp_path"] = selected["mtp"]["path"] if "mtp" in selected else None
     result["rank_path"] = selected["rank"]["path"] if "rank" in selected else None

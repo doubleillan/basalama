@@ -49,16 +49,19 @@ def _target(plan, options, current):
 
 def view(app, route):
     preset, plan = _preset(app, route)
-    last_pc = next((n.get("name") for n in app.cluster.list_nodes() if n.get("id") == plan.peer), None)
+    nodes = {n.get("id"): n.get("name") for n in app.cluster.list_nodes() if isinstance(n, dict)}
+    last_row = preset["layout_rows"][-1]
+    last_pc = "이 PC" if last_row.get("pc") == "local" else (nodes.get(last_row.get("pc")) or "후단")
     public = {
         "mtp": [{"id": "none", "label": "분산 미지원"}],
-        "mtp_target": {"pc_name": last_pc or "후단", "layer_label": f"{plan.cut}–{plan.layers - 1}층", "disabled": True},
+        "mtp_target": {"pc_name": last_pc, "layer_label": f"{last_row['start']}–{last_row['end'] - 1}층", "disabled": True},
     }
-    front = preset["layout_rows"][0]
-    if _has_front_engram(app, plan):
+    local_rows = [r for r in preset["layout_rows"] if r.get("pc") == "local"]
+    front = local_rows[0] if local_rows else preset["layout_rows"][0]
+    if local_rows and local_rows[0].get("start") == 0 and _has_front_engram(app, plan):
         chosen = front.get("engram") or []
         public["engram_targets"] = [_target(plan, _engram_choices(app, plan), chosen[0] if chosen else "auto")]
-    if _has_front_rank(app, plan):
+    if local_rows and _has_front_rank(app, plan):
         public["rank_targets"] = [_target(plan, _rank_choices(app, plan), front.get("expert_rank") or "auto")]
     kv = getattr(plan, "kv_cache", "fp16")
     return {"route_model": route, "model": plan.model, "native": True, "kv_v": False, "kv_types": [kv],

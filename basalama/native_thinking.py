@@ -8,8 +8,9 @@ import re
 # Only these native model families use the Qwen ChatML prompt supported by
 # this adapter. The adapter can open or close the thought, not enforce a budget.
 QWEN_PROMPT_ARCHES = frozenset(("qwen4exp", "qwen35", "qwen35moe"))
+GEMMA4_ARCH = "gemma4"
 DEEPSEEK_ARCH = "deepseek41"
-PROMPT_TOGGLE_ARCHES = QWEN_PROMPT_ARCHES | {DEEPSEEK_ARCH}
+PROMPT_TOGGLE_ARCHES = QWEN_PROMPT_ARCHES | {GEMMA4_ARCH, DEEPSEEK_ARCH}
 DEEPSEEK_EFFORTS = {"low": 50, "medium": 75, "high": 75, "xhigh": 100, "max": 100}
 DEEPSEEK_EFFORT_RANGE = {"min": 1, "max": 100, "initial": 75}
 FLASH_EFFORTS = ("low", "medium", "xhigh")
@@ -84,7 +85,7 @@ def local_thinking_wire(body: dict, *, arch: str | None = None,
         if arch is not None and arch not in PROMPT_TOGGLE_ARCHES:
             raise ValueError("이 모델의 Basalama 실행 경로는 사고 끄기를 지원하지 않습니다.")
         return False
-    if True in choices and arch in QWEN_PROMPT_ARCHES:
+    if True in choices and arch in (QWEN_PROMPT_ARCHES | {GEMMA4_ARCH}):
         return True
     # DeepSeek's default prompt already opens the thought.
     return next(iter(efforts), None)

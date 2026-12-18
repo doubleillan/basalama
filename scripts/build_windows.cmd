@@ -129,6 +129,17 @@ if errorlevel 1 exit /b 1
 cmake --build "%BUILD_DIR%" --target %TARGETS% -j %JOBS%
 if errorlevel 1 exit /b 1
 
+:: Bundle required CUDA runtime DLLs beside bin\basalt.exe for portable deployment across PCs
+if not "%CUDA_PATH%"=="" (
+    for %%D in ("%CUDA_PATH%\bin\x64" "%CUDA_PATH%\bin") do (
+        if exist "%%~D\cublas64_*.dll" (
+            copy /y "%%~D\cublas64_*.dll" "bin\" >nul 2>&1
+            copy /y "%%~D\cublasLt64_*.dll" "bin\" >nul 2>&1
+            copy /y "%%~D\cudart64_*.dll" "bin\" >nul 2>&1
+        )
+    )
+)
+
 echo.
 echo [OK] Build complete. Generated executables in bin\:
 dir /b bin\*.exe 2>nul

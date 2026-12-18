@@ -226,6 +226,8 @@ def format_chatml_prompt(
 
     if arch == "gemma4":
         parts = ["<bos>"]
+        want_think = think is True
+        injected_think = False
         for msg in messages:
             role = str(msg.get("role") or "user")
             if role == "assistant":
@@ -239,13 +241,25 @@ def format_chatml_prompt(
                 )
             else:
                 content = str(raw_content or "")
-            turn(f"<|turn>{role}\n", content, "<turn|>\n")
+            if want_think and not injected_think and role == "system":
+                turn(f"<|turn>{role}\n<|think|>", content, "<turn|>\n")
+                injected_think = True
+            else:
+                turn(f"<|turn>{role}\n", content, "<turn|>\n")
+        if want_think and not injected_think:
+            parts.insert(1, "<|turn>system\n<|think|><turn|>\n")
+            if plain_spans is not None:
+                shift = len("<|turn>system\n<|think|><turn|>\n")
+                plain_spans[:] = [(a + shift, b + shift) for a, b in plain_spans]
         if continue_final is not None:
             if parts and parts[-1].endswith("<turn|>\n"):
                 parts[-1] = parts[-1][: -len("<turn|>\n")]
             return "".join(parts)
         if add_generation_prompt:
-            parts.append("<|turn>model\n")
+            if think is False:
+                parts.append("<|turn>model\n<|channel>thought\n<channel|>")
+            else:
+                parts.append("<|turn>model\n")
         return "".join(parts)
 
     parts = []

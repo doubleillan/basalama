@@ -137,7 +137,7 @@ class BasalamaController:
 
         mv = view_modules(self.catalog, model)
         own = dict(self._model_settings.get(model["id"], {}))
-        default_engram_id = self.session.pick_default_engram(model) or "none"
+        default_engram_id = self.session.pick_default_engram(model) or ("embedded" if model.get("engram_embedded") else "none")
         default_engram_label = next((r["label"] for r in mv["engram"] if r["id"] == default_engram_id), "없음")
         native_pack = model.get("arch") == "deepseek41" and model.get("format") == "basalt-pack"
         embedded_dspark = native_pack and model.get("dspark_embedded") is True

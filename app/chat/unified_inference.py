@@ -463,20 +463,21 @@ class UnifiedLocalInference:
 
 class UnifiedThinkingRegistry(IllamaThinkingRegistry):
     def _discover(self, model):
-        from basalama.native_thinking import DEEPSEEK_ARCH, DEEPSEEK_EFFORT_RANGE, FLASH_EFFORTS, QWEN_PROMPT_ARCHES, flash_effort_model
+        from basalama.native_thinking import (DEEPSEEK_ARCH, DEEPSEEK_EFFORT_RANGE, FLASH_EFFORTS,
+                                              GEMMA4_ARCH, QWEN_PROMPT_ARCHES, flash_effort_model)
         from thinking_controls import controls
         if not is_api_model(model):
             route = self.local().nodes.resolve_model("local", model)
             if route.startswith(preset_chat.PREFIX):
                 plan = preset_chat.resolve(controller(), route)
-                qwen = plan.arch in QWEN_PROMPT_ARCHES
-                levels = [False, *FLASH_EFFORTS] if plan.flash_effort else [True, False] if qwen else []
+                toggle_prompt = plan.arch in (QWEN_PROMPT_ARCHES | {GEMMA4_ARCH})
+                levels = [False, *FLASH_EFFORTS] if plan.flash_effort else [True, False] if toggle_prompt else []
                 default = "xhigh" if plan.flash_effort and (plan.think is True or plan.think is None) else plan.think
                 info = controls(levels, default=default, source="basalama-split")
                 info["choices"][0]["label"] = info["choices"][0]["label"].replace("모델 기본값", "프리셋 기본값")
                 info["context_limit"] = plan.context
                 info["note"] = ("모델 프롬프트의 사고 강도를 바꿉니다. 사고 토큰 수를 고정하지 않습니다."
-                                if plan.flash_effort else "사고 켜기·끄기만 지원합니다." if qwen
+                                if plan.flash_effort else "사고 켜기·끄기만 지원합니다." if toggle_prompt
                                 else "사고 설정을 지원하지 않습니다.")
                 app = controller()
                 try:
@@ -502,9 +503,9 @@ class UnifiedThinkingRegistry(IllamaThinkingRegistry):
                                          source="basalama-deepseek-prompt",
                                          numeric_range=DEEPSEEK_EFFORT_RANGE),
                                 note="사고 강도를 프롬프트에 반영합니다. 사고 토큰 수는 제한하지 않습니다.")
-                qwen_prompt = arch in QWEN_PROMPT_ARCHES
-                return dict(controls([True, False] if qwen_prompt else [], source="basalama-native-prompt"),
-                            note=("단독 채팅에서 사고 켜기·끄기만 지원합니다. 단계·숫자 강도는 지원하지 않습니다." if qwen_prompt
+                toggle_prompt = arch in (QWEN_PROMPT_ARCHES | {GEMMA4_ARCH})
+                return dict(controls([True, False] if toggle_prompt else [], source="basalama-native-prompt"),
+                            note=("단독 채팅에서 사고 켜기·끄기만 지원합니다. 단계·숫자 강도는 지원하지 않습니다." if toggle_prompt
                                   else "이 실행 경로는 사고 강도 설정을 지원하지 않습니다."))
             return controls()
         return super()._discover(model)

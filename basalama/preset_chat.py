@@ -3,7 +3,7 @@ from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
 from .native_stage import StageError
-from .native_thinking import QWEN_PROMPT_ARCHES, flash_effort_model, local_thinking_wire
+from .native_thinking import GEMMA4_ARCH, QWEN_PROMPT_ARCHES, flash_effort_model, local_thinking_wire
 from . import split_engram, split_rank, stage_model
 
 PREFIX = "saved-preset/"
@@ -104,7 +104,7 @@ def layout(app, preset):
             rank_id = split_rank.selector(local_rows[0], {}, model) if local_rows else None
     except (split_engram.SplitEngramError, split_rank.SplitRankError) as exc:
         raise PresetError(str(exc)) from None
-    think = preset.get("think") if arch in QWEN_PROMPT_ARCHES else None
+    think = preset.get("think") if arch in (QWEN_PROMPT_ARCHES | {GEMMA4_ARCH}) else None
     flash = flash_effort_model(model)
     if think is not None and type(think) is not bool:
         try:
