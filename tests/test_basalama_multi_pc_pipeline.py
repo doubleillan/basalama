@@ -199,3 +199,72 @@ def test_split_kv_and_vram_guard():
     assert guarded is not None and 20480 <= guarded < 131072
     assert stage_model.auto_kv_resident_cells("qwen4exp", "k8v4", 131072, free_vram_mib=9500) is None
     assert stage_model.auto_kv_resident_cells("qwen35", "nvfp4", 131072, free_vram_mib=9500) is None
+
+
+def test_front_and_rear_load_concurrently():
+    import threading
+    from unittest.mock import MagicMock, patch
+    from basalama.manager_native_split import ManagerNativeSplit, NativeSplitSettings
+
+    events = []
+    front_started = threading.Event()
+
+    class FakePeer:
+        def __init__(self):
+            self.timeout = 5
+            self.sock = None
+            self.calls = 0
+
+        def call(self, req):
+            op = req.get("op")
+            if op == "describe":
+                if not front_started.is_set():
+                    return {"error": "model not ready"}
+                return {"protocol": 1, "model": "mid", "layers": 4, "lo": 2, "hi": 4, "cut": 2, "width": 4, "context": 128}
+            if op == "prepare":
+                events.append("rear_prepare_kicked")
+                if not front_started.is_set():
+                    return {"status": "loading"}
+                return {"status": "ready"}
+            return {}
+
+        def close(self):
+            pass
+
+    settings = NativeSplitSettings(model="m", host="192.168.1.2", port=19549, cut=2, context=128, key=b"k" * 32)
+    split = ManagerNativeSplit(MagicMock(), settings)
+    fake_peer = FakePeer()
+    fake_tok = MagicMock()
+    fake_tok.encode.return_value = [1, 2]
+
+    def fake_native_stage(cmd, stage, timeout=900):
+        events.append("front_native_started")
+        front_started.set()
+        ns = MagicMock()
+        ns.shape = {"lo": 0, "hi": 2, "width": 4, "context": 128}
+        return ns
+
+    fake_cfg = MagicMock()
+    fake_cfg.default_engine_exe = MagicMock()
+    fake_cfg.default_engine_exe.is_file.return_value = True
+    fake_cfg.cache_dir = Path(".")
+    fake_cat = MagicMock()
+
+    from contextlib import nullcontext
+    split.session.reserve_idle_engine.return_value = nullcontext((fake_cfg, fake_cat))
+
+    with (
+        patch.object(split, "_peer", return_value=fake_peer),
+        patch.object(split, "_model", return_value=({"arch": "qwen4exp", "path": "m.gguf", "layers": 4}, 4, "mid", None)),
+        patch("basalama.manager_native_split.apply_modules", return_value={"path": "m.gguf", "engram_path": "e.gguf"}),
+        patch("basalama.manager_native_split._load_basalt_tokenizer", return_value=fake_tok),
+        patch("basalama.manager_native_split.stage_engine_options"),
+        patch("basalama.manager_native_split.open_model_reference", return_value=nullcontext(MagicMock(manifest_path=Path("x.basalt")))),
+        patch("basalama.manager_native_split.stage_model.command", return_value=["basalt"]),
+        patch("basalama.manager_native_split.NativeStage", side_effect=fake_native_stage),
+        patch("basalama.manager_native_split._split_session", return_value=nullcontext(MagicMock())),
+    ):
+        with split._running([{"role": "user", "content": "hi"}], 4, False):
+            pass
+
+    assert events == ["rear_prepare_kicked", "front_native_started"]

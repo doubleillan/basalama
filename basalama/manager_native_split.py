@@ -9,6 +9,7 @@ import os
 import socket
 import struct
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -230,26 +231,50 @@ class ManagerNativeSplit:
         s = self.settings
         return probe(Endpoint(s.host, s.port, s.key))
 
-    def _prepare_peer(self, peer, *, cancel=None, wait_while=None):
+    def _prepare_request(self):
         s = self.settings
         request = dict(op="prepare", model=s.model, cut=s.cut, context=s.context)
         if s.kv_cache != "fp16":
             request["kv_cache"] = s.kv_cache
+        return request
+
+    @staticmethod
+    def _check_prepare_reply(reply):
+        status = reply.get("status")
+        if reply.get("error") == "model or topology mismatch":
+            raise StageError("후단의 허용 모델·레이어 범위·컨텍스트가 일치하지 않습니다.")
+        if status == "model_failed":
+            raise StageError("후단 모델 준비 실패")
+        if status == "worker_busy":
+            raise StageError("후단 PC에서 다른 모델을 사용 중입니다.")
+        if status not in ("loading", "ready"):
+            raise StageError("후단이 이 프리셋의 원격 준비를 허용하지 않습니다.")
+        return status
+
+    def _kick_prepare_peer(self, peer, *, cancel=None):
+        if cancel:
+            cancel()
+        request = self._prepare_request()
+        status = self._check_prepare_reply(peer.call(request))
+        if status == "ready":
+            row = peer.call({"op": "describe"})
+            if row == {"error": "model not ready"}:
+                raise StageError("후단 모델 준비 실패")
+            return "ready", row
+        return "loading", None
+
+    def _prepare_peer(self, peer, *, cancel=None, wait_while=None, already_kicked=False):
+        request = self._prepare_request()
         deadline = time.monotonic() + 905
-        row = None
+        first = already_kicked
         while True:
             if cancel:
                 cancel()
-            reply = peer.call(request)
-            status = reply.get("status")
-            if reply.get("error") == "model or topology mismatch":
-                raise StageError("후단의 허용 모델·레이어 범위·컨텍스트가 일치하지 않습니다.")
-            if status == "model_failed":
-                raise StageError("후단 모델 준비 실패")
-            if status == "worker_busy":
-                raise StageError("후단 PC에서 다른 모델을 사용 중입니다.")
-            if status not in ("loading", "ready"):
-                raise StageError("후단이 이 프리셋의 원격 준비를 허용하지 않습니다.")
+            if first:
+                first = False
+                status = "loading"
+            else:
+                status = self._check_prepare_reply(peer.call(request))
             if time.monotonic() >= deadline:
                 raise StageError("후단 모델 준비 시간 초과")
             if status == "loading":
@@ -262,7 +287,7 @@ class ManagerNativeSplit:
             if row != {"error": "model not ready"} and (wait_while is None or not wait_while(row)):
                 return row
 
-    def _preflight(self, resources, *, prepare_worker=False, before_prepare=None, cancel=None):
+    def _preflight(self, resources, *, prepare_worker=False, before_prepare=None, cancel=None, wait_for_prepare=True):
         if self.settings.model is None:
             raise ValueError("연결 전용 설정입니다. 모델과 분할 설정이 필요합니다.")
         if cancel:
@@ -278,7 +303,13 @@ class ManagerNativeSplit:
                 cancel()
             if before_prepare is not None:
                 before_prepare()
-            row = self._prepare_peer(peer, cancel=cancel)
+            if not wait_for_prepare:
+                status, ready_row = self._kick_prepare_peer(peer, cancel=cancel)
+                if status == "loading":
+                    return peer, None
+                row = ready_row
+            else:
+                row = self._prepare_peer(peer, cancel=cancel)
         if row == {"error": "model not ready"}:
             raise StageError("작업기 연결 및 인증 성공 · 모델 미준비")
         if type(row.get("protocol")) is not int or row["protocol"] != 1:
@@ -349,30 +380,44 @@ class ManagerNativeSplit:
                "prompt_eval_duration": prompt_ns, "eval_duration": eval_ns,
                "done_reason": "length" if generated == count else "stop"}
 
-    def _prepare_segment_peer(self, peer, model, segments, context, kv_cache, *, cancel=None):
-        request = dict(op="prepare", model=model, context=context,
-                       segments=[[int(lo), int(hi)] for lo, hi in segments])
+    def _kick_segment_peer(self, peer, model, segments, context, kv_cache, *, cancel=None):
+        if cancel:
+            cancel()
+        expected_segs = [[int(lo), int(hi)] for lo, hi in segments]
+        row = peer.call({"op": "describe"})
+        if (isinstance(row, dict) and row.get("protocol") == 2
+                and row.get("segments") == expected_segs and row.get("context") == context):
+            return "ready", row
+        request = dict(op="prepare", model=model, context=context, segments=expected_segs)
         if kv_cache != "fp16":
             request["kv_cache"] = kv_cache
+        status = self._check_prepare_reply(peer.call(request))
+        if status == "ready":
+            row = peer.call({"op": "describe"})
+            if (isinstance(row, dict) and row.get("protocol") == 2
+                    and row.get("segments") == expected_segs and row.get("context") == context):
+                return "ready", row
+            raise StageError("후단 모델 준비 실패")
+        return "loading", None
+
+    def _prepare_segment_peer(self, peer, model, segments, context, kv_cache, *, cancel=None, already_kicked=False):
         expected_segs = [[int(lo), int(hi)] for lo, hi in segments]
+        request = dict(op="prepare", model=model, context=context, segments=expected_segs)
+        if kv_cache != "fp16":
+            request["kv_cache"] = kv_cache
         deadline = time.monotonic() + 905
+        first = already_kicked
         while True:
             if cancel:
                 cancel()
+            if first:
+                first = False
+                time.sleep(0.5)
             row = peer.call({"op": "describe"})
             if (isinstance(row, dict) and row.get("protocol") == 2
                     and row.get("segments") == expected_segs and row.get("context") == context):
                 return row
-            reply = peer.call(request)
-            status = reply.get("status")
-            if reply.get("error") == "model or topology mismatch":
-                raise StageError("후단의 허용 모델·레이어 범위·컨텍스트가 일치하지 않습니다.")
-            if status == "model_failed":
-                raise StageError("후단 모델 준비 실패")
-            if status == "worker_busy":
-                raise StageError("후단 PC에서 다른 모델을 사용 중입니다.")
-            if status not in ("loading", "ready"):
-                raise StageError("후단이 이 프리셋의 원격 준비를 허용하지 않습니다.")
+            status = self._check_prepare_reply(peer.call(request))
             if time.monotonic() >= deadline:
                 raise StageError("후단 모델 준비 시간 초과")
             if status == "loading":
@@ -400,10 +445,11 @@ class ManagerNativeSplit:
                 raise StageError("다수 PC·다중 구간 분산 추론은 현재 qwen4exp 모델만 지원합니다.")
             if (model["arch"], layers, s.model, s.context) != (plan.arch, plan.layers, plan.model, plan.context):
                 raise StageError("saved layout mismatch")
-            # 1. Prepare every unique remote PC with its grouped segments.
+            # 1. Kick off prepare on every unique remote PC concurrently so all PCs load in parallel.
             by_pc = plan.segments_by_pc()
             remote_peers = {}
-            width = None
+            ready_rows = {}
+            pending_peers = {}
             for pc_id, segs in by_pc.items():
                 if pc_id == "local":
                     continue
@@ -411,13 +457,22 @@ class ManagerNativeSplit:
                 peer = resources.enter_context(
                     _close_stage_resource(Peer((host, port), s.key, timeout=5), f"peer_close_{pc_id}")
                 )
-                row = self._prepare_segment_peer(peer, s.model, segs, s.context, s.kv_cache, cancel=cancel)
-                validate_peer_segments(row, model=model_id, layers=layers, segments=segs,
-                                       context=s.context, width=width)
-                width = row["width"]
-                if isinstance(getattr(peer, "sock", None), socket.socket):
-                    peer.close()
+                status, row = self._kick_segment_peer(peer, s.model, segs, s.context, s.kv_cache, cancel=cancel)
                 remote_peers[pc_id] = (peer, segs)
+                if status == "ready":
+                    ready_rows[pc_id] = row
+                    if isinstance(getattr(peer, "sock", None), socket.socket):
+                        peer.close()
+                else:
+                    pending_peers[pc_id] = (peer, segs)
+            pool = resources.enter_context(ThreadPoolExecutor(max_workers=max(1, len(pending_peers)))) if pending_peers else None
+            pending_futures = {
+                pc_id: pool.submit(
+                    self._prepare_segment_peer, peer, s.model, segs, s.context, s.kv_cache,
+                    cancel=cancel, already_kicked=True,
+                )
+                for pc_id, (peer, segs) in pending_peers.items()
+            }
             if cancel:
                 cancel()
             # 2. Tokenize prompt once on coordinator PC.
@@ -438,7 +493,7 @@ class ManagerNativeSplit:
                     stop.add(eos[0])
             if not tokens or len(tokens) + count > (budget if budget is not None else s.context + 1):
                 raise ValueError("입력과 출력 토큰이 설정된 컨텍스트를 초과합니다.")
-            # 3. Launch ONE grouped local NativeStage if local PC owns any segments (e.g. 1-2-3-1 -> 0:12,36:48).
+            # 3. Launch ONE grouped local NativeStage concurrently while remote PCs finish loading.
             local_native = None
             local_segs = by_pc.get("local")
             if local_segs:
@@ -474,9 +529,20 @@ class ManagerNativeSplit:
                 local_native = resources.enter_context(
                     _close_stage_resource(NativeStage(cmd, 3, timeout=900), "local_pipeline_close")
                 )
+            # Wait for all remote PCs that were loading in parallel, then validate shapes.
+            width = local_native.shape["width"] if local_native is not None else None
+            for pc_id, fut in pending_futures.items():
+                ready_rows[pc_id] = fut.result()
+                peer = remote_peers[pc_id][0]
+                if isinstance(getattr(peer, "sock", None), socket.socket):
+                    peer.close()
+            for pc_id, (peer, segs) in remote_peers.items():
+                row = ready_rows[pc_id]
+                validate_peer_segments(row, model=model_id, layers=layers, segments=segs,
+                                       context=s.context, width=width)
                 if width is None:
-                    width = local_native.shape["width"]
-                elif local_native.shape["width"] != width:
+                    width = row["width"]
+                elif local_native is not None and local_native.shape["width"] != width:
                     raise StageError("로컬 구간과 원격 구간의 히든 크기가 일치하지 않습니다.")
             # 4. Open remote sessions and wire PipelineCoordinator in exact plan.steps order.
             endpoints = {}
@@ -537,10 +603,12 @@ class ManagerNativeSplit:
                     raise ValueError("Basalt 엔진 실행 파일이 없습니다.")
                 local = (config, catalog, engine)
 
-            # Both explicit generation entry points honor the local prepare
-            # opt-in; check()/connect() do not. Keep model reads after authenticated
-            # readiness, even when the front reservation had to happen earlier.
-            peer, row = self._preflight(resources, prepare_worker=True, before_prepare=reserve_front, cancel=cancel)
+            # Kick off rear preparation without blocking so front and rear load
+            # their weights and engines simultaneously.
+            peer, row = self._preflight(
+                resources, prepare_worker=True, before_prepare=reserve_front,
+                cancel=cancel, wait_for_prepare=False,
+            )
             if local is None:
                 reserve_front()
             if cancel:
@@ -550,22 +618,36 @@ class ManagerNativeSplit:
             if plan and (model["arch"], layers, s.model, s.cut, s.context) != (
                     plan.arch, plan.layers, plan.model, plan.cut, plan.context):
                 raise StageError("saved layout mismatch")
-            try:
-                ready = self._describe(peer, layers, model_id, row=row, spec=spec)
-            except StageError as mismatch:
-                if not s.allow_prepare:
-                    raise
-                stale = row
+            ready = None
+            rear_future = None
+            if row is None:
+                # Rear accepted op="prepare" and is loading concurrently.
+                pool = resources.enter_context(ThreadPoolExecutor(max_workers=1))
+                rear_future = pool.submit(self._prepare_peer, peer, cancel=cancel, already_kicked=True)
+            else:
                 try:
-                    row = self._prepare_peer(peer, cancel=cancel, wait_while=lambda cur: cur == stale)
-                except StageError as prep_err:
-                    if str(prep_err) == "후단이 이 프리셋의 원격 준비를 허용하지 않습니다.":
-                        raise mismatch from None
-                    raise
-                ready = self._describe(peer, layers, model_id, row=row, spec=spec)
-            # Release the preflight TCP connection before the long front reference
-            # and engine load so the rear server does not hit its idle read timeout.
-            if isinstance(getattr(peer, "sock", None), socket.socket):
+                    ready = self._describe(peer, layers, model_id, row=row, spec=spec)
+                except StageError as mismatch:
+                    if not s.allow_prepare:
+                        raise
+                    stale = row
+                    try:
+                        status, ready_row = self._kick_prepare_peer(peer, cancel=cancel)
+                    except StageError as prep_err:
+                        if str(prep_err) == "후단이 이 프리셋의 원격 준비를 허용하지 않습니다.":
+                            raise mismatch from None
+                        raise
+                    if status == "ready":
+                        ready = self._describe(peer, layers, model_id, row=ready_row, spec=spec)
+                    else:
+                        pool = resources.enter_context(ThreadPoolExecutor(max_workers=1))
+                        rear_future = pool.submit(
+                            self._prepare_peer, peer, cancel=cancel,
+                            wait_while=lambda cur: cur == stale, already_kicked=True,
+                        )
+            # Release the idle preflight TCP connection if rear is already ready
+            # so it does not time out while front loads.
+            if rear_future is None and isinstance(getattr(peer, "sock", None), socket.socket):
                 peer.close()
             if cancel:
                 cancel()
@@ -627,6 +709,11 @@ class ManagerNativeSplit:
             native = resources.enter_context(_close_stage_resource(NativeStage(cmd, 1, timeout=900), "front_close"))
             if spec:
                 stage_model.check_shape(native, s, spec, False)
+            if rear_future is not None:
+                rear_row = rear_future.result()
+                ready = self._describe(peer, layers, model_id, row=rear_row, spec=spec)
+                if isinstance(getattr(peer, "sock", None), socket.socket):
+                    peer.close()
             peer.timeout = 130
             coordinator = resources.enter_context(_split_session(native, peer, model_id, layers, s.cut))
             yield ready, coordinator, tok, tokens, stop, starts
