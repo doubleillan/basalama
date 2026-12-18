@@ -17,6 +17,7 @@ import json
 import os
 import struct
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -27,6 +28,8 @@ MODULE_KINDS = ("engram", "mmproj", "mtp", "rank")
 OPTION_KEYS = ("engram-module", "mmproj-module", "mtp-module", "rank-module")
 SUPPORTED_PLE_TYPES = {"IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "Q4_0", "BF16", "I8"}
 MAX_RANK_BYTES = 32 * 1024 * 1024
+_LIBRARY_CACHE: dict[tuple[str, str], tuple[float, dict[str, list[dict[str, Any]]]]] = {}
+_LIBRARY_TTL_SECONDS = 15.0
 
 
 @lru_cache(maxsize=128)
@@ -149,22 +152,23 @@ def basalt_expert_profile(source: Path, cache: Path, layers: int, experts: int) 
     return target.resolve()
 
 
-def _walk_attachments(folder: Path, extensions: tuple[str, ...]) -> list[Path]:
+def _walk_attachments(folder: Path, extensions: tuple[str, ...], *, max_depth: int = 6, skip_dir: Optional[Path] = None) -> list[Path]:
     """Walk attachment folder safely, following junctions without duplicates or cycles."""
     if not folder.is_dir():
         return []
     found: list[Path] = []
     visited_dirs: set[str] = set()
     visited_files: set[str] = set()
+    skip_key = _path_key(skip_dir) if skip_dir is not None else None
 
     def _visit(cur: Path, depth: int) -> None:
-        if depth > 6:
+        if depth > max_depth:
             return
         try:
             ckey = _path_key(cur)
         except OSError:
             return
-        if ckey in visited_dirs:
+        if ckey in visited_dirs or (skip_key is not None and ckey == skip_key):
             return
         visited_dirs.add(ckey)
         try:
@@ -173,7 +177,8 @@ def _walk_attachments(folder: Path, extensions: tuple[str, ...]) -> list[Path]:
             return
         for entry in entries:
             if entry.is_dir():
-                _visit(entry, depth + 1)
+                if depth < max_depth:
+                    _visit(entry, depth + 1)
             elif entry.is_file() and entry.suffix.lower() in extensions:
                 try:
                     fkey = _path_key(entry)
@@ -187,9 +192,16 @@ def _walk_attachments(folder: Path, extensions: tuple[str, ...]) -> list[Path]:
     return found
 
 
-def library(catalog: ModelCatalog) -> dict[str, list[dict[str, Any]]]:
+def library(catalog: ModelCatalog, *, refresh: bool = False) -> dict[str, list[dict[str, Any]]]:
     """Return the shared attachment library under configured `modules_dir` (default: `<models_dir>/attachments/`)."""
     attachments = catalog.config.modules_dir
+    models_dir = getattr(catalog.config, "models_dir", None)
+    cache_key = (str(attachments), str(models_dir or ""))
+    now = time.monotonic()
+    if not refresh:
+        cached = _LIBRARY_CACHE.get(cache_key)
+        if cached is not None and now - cached[0] < _LIBRARY_TTL_SECONDS:
+            return {k: list(v) for k, v in cached[1].items()}
     groups: dict[str, dict[str, dict[str, Any]]] = {k: {} for k in MODULE_KINDS}
 
     def add(kind: str, path: Path, method: str, extra: Optional[dict[str, Any]] = None) -> None:
@@ -227,25 +239,30 @@ def library(catalog: ModelCatalog) -> dict[str, list[dict[str, Any]]]:
         for p in _walk_attachments(attachments / sub, (".gguf",)):
             add("mtp", p, method)
 
-    # Expert placement ranks: attachments/rank, model directories (e.g. DeepSeek-1214/*.prof), and shipped data/profiles.
+    # Expert placement ranks: attachments/rank, shallow model folders (e.g. DeepSeek-1214/*.prof), and shipped data/profiles.
     from .config import REPO_ROOT
-    rank_roots = [attachments / "rank", catalog.config.models_dir, REPO_ROOT / "data" / "profiles"]
-    for root in rank_roots:
-        if not root or not root.is_dir():
-            continue
-        for p in _walk_attachments(root, (".bin", ".prof")):
-            # Avoid scanning non-rank binaries outside attachments/rank.
-            if root != attachments / "rank" and p.suffix.lower() != ".prof":
-                continue
+    rank_root = attachments / "rank"
+    if rank_root.is_dir():
+        for p in _walk_attachments(rank_root, (".bin", ".prof")):
             try:
                 info = inspect_rank_file(p)
                 add("rank", p, info["format"], extra=info)
             except (OSError, ValueError, struct.error):
-                if root == attachments / "rank":
-                    # Keep unparsed .prof or non-STRP files visible as unchecked rather than crashing
-                    add("rank", p, "profile" if p.suffix.lower() == ".prof" else "unknown")
+                # Keep unparsed .prof or non-STRP files visible as unchecked rather than crashing
+                add("rank", p, "profile" if p.suffix.lower() == ".prof" else "unknown")
+    for extra_root, depth in ((models_dir, 1), (REPO_ROOT / "data" / "profiles", 1)):
+        if not extra_root or not extra_root.is_dir():
+            continue
+        for p in _walk_attachments(extra_root, (".prof",), max_depth=depth, skip_dir=attachments):
+            try:
+                info = inspect_rank_file(p)
+                add("rank", p, info["format"], extra=info)
+            except (OSError, ValueError, struct.error):
+                pass
 
-    return {k: list(v.values()) for k, v in groups.items()}
+    result = {k: list(v.values()) for k, v in groups.items()}
+    _LIBRARY_CACHE[cache_key] = (now, result)
+    return {k: list(v) for k, v in result.items()}
 
 
 def _safe_rel(path: Path, root: Path) -> str:
@@ -330,10 +347,12 @@ def check_mmproj_compatibility(
     return "unchecked", "명시적 바인딩이 없고 헤더만으로 호환을 확정할 수 없습니다."
 
 
-def check_mtp_compatibility(model: dict[str, Any], module_row: dict[str, Any]) -> tuple[str, str]:
-    p = Path(module_row["path"])
-    if not p.is_file():
-        return "missing", f"파일이 존재하지 않습니다: {p}"
+@lru_cache(maxsize=128)
+def _cached_mtp_check(
+    model_path: str, model_mtime: int, model_arch: str, model_embd: int,
+    mod_path: str, mod_mtime: int,
+) -> tuple[str, str]:
+    p = Path(mod_path)
     try:
         head = _module_header(p)
     except (OSError, struct.error):
@@ -341,31 +360,46 @@ def check_mtp_compatibility(model: dict[str, Any], module_row: dict[str, Any]) -
     if not head:
         return "unchecked", "GGUF 헤더 정보 부족"
     if head.get("arch") == "qwen4exp-mtp":
-        if model.get("arch") != "qwen4exp":
+        if model_arch != "qwen4exp":
             return "incompatible", "Qwen Flash Next MTP에는 Qwen4Exp 본체가 필요합니다."
         from .draft_reference import check_qfn_mtp
 
         try:
-            check_qfn_mtp(p, Path(model["path"]))
+            check_qfn_mtp(p, Path(model_path))
         except (OSError, KeyError, ValueError, struct.error, SystemExit) as exc:
             return "incompatible", f"Qwen Flash Next MTP 파일 확인 실패: {exc}"
         return "compatible", "Qwen Flash Next MTP 단독 실행용: 48레이어·토크나이저·Q2_0 형식 일치"
     dflash = head.get("dflash") or {}
     d_embd = dflash.get("embedding_length")
-    b_embd = model.get("embedding_length")
-    if d_embd and b_embd:
-        if d_embd != b_embd:
-            return "incompatible", f"DFlash embedding_length({d_embd}) != 본체({b_embd})"
-        if model.get("arch") == "qwen4exp":
+    if d_embd and model_embd:
+        if d_embd != model_embd:
+            return "incompatible", f"DFlash embedding_length({d_embd}) != 본체({model_embd})"
+        if model_arch == "qwen4exp":
             from .draft_reference import check_qwen4_dflash2
 
             try:
-                check_qwen4_dflash2(p, Path(model["path"]))
+                check_qwen4_dflash2(p, Path(model_path))
             except (OSError, KeyError, ValueError, struct.error, SystemExit) as exc:
                 return "incompatible", f"Qwen4Exp DFlash2 파일 확인 실패: {exc}"
             return "compatible", "Qwen4Exp DFlash2 단독 실행용: 토크나이저 및 텐서 형식 일치"
         return "unchecked", f"DFlash embedding_length({d_embd}) 일치하나 실행 호환은 미확인"
     return "unchecked", "명시적 바인딩 또는 호환 메타데이터가 부족합니다."
+
+
+def check_mtp_compatibility(model: dict[str, Any], module_row: dict[str, Any]) -> tuple[str, str]:
+    p = Path(module_row["path"])
+    if not p.is_file():
+        return "missing", f"파일이 존재하지 않습니다: {p}"
+    try:
+        mod_mtime = p.stat().st_mtime_ns
+        mpath = Path(model["path"])
+        model_mtime = mpath.stat().st_mtime_ns if mpath.exists() else 0
+    except OSError:
+        return "missing", f"파일이 존재하지 않습니다: {p}"
+    return _cached_mtp_check(
+        str(model["path"]), model_mtime, str(model.get("arch") or ""),
+        int(model.get("embedding_length") or 0), str(p), mod_mtime,
+    )
 
 
 def check_rank_compatibility(model: dict[str, Any], module_row: dict[str, Any]) -> tuple[str, str]:

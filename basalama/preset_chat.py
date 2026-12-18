@@ -234,12 +234,14 @@ def stream(app, payload, cancel=None):
     if options.keys() - allowed_opts:
         raise PresetError("지원하지 않는 분산 채팅 실행 옵션이 포함되어 있습니다.")
     budget = options.get("num_ctx", plan.context)
-    if type(budget) is not int or not 64 <= budget <= plan.context:
-        raise PresetError(f"컨텍스트는 64~{plan.context} 사이로 지정하세요.")
+    max_budget = max(plan.context, 131072)
+    if type(budget) is not int or not 64 <= budget <= max_budget:
+        raise PresetError(f"컨텍스트는 64~{max_budget} 사이로 지정하세요.")
     count = options.get("num_predict", min(1024, budget // 2))
     if type(count) is not int or not 1 <= count <= budget - min(1024, budget // 2):
         raise PresetError("출력 토큰 수를 줄여 입력 공간을 남겨 주세요.")
-    split = runtime(app, plan)
+    effective_plan = replace(plan, context=budget) if budget != plan.context else plan
+    split = runtime(app, effective_plan)
     if cancel:
         cancel()
     try:
@@ -250,13 +252,13 @@ def stream(app, payload, cancel=None):
     except (split_engram.SplitEngramError, split_rank.SplitRankError) as exc:
         raise PresetError(str(exc)) from None
     try:
-        if plan.is_pipeline:
-            peer_hosts = _peer_hosts(app, plan, split.settings.port)
+        if effective_plan.is_pipeline:
+            peer_hosts = _peer_hosts(app, effective_plan, split.settings.port)
             yield from split.stream_pipeline(
-                messages, count, think=think, plan=plan, peer_hosts=peer_hosts, budget=budget, cancel=cancel
+                messages, count, think=think, plan=effective_plan, peer_hosts=peer_hosts, budget=budget, cancel=cancel
             )
         else:
-            yield from split.stream_chat(messages, count, think=think, plan=plan, budget=budget, cancel=cancel)
+            yield from split.stream_chat(messages, count, think=think, plan=effective_plan, budget=budget, cancel=cancel)
     except StageError as exc:
         detail = str(exc)
         if "모델 미준비" in detail:

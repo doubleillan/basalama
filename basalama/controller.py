@@ -130,8 +130,10 @@ class BasalamaController:
 
     def local_model_view(self, model_id: str) -> dict[str, Any]:
         """Return full illama-compatible model settings & module view for both chat dialog and /manager/."""
-        self.catalog.refresh()
         model = self.catalog.get(model_id)
+        if not model:
+            self.catalog.refresh()
+            model = self.catalog.get(model_id)
         if not model:
             raise ValueError(f"모델을 찾을 수 없습니다: {model_id}")
 
@@ -236,8 +238,10 @@ class BasalamaController:
         settings = payload.get("settings") or {}
         if not isinstance(settings, dict):
             raise ValueError("settings must be an object")
-        self.catalog.refresh()
         model = self.catalog.get(model_id)
+        if not model:
+            self.catalog.refresh()
+            model = self.catalog.get(model_id)
         if not model:
             raise ValueError(f"모델을 찾을 수 없습니다: {model_id}")
 

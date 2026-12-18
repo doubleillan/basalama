@@ -1768,16 +1768,18 @@ function restoreChatScroll(position) {
 
 // The largest context any local engine here serves (DeepSeek V4.1); 262,144 stays the default for a new chat.
 const MAX_CONTEXT = 1048576;
+const SPLIT_MAX_CONTEXT = 131072;
 const presetContextLimits = new Map();
 function inputReserve(total) { return Math.min(1024, Math.floor(total / 2)); }
 function updatePresetContext(model) {
-  const context = presetContextLimits.get(model);
-  inputCtxInput.min = context ? '64' : '1152';
-  inputCtxInput.max = String(context || MAX_CONTEXT);
-  inputCtxInput.step = context ? '1' : '1024';
-  numPredictInput.min = context ? '1' : '128';
-  numPredictInput.step = context ? '1' : '128';
-  numPredictInput.max = String(context ? getMaxCtx() - inputReserve(getMaxCtx()) : MAX_CONTEXT - 1024);
+  const isPreset = model.startsWith('saved-preset/');
+  const limit = isPreset ? Math.max(presetContextLimits.get(model) || 16384, SPLIT_MAX_CONTEXT) : MAX_CONTEXT;
+  inputCtxInput.min = isPreset ? '64' : '1152';
+  inputCtxInput.max = String(limit);
+  inputCtxInput.step = isPreset ? '1' : '1024';
+  numPredictInput.min = isPreset ? '1' : '128';
+  numPredictInput.step = isPreset ? '1' : '128';
+  numPredictInput.max = String(isPreset ? getMaxCtx() - inputReserve(getMaxCtx()) : MAX_CONTEXT - 1024);
   for (const group of document.querySelectorAll('.ctx-presets')) {
     const max = group.dataset.ctxTarget === 'numPredictInput' ? numPredictInput.max : inputCtxInput.max;
     for (const button of group.querySelectorAll('.ctx-preset-btn')) button.disabled = Number(button.dataset.val) > Number(max);
@@ -1785,8 +1787,7 @@ function updatePresetContext(model) {
 }
 function getOutputCtx() {
   const n = parseInt(numPredictInput.value || "4096", 10);
-  const preset = presetContextLimits.get(modelSelect.value);
-  if (preset) {
+  if (modelSelect.value.startsWith('saved-preset/')) {
     const total = getMaxCtx(), max = total - inputReserve(total);
     return Math.max(1, Number.isFinite(n) && n <= max ? n : Math.min(4096, Math.floor(total / 2)));
   }
@@ -1797,7 +1798,10 @@ function getOutputCtx() {
 function getMaxCtx() {
   const preset = presetContextLimits.get(modelSelect.value);
   const n = parseInt(inputCtxInput.value || "262144", 10);
-  if (preset) return Math.max(64, Math.min(Number.isFinite(n) ? n : preset, preset));
+  if (modelSelect.value.startsWith('saved-preset/')) {
+    const upper = Math.max(preset || 16384, SPLIT_MAX_CONTEXT);
+    return Math.max(64, Math.min(Number.isFinite(n) ? n : (preset || 16384), upper));
+  }
   return Math.max(getOutputCtx() + 1024, Math.min(Number.isFinite(n) ? n : 262144, MAX_CONTEXT));
 }
 function getInputCtx() { return getMaxCtx() - getOutputCtx(); }
@@ -4652,11 +4656,11 @@ def execute_chat_generation(data, job):
     # Ollama의 num_ctx는 입력과 출력이 함께 사용하는 전체 컨텍스트다.
     input_ctx = max(1024, min(input_ctx, MAX_CONTEXT - output_ctx))
     if split_chat:
-        upper = local_inference().split_context_limit(model)
+        upper = max(local_inference().split_context_limit(model), 131072)
         try:
             num_ctx = max(64, min(int(legacy_total_ctx), upper))
         except (TypeError, ValueError, OverflowError):
-            num_ctx = upper
+            num_ctx = local_inference().split_context_limit(model)
         limit = num_ctx - min(1024, num_ctx // 2)
         output_ctx = max(1, requested_output_ctx if requested_output_ctx <= limit else min(4096, num_ctx // 2))
         input_ctx = num_ctx - output_ctx

@@ -951,12 +951,17 @@ class BasalamaEngineSession:
                     cmd.extend(["--expert-profile", str(profile.resolve())])
 
                 self._stage("엔진 시작 및 가중치 로드")
+                from .native_stage import _stage_process_env
+                proc_env = _build_env()
+                cuda_env = _stage_process_env(cmd)
+                if cuda_env and cuda_env.get("PATH"):
+                    proc_env["PATH"] = cuda_env["PATH"]
                 proc = subprocess.Popen(
                     cmd,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
-                    env=_build_env(),
+                    env=proc_env,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
