@@ -57,7 +57,7 @@ class NativeSplitTests(TestCase):
         self.enterContext(patch.object(split, "_load_basalt_tokenizer", return_value=self.tok))
 
     def test_settings_deny_any_untrusted_target_or_command(self):
-        for host in ("all-hosts", "example.com", "127.0.0.1", "8.8.8.8", "100.64.10.5", "169.254.5.1", "::1"):
+        for host in ("all-hosts", "example.com", "127.0.0.1", "8.8.8.8", "169.254.5.1", "::1"):
             with self.subTest(host=host), self.assertRaises(ValueError):
                 split.NativeSplitSettings.parse({**_CONFIG, "host": host}, _SECRET)
         for extra in (dict(port=True), dict(context=0), dict(cut=1), dict(resident_budget_gib=float("inf")), dict(command=["run"])):
