@@ -430,7 +430,9 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                             "native_worker": (controller.native_worker.status() if getattr(controller, "native_worker", None)
                                               else {"phase": getattr(controller, "native_worker_phase", "not_configured"),
                                                     "model_ready": False}),
-                            **({"native_split": {"model": native_split.settings.model, "token": native_split_token}}
+                            **({"native_split": {"model": native_split.settings.model, "token": native_split_token,
+                                                   "uses_saved_preset": (not native_split.settings.model and
+                                                       getattr(native_split.settings, "allow_prepare", False) is True)}}
                                if native_split is not None and self._native_split_origin() else {}),
                         }
                     )

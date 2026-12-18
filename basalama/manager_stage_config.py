@@ -45,10 +45,12 @@ def save_config(local_dir, role, row, catalog):
         if type(layers) is not int or type(cfg["cut"]) is not int or not 2 <= cfg["cut"] < layers:
             raise ValueError("분할 경계가 모델의 레이어 범위를 벗어났습니다.")
     else:
-        if cfg["allow_prepare"]:
-            raise ValueError("추론 준비를 허용하려면 모델을 선택하세요.")
-        for field in ("model", "cut", "context", "kv_cache", "allow_prepare"):
+        if cfg["allow_prepare"] and role == "rear":
+            raise ValueError("후단에서 추론 준비를 허용하려면 고정 모델을 선택하세요.")
+        for field in ("model", "cut", "context", "kv_cache"):
             cfg.pop(field)
+        if not cfg["allow_prepare"]:
+            cfg.pop("allow_prepare")
     try:
         previous = read_settings(path)
     except FileNotFoundError:

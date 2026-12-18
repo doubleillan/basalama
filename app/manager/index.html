@@ -37,8 +37,8 @@
 <label>후단 첫 레이어<input id="stage-cut" type="number" min="2" max="1023"></label>
 <label>컨텍스트<input id="stage-context" type="number" min="64" max="131072"></label>
 <label>KV 캐시<select id="stage-kv"><option value="fp16">FP16</option><option value="fp8">FP8</option></select></label>
-<label><input type="checkbox" id="stage-allow"> 요청 시 모델 준비 허용</label>
 </div>
+<label id="stage-allow-row" hidden><input type="checkbox" id="stage-allow"> <span id="stage-allow-label">요청 시 모델 준비 허용</span></label>
 <div class="buttons"><button type="submit" id="stage-settings-save">저장</button><button type="button" id="stage-settings-cancel" class="secondary">닫기</button></div>
 </form>
 <p id="stage-settings-result" role="status" hidden></p>

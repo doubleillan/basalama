@@ -111,7 +111,14 @@ def test_saved_preset_prepares_only_the_pinned_worker_without_model_files(tmp_pa
                                                     "cut": 36, "context": 16384, "lo": 36, "hi": 48, "width": 4})))
     monkeypatch.setattr(managed, "prepare", prepared)
     worker = managed.ManagedWorker(SimpleNamespace(reserve_idle_engine=lambda: nullcontext((0, 1))), *cfg)
-    front = ManagerNativeSplit(None, replace(cfg[0], model=None, cut=0, context=0, allow_prepare=True))
+    from basalama.manager_stage_config import save_config
+    from basalama.manager_native_split import NativeSplitSettings
+    front_dir = tmp_path / "front"
+    monkeypatch.setenv("BASALAMA_STAGE_KEY", KEY)
+    front_row = save_config(front_dir, "front", dict(
+        host=REAR, port=19549, model="", cut=0, context=0, kv_cache="fp16", allow_prepare=True), {})
+    assert front_row == {"host": REAR, "port": 19549, "allow_prepare": True}
+    front = ManagerNativeSplit(None, NativeSplitSettings.from_file(front_dir / "native_front.json"))
     plan = preset_chat.Layout("fixture", "qwen4exp", 48, 36, 16384, "peer", None)
     app = SimpleNamespace(native_split=front, cluster=SimpleNamespace(list_nodes=lambda: [
         {"id": "peer", "url": "http://192.168.100.2:19542"},

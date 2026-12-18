@@ -95,13 +95,14 @@ def runtime(app, plan):
     url = node.get("url", "")
     if registration_host(url) != s.host or urlsplit(url).port == s.port:
         raise PresetError("등록된 후단 PC와 추론 주소가 다르거나 상태 조회 포트를 지정했습니다.")
-    if s.kv_cache != plan.kv_cache:
-        raise PresetError(f"프리셋 KV 형식({plan.kv_cache.upper()})이 앞단 추론 설정({s.kv_cache.upper()})과 다릅니다.")
     if not s.model:
         if not s.allow_prepare:
-            raise PresetError("앞단이 연결 확인 전용입니다. Manager → 분산 추론 작업기 → 작업기 설정에서 앞단 모델과 분할 경계를 지정하세요.")
+            raise PresetError("앞단이 연결 확인 전용입니다. 작업기 설정에서 앞단 모드를 ‘저장된 프리셋 사용’으로 지정해야 합니다.")
         from .manager_native_split import ManagerNativeSplit
-        return ManagerNativeSplit(split.session, replace(s, model=plan.model, cut=plan.cut, context=plan.context))
+        return ManagerNativeSplit(split.session, replace(
+            s, model=plan.model, cut=plan.cut, context=plan.context, kv_cache=plan.kv_cache))
+    if s.kv_cache != plan.kv_cache:
+        raise PresetError(f"프리셋 KV 형식({plan.kv_cache.upper()})이 앞단 추론 설정({s.kv_cache.upper()})과 다릅니다.")
     if (s.model, s.cut, s.context) != (plan.model, plan.cut, plan.context):
         raise PresetError(f"추론 설정과 프리셋이 다릅니다. 원본 모델, 분할 {plan.cut}, 컨텍스트 {plan.context}를 확인하세요.")
     return split

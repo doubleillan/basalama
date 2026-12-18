@@ -36,6 +36,15 @@ class StageSettingsTests(TestCase):
             self.assertEqual(read_view(self.root, "rear"), self.row)
         self.assertEqual(len(list(self.root.glob("*.json"))), 1)
 
+    def test_front_preset_mode_needs_no_duplicate_model_settings(self):
+        front = {k: v for k, v in self.row.items() if k != "front_host"}
+        front.update(model="", allow_prepare=True)
+        self.assertEqual(save_config(self.root, "front", front, {}),
+                         {"host": front["host"], "port": front["port"], "allow_prepare": True})
+        with self.assertRaises(ValueError):
+            save_config(self.root, "rear", {**self.row, "model": ""}, {})
+        self.assertEqual(read_view(self.root, "rear"), {})
+
     def test_front_can_be_saved_for_connection_checks(self):
         front = {k: v for k, v in self.row.items() if k != "front_host"}
         front.update(model="", allow_prepare=False)

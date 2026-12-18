@@ -56,10 +56,10 @@ function renderNativeSplit(){
   listening:'후단 연결 대기 · 모델 미적재',loading:'후단 모델 적재 중',ready:'후단 모델 준비 완료',
   worker_busy:'후단 사용 중',failed:'후단 모델 준비 실패'};
  $('stage-settings-phase').textContent=[phase[worker?.phase]||'후단 대기',
-  options?(options.model?'앞단 모델: '+options.model:'앞단 연결 확인 전용'):'앞단 미설정'].join(' · ');
+  options?(options.model?'앞단 모델: '+options.model:options.uses_saved_preset?'앞단 저장된 프리셋 사용':'앞단 연결 확인 전용'):'앞단 미설정'].join(' · ');
  $('native-split-card').hidden=!options;
  if(!options)return;
- $('native-split-model').textContent=options.model||'연결 전용 · 모델 미지정';
+ $('native-split-model').textContent=options.model||(options.uses_saved_preset?'채팅에서 저장된 프리셋 선택':'연결 전용 · 모델 미지정');
  $('native-split-check').hidden=$('native-split-form').hidden=!options.model;
 }
 async function nativeSplitRequest(mode,body){
@@ -113,7 +113,11 @@ function stageFields(){
  $('stage-front-row').hidden=!rear;$('stage-front-host').required=rear;
  $('stage-model-fields').hidden=!hasModel;
  $('stage-cut').required=$('stage-context').required=hasModel;
- if(!hasModel)$('stage-allow').checked=false;
+ const allowVisible=hasModel||!rear;
+ $('stage-allow-row').hidden=!allowVisible;
+ $('stage-allow-label').textContent=hasModel?'요청 시 모델 준비 허용':'저장된 프리셋 사용';
+ $('stage-model').options[0].textContent=rear?'연결 확인만':'고정 모델 없음';
+ if(!allowVisible)$('stage-allow').checked=false;
 }
 async function readStageSettings(){
  const revision=++stageRevision;
@@ -144,7 +148,7 @@ $('stage-settings-edit').onclick=()=>{
 };
 $('stage-settings-cancel').onclick=()=>{stageRevision++;$('stage-settings-form').hidden=true;stageMessage('');};
 $('stage-role').onchange=readStageSettings;
-$('stage-model').onchange=stageFields;
+$('stage-model').onchange=()=>{$('stage-allow').checked=false;stageFields();};
 $('stage-settings-form').onsubmit=async e=>{
  e.preventDefault();
  const save=$('stage-settings-save');
@@ -153,7 +157,7 @@ $('stage-settings-form').onsubmit=async e=>{
  const model=$('stage-model').value,settings={
   host:$('stage-host').value.trim(),port:Number($('stage-port').value),model,
   cut:Number($('stage-cut').value),context:Number($('stage-context').value),
-  kv_cache:$('stage-kv').value,allow_prepare:!!model&&$('stage-allow').checked
+  kv_cache:$('stage-kv').value,allow_prepare:(!!model||role==='front')&&$('stage-allow').checked
  };
  if(role==='rear')settings.front_host=$('stage-front-host').value.trim();
  save.disabled=true;
