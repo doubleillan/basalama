@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .engine_session import _load_basalt_tokenizer, format_chatml_prompt, native_stop_ids, tokenize_chat_prompt
 from .modules import apply as apply_modules, basalt_expert_profile
+from . import split_engram
 from .native_stage import Coordinator, NativeStage, Peer, StageError, validate_peer_description
 from .reference_loader import open_model_reference
 from .runner import default_expert_profile
@@ -307,9 +308,12 @@ class ManagerNativeSplit:
                 cancel()
             applied, engram = model, None
             if spec is None:
-                applied = apply_modules(catalog, model,
-                                        {"engram-module": self.session.pick_default_engram(model, catalog=catalog)},
-                                        allow_unchecked=False)
+                if plan is not None and plan.engram_id:
+                    applied = split_engram.apply(catalog, model, plan.engram_id, s.cut)
+                else:
+                    applied = apply_modules(catalog, model,
+                                            {"engram-module": self.session.pick_default_engram(model, catalog=catalog)},
+                                            allow_unchecked=False)
                 engram = applied.get("engram_path")
                 if not engram:
                     raise ValueError("앞단에 사용할 호환 Engram 모듈을 선택하십시오.")

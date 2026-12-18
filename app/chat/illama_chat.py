@@ -2835,7 +2835,7 @@ async function runSettingsRequest(body) {
 }
 async function loadRunSettings() {
   const model = modelSelect.value || "", ticket = ++runSettingsTicket;
-  if (!model.startsWith("illama/")) { runSettingsBox.hidden = true; return; }
+  if (!model.startsWith("illama/") && !model.startsWith("saved-preset/")) { runSettingsBox.hidden = true; return; }
   try {
     const view = await runSettingsRequest({model});
     if (ticket === runSettingsTicket) renderRunSettings(view);
@@ -2843,6 +2843,7 @@ async function loadRunSettings() {
 }
 function renderRunSettings(view) {
   const s = view.settings || {}, own = view.saved || {};
+  const route = view.route_model || "illama/"+view.model;
   const row = (label, control) => { const box = document.createElement("label"); box.className = "number-row"; const t = document.createElement("span"); t.textContent = label; box.append(t, control); return box; };
   const choice = (key, values, value, first) => { const c = document.createElement("select"); c.dataset.k = key; for (const [v, label] of (first ? [["", first]] : []).concat(values.map(v => [v, v]))) { const o = document.createElement("option"); o.value = v; o.textContent = label; c.append(o); } c.value = value; return c; };
   const makeSection = (titleText, wide = false) => {
@@ -2907,6 +2908,9 @@ function renderRunSettings(view) {
   if (!view.preset_settings?.distributed) coreSec.grid.append(numberControl('threads','CPU 스레드',1,view.dspark?1024:256));
   if (view.expert_prediction && !view.preset_settings?.distributed)
     coreSec.grid.append(row("전문가 예측 (RAM 캐시 · 실험)", onOff("expert-prediction", own["expert-prediction"], "기본값 (끄기)")));
+  if (view.preset_settings?.locked_engine) {
+    for (const control of coreSec.grid.querySelectorAll('[data-k]')) control.disabled = true;
+  }
   parts.push(coreSec.sec);
 
   if (view.draft || view.dspark) {
@@ -2934,10 +2938,10 @@ function renderRunSettings(view) {
     if (modSec.grid.children.length) parts.push(modSec.sec);
   } else if (view.modules) {
     const modSec = makeSection("보조 모듈 · 비전 (담당 PC 자동 감지)", true);
-    const makeDistSelect = (list, currentVal, attrName, attrVal) => {
+    const makeDistSelect = (list, currentVal, attrName, attrVal, allowNone=true) => {
       const c = document.createElement("select");
       c.setAttribute(attrName, attrVal);
-      c.append(new Option("없음", "none"));
+      if (allowNone) c.append(new Option("없음", "none"));
       for (const item of (list || [])) {
         c.append(new Option(item.label || item.id, item.id));
       }
@@ -2947,8 +2951,8 @@ function renderRunSettings(view) {
     if (view.modules.mtp_target) {
       const t = view.modules.mtp_target;
       const tag = `${t.pc_name} · ${t.layer_label}${t.offline ? ' · 오프라인' : ''}`;
-      const c = makeDistSelect(view.modules.mtp, view.modules.current_mtp_id ?? view.modules.default_mtp ?? 'none', "data-dist-mod", "mtp");
-      if (t.offline) c.disabled = true;
+      const c = makeDistSelect(view.modules.mtp, view.modules.current_mtp_id ?? view.modules.default_mtp ?? 'none', "data-dist-mod", "mtp", !t.disabled);
+      if (t.offline || t.disabled) c.disabled = true;
       modSec.grid.append(row(`MTP 모듈 (${tag})`, c));
     }
     if (view.modules.mmproj_target) {
@@ -2961,7 +2965,8 @@ function renderRunSettings(view) {
     if (Array.isArray(view.modules.engram_targets)) {
       for (const t of view.modules.engram_targets) {
         const tag = `${t.pc_name} · ${t.layer_label}${t.offline ? ' · 오프라인' : ''}`;
-        const c = makeDistSelect(t.options, t.current ?? 'none', "data-dist-engram", t.pc);
+        const c = makeDistSelect(t.options, t.current ?? 'none', "data-dist-engram", t.pc, t.allow_none !== false);
+        for (const opt of c.options) if (opt.value === 'missing') opt.disabled = true;
         if (t.offline) c.disabled = true;
         modSec.grid.append(row(`Engram 모듈 (${tag})`, c));
       }
@@ -3000,6 +3005,7 @@ function renderRunSettings(view) {
     const settings = {...own};
     if(view.preset_settings?.distributed){for(const kind of ['mtp','mmproj','engram','rank'])delete settings[kind+'-module'];delete settings['stage-settings'];}
     for (const el of runSettingsBox.querySelectorAll("[data-k]")) {
+      if (el.disabled) continue;
       if(el.dataset.scope){const field=el.dataset.scope,id=el.dataset.group;settings[field]=JSON.parse(JSON.stringify(settings[field]||{}));const value=settings[field][id]||{};if(el.value==='')delete value[el.dataset.k];else value[el.dataset.k]=Number(el.value);if(Object.keys(value).length)settings[field][id]=value;else delete settings[field][id];if(!Object.keys(settings[field]).length)delete settings[field];continue;}
       if (el.value === "") delete settings[el.dataset.k];
       else if (el.dataset.bool) settings[el.dataset.k] = el.value === "on";
@@ -3012,7 +3018,7 @@ function renderRunSettings(view) {
       }
       const engramMap = {};
       for (const el of runSettingsBox.querySelectorAll("[data-dist-engram]")) {
-        if (!el.disabled) engramMap[el.dataset.distEngram] = el.value;
+        if (!el.disabled && el.value !== 'missing') engramMap[el.dataset.distEngram] = el.value;
       }
       if (Object.keys(engramMap).length) distMods.engram = engramMap;
       const rankMap = {};
@@ -3033,7 +3039,7 @@ function renderRunSettings(view) {
       const ctxWasDirty = chatCtxDirty;
       let result = {reload: false, reload_pending: false, module_error: null};
       if (formDirty) {
-        result = await runSettingsRequest({model:"illama/"+view.model,settings,defer_reload:true});
+        result = await runSettingsRequest({model:route,settings,defer_reload:true});
       }
       if(result.reload) {
         note.textContent="설정 적용 중 · 모델 재적재…";
@@ -3047,11 +3053,11 @@ function renderRunSettings(view) {
       }
       if (ctxWasDirty) {
         chatCtxDirty = false;
-        if (!result.reload) await applyChatContext();
+        if (!result.reload && !route.startsWith("saved-preset/")) await applyChatContext();
       }
       formDirty = false;
-      if(modelSelect.value!=="illama/"+view.model)return;
-      renderRunSettings(await runSettingsRequest({model:"illama/"+view.model}));
+      if(modelSelect.value!==route)return;
+      renderRunSettings(await runSettingsRequest({model:route}));
       runSettingsBox.querySelector('[role=status]').textContent=result.module_error?
         result.module_error:result.reload_pending?
         '저장됨 · 다음 응답에서 재적재':(result.reload||ctxWasDirty)?'저장 및 모델 재적재 완료':'저장됨';

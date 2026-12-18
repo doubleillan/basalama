@@ -4,6 +4,7 @@ from urllib.parse import urlsplit
 
 from .native_stage import StageError
 from .native_thinking import QWEN_PROMPT_ARCHES, flash_effort_model, local_thinking_wire
+from . import split_engram
 
 PREFIX = "saved-preset/"
 
@@ -22,6 +23,7 @@ class Layout:
     peer: str
     think: bool | str | None
     flash_effort: bool = False
+    engram_id: str | None = None
 
 
 def layout(app, preset):
@@ -39,7 +41,7 @@ def layout(app, preset):
         raise PresetError("두 구간의 모델 ID가 프리셋의 원본 모델과 일치해야 합니다.")
     if any(r.get("memory") != "gpu" or type(r.get("gpu")) is not int or r["gpu"] != 0
            or r.get("structure", "auto") != "auto" or r.get("expert_placement", True) is not True
-           or any(r.get(k) for k in ("projector", "engram", "draft_model", "expert_rank")) for r in rows):
+           or any(r.get(k) for k in ("projector", "draft_model", "expert_rank")) for r in rows):
         raise PresetError("분산 채팅은 각 PC의 GPU 0과 자동 배치, 기본 모듈만 지원합니다.")
     if (preset.get("kv") != "fp16" or preset.get("spec_mode") != "off" or preset.get("modules")
             or preset.get("tps_limit")):
@@ -54,6 +56,10 @@ def layout(app, preset):
             or not 2 <= cut < layers <= 1024 or (front["start"], rear["start"], rear["end"]) != (0, cut, layers)
             or not 64 <= context <= 131072):
         raise PresetError("저장된 레이어 구간이나 컨텍스트를 확인하세요.")
+    try:
+        engram_id = split_engram.selector(front, rear, model, cut)
+    except split_engram.SplitEngramError as exc:
+        raise PresetError(str(exc)) from None
     think = preset.get("think") if arch in QWEN_PROMPT_ARCHES else None
     flash = flash_effort_model(model)
     if think is not None and type(think) is not bool:
@@ -61,7 +67,7 @@ def layout(app, preset):
             think = local_thinking_wire({"think": think}, arch=arch, flash_effort=flash)
         except ValueError as exc:
             raise PresetError(str(exc)) from None
-    return Layout(mid, arch, layers, cut, context, peer, think, flash)
+    return Layout(mid, arch, layers, cut, context, peer, think, flash, engram_id)
 
 
 def resolve(app, route):
@@ -118,6 +124,11 @@ def stream(app, payload, cancel=None):
     count = options.get("num_predict", min(1024, budget // 2))
     if type(count) is not int or not 1 <= count <= budget - min(1024, budget // 2):
         raise PresetError("출력 토큰 수를 줄여 입력 공간을 남겨 주세요.")
+    if plan.engram_id:
+        try:
+            split_engram.apply(app.catalog, app.catalog.get(plan.model) or {}, plan.engram_id, plan.cut)
+        except split_engram.SplitEngramError as exc:
+            raise PresetError(str(exc)) from None
     split = runtime(app, plan)
     try:
         yield from split.stream_chat(messages, count, think=think, plan=plan, budget=budget, cancel=cancel)
@@ -134,6 +145,8 @@ def stream(app, payload, cancel=None):
         else:
             reason = "작업기 연결 또는 분산 단계 실행에 실패했습니다. 후단 상태와 추론 포트를 확인하세요."
         raise PresetError(reason) from None
+    except split_engram.SplitEngramError as exc:
+        raise PresetError(str(exc)) from None
     except (ValueError, RuntimeError, OSError, EOFError) as exc:
         if str(exc) in ("이 PC의 Basalama 엔진이 사용 중입니다.", "분산 테스트 전에 이 PC의 단독 실행 모델을 내려야 합니다.",
                         "입력과 출력 토큰이 설정된 컨텍스트를 초과합니다.", "앞단에 사용할 호환 Engram 모듈을 선택하십시오."):

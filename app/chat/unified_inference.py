@@ -424,6 +424,10 @@ class UnifiedLocalInference:
             name = self.nodes.resolve_model("local", data.get("model", "")).removeprefix("illama/")
             try:
                 app = controller()
+                if name.startswith(preset_chat.PREFIX):
+                    from basalama import preset_settings
+                    return (preset_settings.view(app, name) if "settings" not in data
+                            else preset_settings.save(app, name, data["settings"]))
                 if "settings" not in data:
                     return app.local_model_view(name)
                 return app.application_model_settings({"model": name, "settings": data["settings"],

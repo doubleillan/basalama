@@ -2984,8 +2984,10 @@ function renderLayerLayout(rows){
   rowRank(resourceField,r.pc,r.expert_rank,revision);
   const engram=el('select');engram.className='layout-engram';engram.dataset.paths=JSON.stringify(r.engram||[]);resourceField('Engram 연결',engram);
   let engrRequired=true,engrPending=null;
-  function showEngrams(assets=[]){const keep=engram.options.length?engram.value:r.engram===undefined?'':r.engram.length>1?'__multiple__':r.engram[0]||'__none__';engram.replaceChildren();
-   for(const [v,t] of [['','자동 / 모델 기본값'],['__none__','외부 연결 안 함'],...assets.map(a=>[a.path,a.name+' · '+(a.kind==='gguf'?'GGUF':'폴더')])]){const o=el('option','',t);o.value=v;engram.append(o);}
+  function showEngrams(assets=[]){let keep=engram.options.length?engram.value:r.engram===undefined?'':r.engram.length>1?'__multiple__':r.engram[0]||'__none__';engram.replaceChildren();
+   const assetValue=a=>profile?.service==='basalama-worker'&&a.id?a.id:a.path;
+   const prior=assets.find(a=>a.path===keep||a.id===keep);if(prior)keep=assetValue(prior);
+   for(const [v,t] of [['','자동 / 모델 기본값'],['__none__','외부 연결 안 함'],...assets.map(a=>[assetValue(a),a.label||a.name||a.id])]){const o=el('option','',t);o.value=v;engram.append(o);}
    if(keep==='__multiple__'){const o=el('option','','기존 다중 경로 ('+r.engram.length+'개)');o.value=keep;engram.append(o);}if(keep&&!Array.from(engram.options).some(o=>o.value===keep)){const o=el('option','',keep+' (보관 폴더에서 미확인)');o.value=keep;engram.append(o);}engram.value=keep;}
   async function fillEngrams(){
    if(engrPending)return engrPending;
