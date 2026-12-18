@@ -138,17 +138,19 @@ def stage_engine_options(command, model, settings, layers, cache, *, legacy, rea
             selected = source
     if selected is not None:
         profile = basalt_expert_profile(selected, cache, layers, experts or 0)
-    elif arch == "deepseek41" or (legacy and not rear):
+    elif arch == "deepseek41" or legacy:
         profile = default_expert_profile(arch, layers, experts)
     else:
         profile = None
     if profile is not None:
         if profile.is_file():
             command += ["--expert-profile", str(profile)]
+            if legacy and "--resident-experts" not in command:
+                command.append("--resident-experts")
         elif selected is not None:
             raise ValueError("지정한 전문가 순위 파일을 읽을 수 없습니다.")
     if settings.resident_budget_gib is not None:
-        if legacy:
+        if legacy and "--resident-experts" not in command:
             command.append("--resident-experts")
         command += ["--resident-budget-gib", str(settings.resident_budget_gib)]
     if "--kv-resident" not in command:

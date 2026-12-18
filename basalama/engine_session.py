@@ -1010,6 +1010,8 @@ class BasalamaEngineSession:
                     cmd.append("--vision-external")
                 if profile and profile.is_file():
                     cmd.extend(["--expert-profile", str(profile.resolve())])
+                    if model["arch"] == "qwen4exp":
+                        cmd.append("--resident-experts")
                 from .stage_model import auto_kv_resident_cells
                 kv_res = auto_kv_resident_cells(model["arch"], eff_kv, eff_ctx, rear=False)
                 if kv_res is not None:
