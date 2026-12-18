@@ -701,8 +701,8 @@ def main(argv: list[str] | None = None) -> int:
     worker_config = args.native_worker_config or LOCAL_DIR / "native_worker.json"
     if args.native_worker_config is not None or worker_config.is_file():
         try:
-            worker_settings, worker_allowed, worker_preload = rear_config(worker_config, configured_key(LOCAL_DIR))
-            controller.native_worker = ManagedWorker(controller.session, worker_settings, worker_allowed, worker_preload)
+            controller.native_worker = ManagedWorker(
+                controller.session, *rear_config(worker_config, configured_key(LOCAL_DIR)))
         except (KeyError, TypeError, OSError, ValueError):
             controller.native_worker_phase = "invalid_configuration"
             print("Basalama native worker configuration is invalid; ordinary chat is still available.", flush=True)
