@@ -224,6 +224,38 @@ class ManagerNativeSplit:
         s = self.settings
         return probe(Endpoint(s.host, s.port, s.key))
 
+    def _prepare_peer(self, peer, *, cancel=None, wait_while=None):
+        s = self.settings
+        request = dict(op="prepare", model=s.model, cut=s.cut, context=s.context)
+        if s.kv_cache != "fp16":
+            request["kv_cache"] = s.kv_cache
+        deadline = time.monotonic() + 905
+        row = None
+        while True:
+            if cancel:
+                cancel()
+            reply = peer.call(request)
+            status = reply.get("status")
+            if reply.get("error") == "model or topology mismatch":
+                raise StageError("후단의 허용 모델·레이어 범위·컨텍스트가 일치하지 않습니다.")
+            if status == "model_failed":
+                raise StageError("후단 모델 준비 실패")
+            if status == "worker_busy":
+                raise StageError("후단 PC에서 다른 모델을 사용 중입니다.")
+            if status not in ("loading", "ready"):
+                raise StageError("후단이 이 프리셋의 원격 준비를 허용하지 않습니다.")
+            if time.monotonic() >= deadline:
+                raise StageError("후단 모델 준비 시간 초과")
+            if status == "loading":
+                time.sleep(0.5)
+            row = peer.call({"op": "describe"})
+            if status == "ready":
+                if row == {"error": "model not ready"}:
+                    raise StageError("후단 모델 준비 실패")
+                return row
+            if row != {"error": "model not ready"} and (wait_while is None or not wait_while(row)):
+                return row
+
     def _preflight(self, resources, *, prepare_worker=False, before_prepare=None, cancel=None):
         if self.settings.model is None:
             raise ValueError("연결 전용 설정입니다. 모델과 분할 설정이 필요합니다.")
@@ -240,31 +272,7 @@ class ManagerNativeSplit:
                 cancel()
             if before_prepare is not None:
                 before_prepare()
-            s = self.settings
-            request = dict(op="prepare", model=s.model, cut=s.cut, context=s.context)
-            if s.kv_cache != "fp16":
-                request["kv_cache"] = s.kv_cache
-            deadline = time.monotonic() + 905
-            while row == {"error": "model not ready"}:
-                if cancel:
-                    cancel()
-                reply = peer.call(request)
-                status = reply.get("status")
-                if reply.get("error") == "model or topology mismatch":
-                    raise StageError("후단의 허용 모델·레이어 범위·컨텍스트가 일치하지 않습니다.")
-                if status == "model_failed":
-                    raise StageError("후단 모델 준비 실패")
-                if status == "worker_busy":
-                    raise StageError("후단 PC에서 다른 모델을 사용 중입니다.")
-                if status not in ("loading", "ready"):
-                    raise StageError("후단이 이 프리셋의 원격 준비를 허용하지 않습니다.")
-                if time.monotonic() >= deadline:
-                    raise StageError("후단 모델 준비 시간 초과")
-                if status == "loading":
-                    time.sleep(0.5)
-                row = peer.call({"op": "describe"})
-                if status == "ready" and row == {"error": "model not ready"}:
-                    raise StageError("후단 모델 준비 실패")
+            row = self._prepare_peer(peer, cancel=cancel)
         if row == {"error": "model not ready"}:
             raise StageError("작업기 연결 및 인증 성공 · 모델 미준비")
         if type(row.get("protocol")) is not int or row["protocol"] != 1:
@@ -364,7 +372,14 @@ class ManagerNativeSplit:
             if plan and (model["arch"], layers, s.model, s.cut, s.context) != (
                     plan.arch, plan.layers, plan.model, plan.cut, plan.context):
                 raise StageError("saved layout mismatch")
-            ready = self._describe(peer, layers, model_id, row=row, spec=spec)
+            try:
+                ready = self._describe(peer, layers, model_id, row=row, spec=spec)
+            except StageError:
+                if not s.allow_prepare:
+                    raise
+                stale = row
+                row = self._prepare_peer(peer, cancel=cancel, wait_while=lambda cur: cur == stale)
+                ready = self._describe(peer, layers, model_id, row=row, spec=spec)
             # Release the preflight TCP connection before the long front reference
             # and engine load so the rear server does not hit its idle read timeout.
             if isinstance(getattr(peer, "sock", None), socket.socket):

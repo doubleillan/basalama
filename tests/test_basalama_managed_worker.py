@@ -138,3 +138,29 @@ def test_saved_preset_prepares_only_the_pinned_worker_without_model_files(tmp_pa
         assert described["model"] == "fake-pin"
         assert peer.call(msg) == {"status": "ready"}
         prepared.assert_called_once()
+
+
+def test_unpinned_rear_prepares_and_switches_models_on_front_preset_request(tmp_path, monkeypatch):
+    addresses = loopback_listener(monkeypatch)
+    cfg = managed.rear_config(settings(tmp_path, allow_prepare=True), KEY)
+    loaded = []
+
+    @contextmanager
+    def fake_prepare(_config, options, _catalog):
+        loaded.append((options.model, options.cut, options.context, options.kv_cache))
+        desc = {"protocol": 1, "model": f"id:{options.model}", "layers": 48,
+                "cut": options.cut, "context": options.context, "lo": options.cut, "hi": 48, "width": 4}
+        yield SimpleNamespace(owner=None, model_ready=lambda: True, handle=lambda _: desc)
+
+    monkeypatch.setattr(managed, "prepare", fake_prepare)
+    worker = managed.ManagedWorker(SimpleNamespace(reserve_idle_engine=lambda: nullcontext((0, 1))), *cfg)
+    with worker.run(), closing(Peer(addresses[0], KEY.encode(), timeout=2)) as peer:
+        assert "error" in peer.call({"op": "prepare", "model": "m1", "cut": 36, "context": 16384, "path": "bad"})
+        assert peer.call({"op": "prepare", "model": "m1", "cut": 36, "context": 16384})["status"] in ("loading", "ready")
+        assert worker.prepared.wait(2)
+        assert peer.call({"op": "describe"})["model"] == "id:m1"
+        # Switch to a different preset without restarting the rear worker.
+        assert peer.call({"op": "prepare", "model": "m2", "cut": 30, "context": 8192})["status"] in ("loading", "ready")
+        assert worker.prepared.wait(2)
+        assert peer.call({"op": "describe"})["model"] == "id:m2"
+    assert loaded == [("m1", 36, 16384, "fp16"), ("m2", 30, 8192, "fp16")]

@@ -1,5 +1,6 @@
 """A private rear worker owned by the Basalama app, not by a separate console."""
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from pathlib import Path
 from threading import Event, RLock, Thread
 import os
@@ -8,6 +9,7 @@ import time
 from .manager_native_split import NativeSplitSettings
 from .native_stage import WorkerLink, WorkerServer, require
 from .stage_link import private_host, read_settings
+from . import stage_model
 from .stage_worker import prepare
 
 
@@ -50,7 +52,7 @@ def rear_config(path: Path, key: str):
     if type(preload) is not bool or type(allow_prepare) is not bool:
         raise ValueError("Worker startup policies must be booleans")
     settings = NativeSplitSettings.parse(row, key)
-    if (preload or allow_prepare) and not settings.model:
+    if preload and not settings.model:
         raise ValueError("An explicitly configured local model is required")
     if settings.host == allowed:
         raise ValueError("The allowed front must be a different PC")
@@ -81,8 +83,11 @@ class ManagedWorker:
         self.allow_prepare = allow_prepare
         self.guard = RLock()
         self.stop = Event()
+        self.wake = Event()
         self.prepared = Event()
         self.loader = None
+        self.active_settings = settings if settings.model else None
+        self.pending_settings = None
         self.retry_at = 0.0
         self._running = False
         self.link = ManagedLink(self._prepare_request)
@@ -93,36 +98,83 @@ class ManagedWorker:
         return {"phase": self.phase, "model_ready": self.phase == "ready" and
                 adapter is not None and adapter.model_ready()}
 
+    @staticmethod
+    def _topology(s):
+        return None if s is None or not s.model else (s.model, s.cut, s.context, s.kv_cache)
+
+    def _adapter_owned(self, adapter):
+        if adapter is None or getattr(adapter, "owner", None) is None:
+            return False
+        until = getattr(adapter, "lease_until", None)
+        clock = getattr(adapter, "clock", time.monotonic)
+        return until is None or clock() < until
+
     def _prepare_request(self, request):
         require(self.allow_prepare, "remote preparation is disabled")
         s = self.settings
-        fields = {"op", "model", "cut", "context"}
-        if s.kv_cache != "fp16":
-            fields.add("kv_cache")
-        require(request.keys() == fields
-                and request["model"] == s.model
-                and type(request["cut"]) is int and request["cut"] == s.cut
-                and type(request["context"]) is int and request["context"] == s.context
-                and request.get("kv_cache", "fp16") == s.kv_cache,
-                "model or topology mismatch")
-        self._schedule()
+        if s.model:
+            fields = {"op", "model", "cut", "context"}
+            if s.kv_cache != "fp16":
+                fields.add("kv_cache")
+            require(request.keys() == fields
+                    and request["model"] == s.model
+                    and type(request["cut"]) is int and request["cut"] == s.cut
+                    and type(request["context"]) is int and request["context"] == s.context
+                    and request.get("kv_cache", "fp16") == s.kv_cache,
+                    "model or topology mismatch")
+            target = s
+        else:
+            require(request.keys() in ({"op", "model", "cut", "context"}, {"op", "model", "cut", "context", "kv_cache"}),
+                    "model or topology mismatch")
+            model = request["model"]
+            cut = request["cut"]
+            context = request["context"]
+            kv = request.get("kv_cache", "fp16")
+            require(isinstance(model, str) and bool(model.strip()) and len(model) <= 256
+                    and type(cut) is int and 2 <= cut <= 1023
+                    and type(context) is int and 64 <= context <= 131072
+                    and kv in ("fp16", "fp8"),
+                    "model or topology mismatch")
+            target = replace(s, model=model, cut=cut, context=context, kv_cache=stage_model.parse_kv_cache(kv))
+        switched = self._schedule(target)
+        if switched == "worker_busy":
+            return {"status": "worker_busy"}
         phase, adapter = self.phase, self.link.adapter
         if phase == "ready" and (adapter is None or _terminal_adapter_failure(adapter)):
             # Never promise a dead adapter is ready while its loader unwinds.
             return {"status": "model_failed"}
         return {"status": phase}
 
-    def _schedule(self):
+    def _schedule(self, target=None):
         with self.guard:
-            if self.stop.is_set() or (self.loader is not None and self.loader.is_alive()):
-                return
+            if self.stop.is_set():
+                return None
+            target = target or self.settings
+            if not target.model:
+                return None
+            if self.loader is not None and self.loader.is_alive():
+                if self.settings.model is None and self._topology(target) != self._topology(self.active_settings):
+                    if self.phase == "ready":
+                        if self._adapter_owned(self.link.adapter):
+                            return "worker_busy"
+                        self.pending_settings = target
+                        self.phase = "loading"
+                        self.prepared.clear()
+                        self.wake.set()
+                return None
             if self.phase == "worker_busy":
                 if time.monotonic() < self.retry_at:
-                    return
+                    return None
+            elif self.phase == "model_failed":
+                if self.settings.model is not None or self._topology(target) == self._topology(self.active_settings):
+                    return None
             elif self.phase != "listening":
-                return
+                return None
+            self.active_settings = target
+            self.pending_settings = None
             self.phase = "loading"
             self.prepared.clear()
+            self.wake.clear()
             self.loader = Thread(target=self._load, name="basalama-native-rear", daemon=True)
             try:
                 self.loader.start()
@@ -130,6 +182,7 @@ class ManagedWorker:
                 self.loader = None
                 self._record_failure(exc)
                 self.prepared.set()
+            return None
 
     def _record_failure(self, exc=None):
         with self.guard:
@@ -141,37 +194,52 @@ class ManagedWorker:
 
     def _load(self):
         try:
-            with ExitStack() as engine:
-                try:
-                    config, catalog = engine.enter_context(self.session.reserve_idle_engine())
-                except RuntimeError:
-                    # The local engine is in use. Do not queue or repeat a remote
-                    # request; an explicit new request can retry after a cooldown.
-                    with self.guard:
-                        if not self.stop.is_set():
-                            self.retry_at = time.monotonic() + _BUSY_RETRY_SECONDS
-                            self.phase = "worker_busy"
-                    return
-                if self.stop.is_set():
-                    return
-                adapter = engine.enter_context(prepare(config, self.settings, catalog))
+            while not self.stop.is_set():
                 with self.guard:
-                    # Shutdown may have won while this adapter was loading.
+                    target = self.active_settings
+                    self.wake.clear()
+                if target is None or not target.model:
+                    return
+                with ExitStack() as engine:
+                    try:
+                        config, catalog = engine.enter_context(self.session.reserve_idle_engine())
+                    except RuntimeError:
+                        # The local engine is in use. Do not queue or repeat a remote
+                        # request; an explicit new request can retry after a cooldown.
+                        with self.guard:
+                            if not self.stop.is_set():
+                                self.retry_at = time.monotonic() + _BUSY_RETRY_SECONDS
+                                self.phase = "worker_busy"
+                        return
                     if self.stop.is_set():
                         return
-                    self.link.replace(adapter)
-                    self.phase = "ready"
-                    self.prepared.set()
-                try:
-                    # Poll from the loader thread, not from successful token
-                    # dispatch. Do not detach on a recoverable poisoned request.
-                    while not self.stop.wait(_REAR_HEALTH_POLL_SECONDS):
-                        if _terminal_adapter_failure(adapter):
-                            raise RuntimeError("Rear adapter cannot recover")
-                finally:
-                    # replace() waits for a current frame to finish before the
-                    # native context exits and the engine lock is released.
-                    self.link.replace(None)
+                    adapter = engine.enter_context(prepare(config, target, catalog))
+                    with self.guard:
+                        # Shutdown may have won while this adapter was loading.
+                        if self.stop.is_set():
+                            return
+                        self.link.replace(adapter)
+                        self.phase = "ready"
+                        self.prepared.set()
+                    try:
+                        # Poll from the loader thread, not from successful token
+                        # dispatch. Do not detach on a recoverable poisoned request.
+                        while not self.wake.wait(_REAR_HEALTH_POLL_SECONDS):
+                            if self.stop.is_set():
+                                break
+                            if _terminal_adapter_failure(adapter):
+                                raise RuntimeError("Rear adapter cannot recover")
+                    finally:
+                        # replace() waits for a current frame to finish before the
+                        # native context exits and the engine lock is released.
+                        self.link.replace(None)
+                with self.guard:
+                    if self.stop.is_set() or self.pending_settings is None:
+                        return
+                    self.active_settings = self.pending_settings
+                    self.pending_settings = None
+                    self.phase = "loading"
+                    self.prepared.clear()
         except Exception as exc:
             self._record_failure(exc)
         finally:
@@ -203,6 +271,7 @@ class ManagedWorker:
                 finally:
                     with self.guard:
                         self.stop.set()
+                        self.wake.set()
                         loader = self.loader
                     try:
                         server.shutdown()

@@ -29,21 +29,21 @@ class StageSettingsTests(TestCase):
 
     def test_invalid_config_preserves_the_previous_file(self):
         save_config(self.root, "rear", self.row, self.models)
-        for change in ({"cut": 48}, {"host": "8.8.8.8"}, {"model": ""}, {"port": True},
+        for change in ({"cut": 48}, {"host": "8.8.8.8"}, {"port": True},
                        {"front_host": self.row["host"]}, {"kv_cache": "fp8"}, {"model": "not local"}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 save_config(self.root, "rear", {**self.row, **change}, self.models)
             self.assertEqual(read_view(self.root, "rear"), self.row)
         self.assertEqual(len(list(self.root.glob("*.json"))), 1)
 
-    def test_front_preset_mode_needs_no_duplicate_model_settings(self):
+    def test_front_and_rear_preset_mode_need_no_duplicate_model_settings(self):
         front = {k: v for k, v in self.row.items() if k != "front_host"}
         front.update(model="", allow_prepare=True)
         self.assertEqual(save_config(self.root, "front", front, {}),
                          {"host": front["host"], "port": front["port"], "allow_prepare": True})
-        with self.assertRaises(ValueError):
-            save_config(self.root, "rear", {**self.row, "model": ""}, {})
-        self.assertEqual(read_view(self.root, "rear"), {})
+        self.assertEqual(save_config(self.root, "rear", {**self.row, "model": "", "allow_prepare": True}, {}),
+                         {"host": self.row["host"], "front_host": self.row["front_host"],
+                          "port": self.row["port"], "allow_prepare": True})
 
     def test_front_can_be_saved_for_connection_checks(self):
         front = {k: v for k, v in self.row.items() if k != "front_host"}

@@ -396,6 +396,9 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                                     NativeSplitSettings.parse(read_settings(front_path), configured_key(LOCAL_DIR)),
                                 )
                                 restart_required = False
+                            elif role == "rear" and callable(getattr(controller, "reload_native_worker", None)):
+                                controller.reload_native_worker(manager_stage_config.settings_path(LOCAL_DIR, "rear"))
+                                restart_required = False
                             self._send_manager_json({"settings": row, "restart_required": restart_required})
                         else:
                             row = manager_stage_config.read_view(LOCAL_DIR, role)
@@ -746,14 +749,43 @@ def main(argv: list[str] | None = None) -> int:
             print("Basalama native front configuration is invalid; ordinary chat is still available.", flush=True)
     controller.native_worker = None
     controller.native_worker_phase = "not_configured"
+    worker_lock = threading.Lock()
+    worker_stack: list[ExitStack] = []
+
+    def reload_native_worker(path: Path, *, strict: bool = False) -> None:
+        with worker_lock:
+            while worker_stack:
+                try:
+                    worker_stack.pop().close()
+                except Exception:
+                    pass
+            controller.native_worker = None
+            controller.native_worker_phase = "not_configured"
+            if not path.is_file():
+                return
+            try:
+                worker = ManagedWorker(controller.session, *rear_config(path, configured_key(LOCAL_DIR)))
+            except (KeyError, TypeError, OSError, ValueError):
+                controller.native_worker_phase = "invalid_configuration"
+                if strict:
+                    raise
+                print("Basalama native worker configuration is invalid; ordinary chat is still available.", flush=True)
+                return
+            stack = ExitStack()
+            try:
+                stack.enter_context(worker.run())
+            except OSError:
+                stack.close()
+                controller.native_worker_phase = "listener_failed"
+                print("Basalama native worker could not bind its configured address.", flush=True)
+                return
+            controller.native_worker = worker
+            worker_stack.append(stack)
+
+    controller.reload_native_worker = reload_native_worker
     worker_config = args.native_worker_config or LOCAL_DIR / "native_worker.json"
     if args.native_worker_config is not None or worker_config.is_file():
-        try:
-            controller.native_worker = ManagedWorker(
-                controller.session, *rear_config(worker_config, configured_key(LOCAL_DIR)))
-        except (KeyError, TypeError, OSError, ValueError):
-            controller.native_worker_phase = "invalid_configuration"
-            print("Basalama native worker configuration is invalid; ordinary chat is still available.", flush=True)
+        reload_native_worker(worker_config, strict=args.native_worker_config is not None)
     chat.UNIFIED_CONTROLLER = controller
 
     api_server = make_api_server(controller.session, "127.0.0.1", args.api_port)
@@ -785,19 +817,18 @@ def main(argv: list[str] | None = None) -> int:
         webbrowser.open(gui_url)
 
     try:
-        with ExitStack() as local_services:
-            if controller.native_worker is not None:
-                try:
-                    local_services.enter_context(controller.native_worker.run())
-                except OSError:
-                    controller.native_worker_phase = "listener_failed"
-                    controller.native_worker = None
-                    print("Basalama native worker could not bind its configured address.", flush=True)
-            while all(t.is_alive() for t in threads):
-                threading.Event().wait(1.0)
+        while all(t.is_alive() for t in threads):
+            threading.Event().wait(1.0)
     except KeyboardInterrupt:
         pass
     finally:
+        with worker_lock:
+            while worker_stack:
+                try:
+                    worker_stack.pop().close()
+                except Exception:
+                    pass
+            controller.native_worker = None
         controller.close()
         for srv in (gui_server, api_server, status_server):
             if srv is None:

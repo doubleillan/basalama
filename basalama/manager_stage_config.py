@@ -41,8 +41,6 @@ def save_config(local_dir, role, row, catalog):
         if not isinstance(entry, dict):
             raise ValueError("이 PC에 등록된 모델을 선택하세요.")
     else:
-        if cfg["allow_prepare"] and role == "rear":
-            raise ValueError("후단에서 추론 준비를 허용하려면 고정 모델을 선택하세요.")
         for field in ("model", "cut", "context", "kv_cache"):
             cfg.pop(field)
         if not cfg["allow_prepare"]:
