@@ -353,30 +353,50 @@ class ManagerNativeSplit:
         from .engine_session import _ThinkStreamSplitter
         if cancel:
             cancel()
+        t_load_start = time.perf_counter_ns()
         with self._running(messages, count, think, plan, cancel, budget) as (_, coordinator, tok, tokens, stop, starts):
+            load_ns = max(0, time.perf_counter_ns() - t_load_start)
             decoder = codecs.getincrementaldecoder("utf-8")("replace")
             splitter = _ThinkStreamSplitter(starts)
             generated = 0
+            prompt_len = len(tokens)
             t_start = time.perf_counter_ns()
             t_first = None
             for tid in coordinator.generate(tokens, count, stop, check_cancel=cancel):
+                now_ns = time.perf_counter_ns()
                 if t_first is None:
-                    t_first = time.perf_counter_ns()
+                    t_first = now_ns
                 if tid in stop:
                     break
                 generated += 1
                 reason, content = splitter.feed(decoder.decode(tok.token_bytes(tid)))
                 if reason or content:
-                    yield {"content": content, "thinking": reason}
+                    yield {
+                        "content": content,
+                        "thinking": reason,
+                        "load_duration": load_ns,
+                        "prompt_eval_count": prompt_len,
+                        "prompt_eval_duration": max(0, t_first - t_start),
+                        "eval_count": generated,
+                        "eval_duration": max(0, now_ns - t_first),
+                    }
             t_end = time.perf_counter_ns()
             reason, content = splitter.feed(decoder.decode(b"", final=True))
             tail_reason, tail_content = splitter.flush()
+            prompt_ns = max(0, (t_first if t_first is not None else t_end) - t_start)
+            eval_ns = max(0, t_end - t_first) if t_first is not None else 0
             if reason or content or tail_reason or tail_content:
-                yield {"content": content + tail_content, "thinking": reason + tail_reason}
+                yield {
+                    "content": content + tail_content,
+                    "thinking": reason + tail_reason,
+                    "load_duration": load_ns,
+                    "prompt_eval_count": prompt_len,
+                    "prompt_eval_duration": prompt_ns,
+                    "eval_count": generated,
+                    "eval_duration": eval_ns,
+                }
         # A terminal event also confirms RESET/release and child cleanup.
-        prompt_ns = max(0, (t_first if t_first is not None else t_end) - t_start)
-        eval_ns = max(0, t_end - t_first) if t_first is not None else 0
-        yield {"done": True, "prompt_eval_count": len(tokens), "eval_count": generated,
+        yield {"done": True, "load_duration": load_ns, "prompt_eval_count": prompt_len, "eval_count": generated,
                "prompt_eval_duration": prompt_ns, "eval_duration": eval_ns,
                "done_reason": "length" if generated == count else "stop"}
 
@@ -435,6 +455,7 @@ class ManagerNativeSplit:
         if cancel:
             cancel()
         s = self.settings
+        t_load_start = time.perf_counter_ns()
         with ExitStack() as resources:
             config, catalog = resources.enter_context(self.session.reserve_idle_engine())
             engine = config.default_engine_exe
@@ -553,6 +574,8 @@ class ManagerNativeSplit:
                 endpoints[pc_id] = PipelinePeer(peer, model_id, layers, segs, s.context, width=width)
             ordered_steps = [(endpoints[pc_id], seg_idx, lo, hi) for pc_id, seg_idx, lo, hi in plan.steps]
             coordinator = PipelineCoordinator(ordered_steps, layers, s.context, width)
+            load_ns = max(0, time.perf_counter_ns() - t_load_start)
+            prompt_len = len(tokens)
             try:
                 decoder = codecs.getincrementaldecoder("utf-8")("replace")
                 splitter = _ThinkStreamSplitter(starts)
@@ -560,19 +583,38 @@ class ManagerNativeSplit:
                 t_start = time.perf_counter_ns()
                 t_first = None
                 for tid in coordinator.generate(tokens, count, stop, check_cancel=cancel):
+                    now_ns = time.perf_counter_ns()
                     if t_first is None:
-                        t_first = time.perf_counter_ns()
+                        t_first = now_ns
                     if tid in stop:
                         break
                     generated += 1
                     reason, content = splitter.feed(decoder.decode(tok.token_bytes(tid)))
                     if reason or content:
-                        yield {"content": content, "thinking": reason}
+                        yield {
+                            "content": content,
+                            "thinking": reason,
+                            "load_duration": load_ns,
+                            "prompt_eval_count": prompt_len,
+                            "prompt_eval_duration": max(0, t_first - t_start),
+                            "eval_count": generated,
+                            "eval_duration": max(0, now_ns - t_first),
+                        }
                 t_end = time.perf_counter_ns()
                 reason, content = splitter.feed(decoder.decode(b"", final=True))
                 tail_reason, tail_content = splitter.flush()
+                prompt_ns = max(0, (t_first if t_first is not None else t_end) - t_start)
+                eval_ns = max(0, t_end - t_first) if t_first is not None else 0
                 if reason or content or tail_reason or tail_content:
-                    yield {"content": content + tail_content, "thinking": reason + tail_reason}
+                    yield {
+                        "content": content + tail_content,
+                        "thinking": reason + tail_reason,
+                        "load_duration": load_ns,
+                        "prompt_eval_count": prompt_len,
+                        "prompt_eval_duration": prompt_ns,
+                        "eval_count": generated,
+                        "eval_duration": eval_ns,
+                    }
             except BaseException:
                 try:
                     coordinator.reset(release=True)
@@ -581,15 +623,14 @@ class ManagerNativeSplit:
                 raise
             else:
                 coordinator.reset(release=True)
-        prompt_ns = max(0, (t_first if t_first is not None else t_end) - t_start)
-        eval_ns = max(0, t_end - t_first) if t_first is not None else 0
-        yield {"done": True, "prompt_eval_count": len(tokens), "eval_count": generated,
+        yield {"done": True, "load_duration": load_ns, "prompt_eval_count": prompt_len, "eval_count": generated,
                "prompt_eval_duration": prompt_ns, "eval_duration": eval_ns,
                "done_reason": "length" if generated == count else "stop"}
 
     @contextmanager
     def _running(self, messages, count, think, plan=None, cancel=None, budget=None):
         s = self.settings
+        t_load_start = time.perf_counter_ns()
         with ExitStack() as resources:
             local = None
 
