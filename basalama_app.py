@@ -320,7 +320,8 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
         def _handle_native_split(self, sub: str) -> bool:
             if self.command != "POST" or sub not in ("/api/native-split/connect", "/api/native-split/check", "/api/native-split/generate"):
                 return False
-            if native_split is None:
+            active_split = getattr(controller, "native_split", None)
+            if active_split is None:
                 self._send_manager_json({"error": "네이티브 분산 테스트가 설정되지 않았습니다."}, 404)
                 return True
             origin = self._native_split_origin()
@@ -334,14 +335,14 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                     raise ValueError("요청 본문은 64 KiB 이하의 JSON이어야 합니다.")
                 body = self._read_manager_body()
                 if sub.endswith("/connect") and not body:
-                    answer = native_split.connect()
+                    answer = active_split.connect()
                 elif sub.endswith("/check") and not body:
-                    answer = native_split.check()
+                    answer = active_split.check()
                 elif sub.endswith("/generate") and set(body) == {"prompt", "max_tokens"}:
                     if not native_split_generation.acquire(blocking=False):
                         raise RuntimeError("분산 추론이 이미 실행 중입니다.")
                     try:
-                        answer = native_split.generate(body["prompt"], body["max_tokens"])
+                        answer = active_split.generate(body["prompt"], body["max_tokens"])
                     finally:
                         native_split_generation.release()
                 else:
@@ -387,7 +388,15 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                             if locked:
                                 raise ValueError("실행 옵션으로 지정한 작업기 설정은 여기서 변경할 수 없습니다.")
                             row = manager_stage_config.save_config(LOCAL_DIR, role, body["settings"], controller.catalog)
-                            self._send_manager_json({"settings": row, "restart_required": True})
+                            restart_required = True
+                            if role == "front" and not native_split_generation.locked():
+                                front_path = manager_stage_config.settings_path(LOCAL_DIR, "front")
+                                controller.native_split = ManagerNativeSplit(
+                                    controller.session,
+                                    NativeSplitSettings.parse(read_settings(front_path), configured_key(LOCAL_DIR)),
+                                )
+                                restart_required = False
+                            self._send_manager_json({"settings": row, "restart_required": restart_required})
                         else:
                             row = manager_stage_config.read_view(LOCAL_DIR, role)
                             models = sorted(controller.catalog.refresh(), key=str.casefold)
@@ -430,10 +439,10 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                             "native_worker": (controller.native_worker.status() if getattr(controller, "native_worker", None)
                                               else {"phase": getattr(controller, "native_worker_phase", "not_configured"),
                                                     "model_ready": False}),
-                            **({"native_split": {"model": native_split.settings.model, "token": native_split_token,
-                                                   "uses_saved_preset": (not native_split.settings.model and
-                                                       getattr(native_split.settings, "allow_prepare", False) is True)}}
-                               if native_split is not None and self._native_split_origin() else {}),
+                            **({"native_split": {"model": active_split.settings.model, "token": native_split_token,
+                                                   "uses_saved_preset": (not active_split.settings.model and
+                                                       getattr(active_split.settings, "allow_prepare", False) is True)}}
+                               if (active_split := getattr(controller, "native_split", None)) is not None and self._native_split_origin() else {}),
                         }
                     )
                     return True

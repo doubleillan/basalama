@@ -126,17 +126,18 @@ class ManagedWorker:
             self.loader = Thread(target=self._load, name="basalama-native-rear", daemon=True)
             try:
                 self.loader.start()
-            except RuntimeError:
+            except RuntimeError as exc:
                 self.loader = None
-                self._record_failure()
+                self._record_failure(exc)
                 self.prepared.set()
 
-    def _record_failure(self):
+    def _record_failure(self, exc=None):
         with self.guard:
             if self.stop.is_set():
                 return
             self.phase = "model_failed"
-        print("Basalama rear model failed; authenticated link kept available.", flush=True)
+        detail = f" ({type(exc).__name__})" if exc is not None else ""
+        print(f"Basalama rear model failed{detail}; authenticated link kept available.", flush=True)
 
     def _load(self):
         try:
@@ -171,8 +172,8 @@ class ManagedWorker:
                     # replace() waits for a current frame to finish before the
                     # native context exits and the engine lock is released.
                     self.link.replace(None)
-        except Exception:
-            self._record_failure()
+        except Exception as exc:
+            self._record_failure(exc)
         finally:
             self.prepared.set()
 

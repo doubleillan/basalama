@@ -162,8 +162,11 @@ $('stage-settings-form').onsubmit=async e=>{
  if(role==='rear')settings.front_host=$('stage-front-host').value.trim();
  save.disabled=true;
  try{
-  await stageSettingsRequest({role,settings});
-  if(revision===stageRevision)stageMessage('저장했습니다. Basalama를 재시작하면 적용됩니다.');
+  const result=await stageSettingsRequest({role,settings});
+  if(revision===stageRevision){
+   stageMessage(result.restart_required?'저장했습니다. Basalama를 재시작하면 적용됩니다.':'저장하고 바로 적용했습니다.');
+   if(!result.restart_required)refresh();
+  }
  }catch(err){if(revision===stageRevision)stageMessage(err.message,true);}
  finally{if(revision===stageRevision)save.disabled=false;}
 };

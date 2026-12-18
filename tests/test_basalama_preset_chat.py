@@ -264,3 +264,16 @@ def test_failed_decode_releases_both_stages_and_next_chat_is_not_poisoned():
         assert all(op == "step" for op in f.calls[first:last + 1])
         assert last - first + 1 == f.front.step.call_count == f.rear.step.call_count
         assert f.worker.owner is None and f.worker.pos == 0 and f.closed == 2
+
+
+def test_split_stream_reports_inferencing_progress_and_durations():
+    with fake_app() as f:
+        f.payload["think"] = False
+        seen = []
+        events = list(f.local.stream(f.payload, None, progress=seen.append))
+        assert any(p.get("phase") == "loading" and p.get("engine") == "basalama-split" for p in seen)
+        assert any(p.get("phase") == "inferencing" and p.get("engine") == "basalama-split" for p in seen)
+        terminal = events[-1]
+        assert terminal["done"] is True
+        assert type(terminal["prompt_eval_duration"]) is int and terminal["prompt_eval_duration"] >= 0
+        assert type(terminal["eval_duration"]) is int and terminal["eval_duration"] >= 0

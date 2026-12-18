@@ -6,6 +6,7 @@ import codecs
 import hashlib
 import math
 import os
+import socket
 import struct
 import time
 from contextlib import ExitStack, contextmanager
@@ -311,19 +312,27 @@ class ManagerNativeSplit:
             decoder = codecs.getincrementaldecoder("utf-8")("replace")
             splitter = _ThinkStreamSplitter(starts)
             generated = 0
+            t_start = time.perf_counter_ns()
+            t_first = None
             for tid in coordinator.generate(tokens, count, stop, check_cancel=cancel):
+                if t_first is None:
+                    t_first = time.perf_counter_ns()
                 if tid in stop:
                     break
                 generated += 1
                 reason, content = splitter.feed(decoder.decode(tok.token_bytes(tid)))
                 if reason or content:
                     yield {"content": content, "thinking": reason}
+            t_end = time.perf_counter_ns()
             reason, content = splitter.feed(decoder.decode(b"", final=True))
             tail_reason, tail_content = splitter.flush()
             if reason or content or tail_reason or tail_content:
                 yield {"content": content + tail_content, "thinking": reason + tail_reason}
         # A terminal event also confirms RESET/release and child cleanup.
+        prompt_ns = max(0, (t_first if t_first is not None else t_end) - t_start)
+        eval_ns = max(0, t_end - t_first) if t_first is not None else 0
         yield {"done": True, "prompt_eval_count": len(tokens), "eval_count": generated,
+               "prompt_eval_duration": prompt_ns, "eval_duration": eval_ns,
                "done_reason": "length" if generated == count else "stop"}
 
     @contextmanager
@@ -356,6 +365,10 @@ class ManagerNativeSplit:
                     plan.arch, plan.layers, plan.model, plan.cut, plan.context):
                 raise StageError("saved layout mismatch")
             ready = self._describe(peer, layers, model_id, row=row, spec=spec)
+            # Release the preflight TCP connection before the long front reference
+            # and engine load so the rear server does not hit its idle read timeout.
+            if isinstance(getattr(peer, "sock", None), socket.socket):
+                peer.close()
             if cancel:
                 cancel()
             applied, engram = model, None

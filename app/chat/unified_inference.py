@@ -269,11 +269,16 @@ class UnifiedTransport:
 
     def stream(self, payload, timeout, progress=None, *, cancel=None):
         if payload["model"].startswith(preset_chat.PREFIX):
+            decode_started = False
             try:
                 with closing(preset_chat.stream(controller(), payload, cancel)) as events:
                     for event in events:
                         msg = {"role": "assistant", "content": event.pop("content", ""),
                                "thinking": event.pop("thinking", "")}
+                        if not decode_started and (msg["content"] or msg["thinking"]):
+                            decode_started = True
+                            if progress is not None:
+                                progress({"phase": "inferencing", "engine": "basalama-split"})
                         yield {"model": payload["model"], "backend": "basalama-split", "done": False,
                                "message": msg, **event}
             except preset_chat.PresetError as exc:
