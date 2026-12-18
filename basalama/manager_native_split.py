@@ -58,6 +58,8 @@ class NativeSplitSettings:
     allow_prepare: bool = True
     kv_cache: str = "fp16"
     segments: tuple[tuple[int, int], ...] | None = None
+    expert_prediction: bool = False
+    rear_rank: str | None = None
 
     @classmethod
     def from_file(cls, path: Path) -> NativeSplitSettings:
@@ -153,6 +155,8 @@ def stage_engine_options(command, model, settings, layers, cache, *, legacy, rea
         if legacy and "--resident-experts" not in command:
             command.append("--resident-experts")
         command += ["--resident-budget-gib", str(settings.resident_budget_gib)]
+    if getattr(settings, "expert_prediction", False) and arch == "qwen4exp" and "--resident-experts" in command:
+        command += ["--exp", "expert-prediction=1"]
     if "--kv-resident" not in command:
         kv_res = stage_model.auto_kv_resident_cells(arch, settings.kv_cache, settings.context, rear=rear)
         if kv_res is not None:
@@ -238,6 +242,10 @@ class ManagerNativeSplit:
         request = dict(op="prepare", model=s.model, cut=s.cut, context=s.context)
         if s.kv_cache != "fp16":
             request["kv_cache"] = s.kv_cache
+        if s.expert_prediction:
+            request["expert_prediction"] = True
+        if s.rear_rank:
+            request["expert_rank"] = s.rear_rank
         return request
 
     @staticmethod

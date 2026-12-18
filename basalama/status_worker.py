@@ -236,7 +236,7 @@ class _StatusServer(ThreadingHTTPServer):
 
 
 def _make_server(host: str, port: int, allowed_host: str, key: bytes,
-                 name: str, telemetry=_local_status, catalog_provider=None) -> _StatusServer:
+                 name: str, telemetry=_local_status, catalog_provider=None, residency_provider=None) -> _StatusServer:
     # Internal factory permits loopback only for in-process tests; production
     # must enter through make_status_server's strict LAN validation.
     nonce_lock = threading.Lock()
@@ -315,6 +315,11 @@ def _make_server(host: str, port: int, allowed_host: str, key: bytes,
                             row = {"service": "basalama-status", "name": name,
                                    "stage_backend": "monitor", "executes_layers": False,
                                    "online": True, "ram": ram, "gpus": gpus}
+                            if residency_provider is not None:
+                                try:
+                                    row["residency"] = residency_provider()
+                                except Exception:
+                                    pass
                         else:
                             row = {"service": "basalama-status", "models": _public_models(catalog_provider())}
                         body = json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -332,7 +337,7 @@ def _make_server(host: str, port: int, allowed_host: str, key: bytes,
 
 
 def make_status_server(name: str | None, host: str, port: int, allow_host: str, key: bytes,
-                       catalog_provider=None) -> _StatusServer:
+                       catalog_provider=None, residency_provider=None) -> _StatusServer:
     host = private_host(host)
     if isinstance(allow_host, str) and "," in allow_host:
         parts = [p.strip() for p in allow_host.split(",") if p.strip()]
@@ -348,7 +353,8 @@ def make_status_server(name: str | None, host: str, port: int, allow_host: str, 
     name = name or socket.gethostname()
     if len(name) > 100 or any(ord(ch) < 32 for ch in name):
         raise ValueError("잘못된 PC 이름입니다.")
-    return _make_server(host, port, allowed_host, key, name, catalog_provider=catalog_provider)
+    return _make_server(host, port, allowed_host, key, name,
+                        catalog_provider=catalog_provider, residency_provider=residency_provider)
 
 
 def main(argv=None) -> int:

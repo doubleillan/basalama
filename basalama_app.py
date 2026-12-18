@@ -111,6 +111,17 @@ def _local_tailscale_ip() -> str | None:
     return None
 
 
+def _local_residency(controller):
+    snap = controller.session.residency_snapshot()
+    worker = getattr(controller, "managed_worker", None)
+    if worker is not None and hasattr(worker, "residency_snapshot"):
+        wsnap = worker.residency_snapshot()
+        if wsnap.get("processes"):
+            seen = {p.get("pid") for p in snap.get("processes", [])}
+            snap = {**snap, "processes": [*snap.get("processes", []), *[p for p in wsnap["processes"] if p.get("pid") not in seen]]}
+    return snap
+
+
 def _start_status_listener(controller: BasalamaController) -> ThreadingHTTPServer | None:
     """Opt-in, private authenticated telemetry; unrelated to engine and simulator."""
     path = LOCAL_DIR / "status_link.json"
@@ -132,7 +143,8 @@ def _start_status_listener(controller: BasalamaController) -> ThreadingHTTPServe
         try:
             server = make_status_server(socket.gethostname(), bind_host, conf["port"],
                                         conf["peer_host"], key,
-                                        catalog_provider=lambda: _status_catalog(controller))
+                                        catalog_provider=lambda: _status_catalog(controller),
+                                        residency_provider=lambda: _local_residency(controller))
         except OSError:
             ts_ip = _local_tailscale_ip()
             if not ts_ip or ts_ip == bind_host:
@@ -140,7 +152,8 @@ def _start_status_listener(controller: BasalamaController) -> ThreadingHTTPServe
             bind_host = ts_ip
             server = make_status_server(socket.gethostname(), bind_host, conf["port"],
                                         conf["peer_host"], key,
-                                        catalog_provider=lambda: _status_catalog(controller))
+                                        catalog_provider=lambda: _status_catalog(controller),
+                                        residency_provider=lambda: _local_residency(controller))
         controller.cluster.monitor_key = key
         controller.status_link_url = f"http://{bind_host}:{server.server_port}"
         return server
@@ -495,24 +508,20 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                         self._send_manager_json({"ok": True, "paths": info})
                         return True
                     if sub == "/api/monitor":
-                        st = controller.session.status()
                         local_pc = {
                             "id": "",
                             "name": socket.gethostname(),
                             "online": True,
                             "memory": _pc_web_memory(controller),
-                            "residency": {
-                                "active": bool(st.get("loaded")),
-                                "model": st.get("model") or "",
-                                "engram": st.get("engram") or "",
-                                "kv": st.get("kv") or "",
-                                "context": st.get("context") or 0,
-                                "layers": [],
-                            },
+                            "residency": _local_residency(controller),
                         }
                         remote_pcs = []
                         for n in controller.cluster.poll_nodes(timeout=1.5):
                             w = n.get("worker") or {}
+                            remote_res = w.get("residency") if isinstance(w.get("residency"), dict) else (
+                                {"schema": "illama.residency.v1", "state": "ready", "sampled_at": time.time(), "processes": []}
+                                if n.get("online") else None
+                            )
                             remote_pcs.append(
                                 {
                                     "id": n["id"],
@@ -522,7 +531,7 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                                     "executes_layers": w.get("executes_layers") is True,
                                     "error": n.get("error") or "",
                                     "memory": _monitor_memory(w.get("ram", {}), w.get("gpus", [])) if n.get("online") else None,
-                                    "residency": None,
+                                    "residency": remote_res,
                                 }
                             )
                         self._send_manager_json({"pcs": [local_pc] + remote_pcs, "pc_exec": {"supported": False}})
@@ -535,8 +544,10 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                         if pc == "local":
                             data = _pc_web_profile(controller)
                         elif any(n["id"] == pc for n in controller.cluster.list_nodes()):
+                            local_prof = _pc_web_profile(controller)
                             data = {"models": controller.cluster.node_catalog(pc, timeout=4.0),
-                                    "rank_modules": [], "mtp_modules": [], "mmproj_modules": []}
+                                    "rank_modules": local_prof.get("rank_modules", []),
+                                    "mtp_modules": [], "mmproj_modules": []}
                         else:
                             raise ValueError("등록된 PC를 선택하십시오.")
                         self._send_manager_json(data)
@@ -706,10 +717,7 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                         return True
                     if sub == "/api/residency/expert-activity":
                         pc = str(body.get("pc") or "local")
-                        if native_split_generation.locked():
-                            payload = {"supported": False, "live": False, "source": "native-split-unavailable",
-                                       "scope": "none", "layers": []}
-                        elif pc not in ("local", "all"):
+                        if pc not in ("local", "all"):
                             payload = {"supported": False, "live": False, "source": "remote-unavailable",
                                        "scope": "none", "layers": []}
                         else:

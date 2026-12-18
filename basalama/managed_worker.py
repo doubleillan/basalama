@@ -106,9 +106,54 @@ class ManagedWorker:
         return {"phase": self.phase, "model_ready": self.phase == "ready" and
                 adapter is not None and adapter.model_ready()}
 
+    def residency_snapshot(self):
+        """Return `illama.residency.v1` process list for any active rear worker adapter."""
+        import time as _time
+        from .engine_session import BasalamaEngineSession
+        from .stage_model import split_kv_cache
+        procs = []
+        adapter = self.link.adapter
+        s = self._active_settings
+        if (self.phase == "ready" and adapter is not None and adapter.model_ready()
+                and getattr(adapter, "native", None) is not None and s is not None):
+            native = adapter.native
+            if native.process.poll() is None:
+                ram_b, gpu_b = BasalamaEngineSession._proc_mem_bytes(native.process.pid)
+                kv_k, kv_v = split_kv_cache(s.kv_cache)
+                segs = getattr(native, "segments", None) or [(native.shape.get("lo", 0), native.shape.get("hi", 0))]
+                seg_label = ", ".join(f"{a}–{b - 1}층" for a, b in segs)
+                procs.append({
+                    "pid": native.process.pid,
+                    "name": f"Basalt 후단 작업기 · {s.model} ({seg_label})",
+                    "gpu_bytes": gpu_b,
+                    "ram_bytes": ram_b,
+                    "components": [{
+                        "kind": "layers",
+                        "name": f"{s.model} · {seg_label}",
+                        "model": s.model,
+                        "context": s.context,
+                        "cache_k": kv_k,
+                        "cache_v": kv_v or kv_k,
+                        "actual_locations": ["GPU 0", "RAM"] if ram_b > 0 else ["GPU 0"],
+                        "gpu_bytes": gpu_b,
+                        "ram_bytes": ram_b,
+                        "allocation_source": "engine-allocator",
+                    }],
+                })
+        return {
+            "schema": "illama.residency.v1",
+            "state": "ready",
+            "sampled_at": _time.time(),
+            "processes": procs,
+        }
+
     @staticmethod
     def _topology(s):
-        return None if s is None or not s.model else (s.model, s.cut, s.context, s.kv_cache, s.segments)
+        return None if s is None or not s.model else (
+            s.model, s.cut, s.context, s.kv_cache, s.segments,
+            bool(getattr(s, "expert_prediction", False)),
+            str(getattr(s, "expert_profile", "") or ""),
+        )
 
     def _adapter_owned(self, adapter):
         if adapter is None or getattr(adapter, "owner", None) is None:
@@ -132,12 +177,25 @@ class ManagedWorker:
                     "model or topology mismatch")
             target = s
         else:
-            allowed_keys = {"op", "model", "cut", "context", "kv_cache", "segments"}
+            allowed_keys = {"op", "model", "cut", "context", "kv_cache", "segments", "expert_prediction", "expert_rank"}
             require({"op", "model", "context"} <= request.keys() <= allowed_keys,
                     "model or topology mismatch")
             model = request["model"]
             context = request["context"]
             kv = request.get("kv_cache", "fp16")
+            exp_pred = bool(request.get("expert_prediction") is True)
+            req_rank = request.get("expert_rank")
+            rank_path = None
+            if isinstance(req_rank, str) and req_rank not in ("", "auto", "none"):
+                from . import modules
+                cat = ModelCatalog(self.config)
+                cat.refresh()
+                for row in modules.library(cat).get("rank", []):
+                    if row.get("id") == req_rank or row.get("label") == req_rank:
+                        p = Path(row["path"])
+                        if p.is_file():
+                            rank_path = p
+                            break
             raw_segs = request.get("segments")
             segments = None
             if raw_segs is not None:
@@ -163,7 +221,8 @@ class ManagedWorker:
                     and kv in stage_model.ALL_KV_MODES,
                     "model or topology mismatch")
             target = replace(s, model=model, cut=cut, context=context,
-                             kv_cache=stage_model.parse_kv_cache(kv), segments=segments)
+                             kv_cache=stage_model.parse_kv_cache(kv), segments=segments,
+                             expert_prediction=exp_pred, expert_profile=rank_path)
         switched = self._schedule(target)
         if switched == "worker_busy":
             return {"status": "worker_busy"}

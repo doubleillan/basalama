@@ -29,6 +29,8 @@ class Layout:
     steps: tuple[tuple[str, int, int, int], ...] = ()
     pc_segments: tuple[tuple[str, tuple[tuple[int, int], ...]], ...] = ()
     is_pipeline: bool = False
+    remote_ranks: tuple[tuple[str, str], ...] = ()
+    expert_prediction: bool = False
 
     def segments_by_pc(self):
         return dict(self.pc_segments)
@@ -112,8 +114,16 @@ def layout(app, preset):
         except ValueError as exc:
             raise PresetError(str(exc)) from None
     pc_segments = tuple((pc, tuple(segs)) for pc, segs in grouped.items())
+    remote_ranks_map: dict[str, str] = {}
+    for r in rows:
+        pc_id = r.get("pc")
+        if pc_id and pc_id != "local" and isinstance(r.get("expert_rank"), str) and r["expert_rank"] not in ("", "auto", "none"):
+            remote_ranks_map.setdefault(pc_id, r["expert_rank"])
+    eng_cfg = preset.get("engine_settings") or {}
+    exp_pred = bool(eng_cfg.get("expert-prediction") is True and arch == "qwen4exp")
     return Layout(mid, arch, layers, cut, context, remote_pcs[0], think, flash, engram_id, rank_id, kv_cache,
-                  steps=tuple(steps), pc_segments=pc_segments, is_pipeline=not classic_two)
+                  steps=tuple(steps), pc_segments=pc_segments, is_pipeline=not classic_two,
+                  remote_ranks=tuple(remote_ranks_map.items()), expert_prediction=exp_pred)
 
 
 def resolve(app, route):
@@ -152,13 +162,15 @@ def runtime(app, plan):
     if not split:
         raise PresetError("분산 추론 작업기 미설정. PC 상태 조회가 되더라도 추론 작업기가 따로 연결돼야 합니다.")
     s = split.settings
+    remote_rank_map = dict(plan.remote_ranks)
     if plan.is_pipeline:
         if not s.allow_prepare:
             raise PresetError("앞단이 연결 확인 전용입니다. 작업기 설정에서 앞단 모드를 ‘저장된 프리셋 사용’으로 지정해야 합니다.")
         _peer_hosts(app, plan, s.port)
         from .manager_native_split import ManagerNativeSplit
         return ManagerNativeSplit(split.session, replace(
-            s, model=plan.model, cut=plan.cut, context=plan.context, kv_cache=plan.kv_cache))
+            s, model=plan.model, cut=plan.cut, context=plan.context, kv_cache=plan.kv_cache,
+            expert_prediction=plan.expert_prediction, rear_rank=remote_rank_map.get(plan.peer)))
     node = next((n for n in app.cluster.list_nodes() if n.get("id") == plan.peer), None)
     if not node:
         raise PresetError("저장된 후단 PC의 등록이 없습니다. Manager에서 PC 등록을 확인하세요.")
@@ -177,7 +189,8 @@ def runtime(app, plan):
             raise PresetError("앞단이 연결 확인 전용입니다. 작업기 설정에서 앞단 모드를 ‘저장된 프리셋 사용’으로 지정해야 합니다.")
         from .manager_native_split import ManagerNativeSplit
         return ManagerNativeSplit(split.session, replace(
-            s, host=host, model=plan.model, cut=plan.cut, context=plan.context, kv_cache=plan.kv_cache))
+            s, host=host, model=plan.model, cut=plan.cut, context=plan.context, kv_cache=plan.kv_cache,
+            expert_prediction=plan.expert_prediction, rear_rank=remote_rank_map.get(plan.peer)))
     if host != s.host:
         raise PresetError("등록된 후단 PC와 추론 주소가 다르거나 상태 조회 포트를 지정했습니다.")
     if s.kv_cache != plan.kv_cache:

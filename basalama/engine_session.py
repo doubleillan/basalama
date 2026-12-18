@@ -523,12 +523,129 @@ class BasalamaEngineSession:
     def expert_activity(self) -> dict[str, Any]:
         st = self.status()
         activity = self._expert_activity
-        if not st.get("loaded") or activity is None:
-            return {"supported": False, "live": False, "source": "unavailable", "layers": []}
-        payload = activity.view()
-        if self._expert_activity is not activity or self.state is None or self.state.model_id != st["model"]:
-            return {"supported": False, "live": False, "source": "unavailable", "layers": []}
-        return {**payload, "model": st["model"]}
+        if self.state is not None and self._proc is not None and self._proc.poll() is None and activity is not None:
+            payload = activity.view()
+            if self._expert_activity is activity and self.state is not None and self.state.model_id == st.get("model"):
+                return {**payload, "model": st["model"]}
+        with self._lock:
+            entry = self._split_resident
+        if entry is not None:
+            native = entry.get("native")
+            if (native is not None and not getattr(native, "broken", False)
+                    and native.process.poll() is None and getattr(native, "expert_activity_supported", False)):
+                return {**native.expert_activity.view(), "model": entry["model_id"]}
+        return {"supported": False, "live": False, "source": "unavailable", "layers": []}
+
+    @staticmethod
+    def _proc_mem_bytes(pid: int) -> tuple[int, int]:
+        """Return (ram_bytes, gpu_bytes) for a local process PID."""
+        ram_b = 0
+        gpu_b = 0
+        if os.name == "nt":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                    _fields_ = [
+                        ("cb", wintypes.DWORD),
+                        ("PageFaultCount", wintypes.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t),
+                        ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t),
+                        ("PeakPagefileUsage", ctypes.c_size_t),
+                    ]
+
+                handle = ctypes.windll.kernel32.OpenProcess(0x0400 | 0x0010, False, int(pid))
+                if handle:
+                    try:
+                        pmc = PROCESS_MEMORY_COUNTERS()
+                        pmc.cb = ctypes.sizeof(pmc)
+                        if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+                            ram_b = int(pmc.WorkingSetSize)
+                    finally:
+                        ctypes.windll.kernel32.CloseHandle(handle)
+            except Exception:
+                pass
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                text=True,
+            )
+            for line in out.splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 2 and parts[0].isdigit() and int(parts[0]) == int(pid):
+                    gpu_b += int(float(parts[1])) * 1024 * 1024
+        except Exception:
+            pass
+        return ram_b, gpu_b
+
+    def residency_snapshot(self) -> dict[str, Any]:
+        """Return `illama.residency.v1` snapshot for the local solo or distributed front engine."""
+        from .stage_model import split_kv_cache
+        procs: list[dict[str, Any]] = []
+        with self._lock:
+            solo_proc = self._proc if (self._proc is not None and self._proc.poll() is None and self.state is not None) else None
+            solo_state = self.state if solo_proc is not None else None
+            split_entry = self._split_resident
+        if solo_proc is not None and solo_state is not None:
+            ram_b, gpu_b = self._proc_mem_bytes(solo_proc.pid)
+            kv_k, kv_v = split_kv_cache(solo_state.kv)
+            procs.append({
+                "pid": solo_proc.pid,
+                "name": f"Basalt 단독 · {solo_state.model_id}",
+                "gpu_bytes": gpu_b,
+                "ram_bytes": ram_b,
+                "components": [{
+                    "kind": "layers",
+                    "name": f"{solo_state.model_id} (전체 레이어)",
+                    "model": solo_state.model_id,
+                    "context": solo_state.context,
+                    "cache_k": kv_k,
+                    "cache_v": kv_v or kv_k,
+                    "actual_locations": ["GPU 0", "RAM"] if ram_b > 0 else ["GPU 0"],
+                    "gpu_bytes": gpu_b,
+                    "ram_bytes": ram_b,
+                    "allocation_source": "engine-allocator",
+                }],
+            })
+        elif split_entry is not None:
+            sn = split_entry.get("native")
+            if sn is not None and not getattr(sn, "broken", False) and sn.process.poll() is None:
+                ram_b, gpu_b = self._proc_mem_bytes(sn.process.pid)
+                kv_k, kv_v = split_kv_cache(split_entry.get("kv") or "fp16")
+                segs = getattr(sn, "segments", None) or [(sn.shape.get("lo", 0), sn.shape.get("hi", 0))]
+                seg_label = ", ".join(f"{a}–{b - 1}층" for a, b in segs)
+                procs.append({
+                    "pid": sn.process.pid,
+                    "name": f"Basalt 분산 · {split_entry['model_id']} ({seg_label})",
+                    "gpu_bytes": gpu_b,
+                    "ram_bytes": ram_b,
+                    "components": [{
+                        "kind": "layers",
+                        "name": f"{split_entry['model_id']} · {seg_label}",
+                        "model": split_entry["model_id"],
+                        "context": split_entry.get("context") or 0,
+                        "cache_k": kv_k,
+                        "cache_v": kv_v or kv_k,
+                        "actual_locations": ["GPU 0", "RAM"] if ram_b > 0 else ["GPU 0"],
+                        "gpu_bytes": gpu_b,
+                        "ram_bytes": ram_b,
+                        "allocation_source": "engine-allocator",
+                    }],
+                })
+        return {
+            "schema": "illama.residency.v1",
+            "state": "ready",
+            "sampled_at": time.time(),
+            "processes": procs,
+        }
 
     def set_paused(self, paused: bool) -> dict[str, Any]:
         with self._control_lock:

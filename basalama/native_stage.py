@@ -110,6 +110,9 @@ class NativeStage:
         self.stage = stage
         self.timeout = timeout
         self.broken = False
+        from .expert_activity import ExpertActivity
+        self.expert_activity = ExpertActivity()
+        self.expert_activity_supported = False
         with phase("native_spawn"):
             self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                             env=_stage_process_env(command))
@@ -160,6 +163,16 @@ class NativeStage:
                     break
                 if raw.startswith(b"STAGE_"):
                     self.lines.put(raw.decode("ascii").strip())
+                elif raw.startswith(b"EXPERT_ACTIVITY "):
+                    self.expert_activity.feed(raw.decode("ascii", "ignore").strip())
+                elif raw.strip() == b"INFO expert_activity=1":
+                    self.expert_activity_supported = True
+                    try:
+                        if self.process.stdin is not None:
+                            self.process.stdin.write(b"EXPERT_ACTIVITY\n")
+                            self.process.stdin.flush()
+                    except OSError:
+                        pass
         except (OSError, UnicodeError):
             pass
         self.lines.put(None)

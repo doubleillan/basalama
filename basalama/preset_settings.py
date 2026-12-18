@@ -104,8 +104,28 @@ def view(app, route):
 
     if local_rows and local_rows[0].get("start") == 0 and _has_front_engram(app, plan):
         public["engram_targets"] = [_target(plan, _engram_choices(app, plan), chosen_engram or "auto")]
-    if local_rows and _has_front_rank(app, plan):
-        public["rank_targets"] = [_target(plan, _rank_choices(app, plan), chosen_rank or "auto")]
+    if _has_front_rank(app, plan):
+        rank_opts = _rank_choices(app, plan)
+        seen_pcs = []
+        pc_rows: dict[str, list[dict]] = {}
+        for r in preset["layout_rows"]:
+            pid = r.get("pc") or "local"
+            if pid not in pc_rows:
+                seen_pcs.append(pid)
+                pc_rows[pid] = []
+            pc_rows[pid].append(r)
+        targets = []
+        for pid in seen_pcs:
+            rlist = pc_rows[pid]
+            pc_name = "이 PC" if pid == "local" else (nodes.get(pid) or pid)
+            layer_label = ", ".join(f"{r['start']}–{r['end'] - 1}층" for r in rlist)
+            cur = next((r.get("expert_rank") for r in rlist if r.get("expert_rank")), None) or "auto"
+            choices = [{"id": "auto", "label": "자동"}, *rank_opts]
+            if cur not in {c["id"] for c in choices}:
+                choices.append({"id": cur, "label": cur})
+            targets.append(dict(pc=pid, pc_name=pc_name, layer_label=layer_label,
+                                options=choices, current=cur, allow_none=False))
+        public["rank_targets"] = targets
 
     kv = getattr(plan, "kv_cache", "fp16")
     kv_k, kv_v = stage_model.split_kv_cache(kv)
@@ -127,6 +147,7 @@ def view(app, route):
         "model": plan.model,
         "native": True,
         "kv_v": stage_model.supports_split_kv(model),
+        "expert_prediction": model.get("arch") == "qwen4exp",
         "kv_types": kv_types,
         "settings": {**kv_fields, **saved_engine},
         "saved": {**kv_fields, **saved_engine},
@@ -190,10 +211,21 @@ def save(app, route, settings):
             _apply_engram(choices["local"])
         if "rank" in groups:
             choices = groups["rank"]
-            if (not _has_front_rank(app, plan) or not isinstance(choices, dict) or set(choices) != {"local"}
-                    or not isinstance(choices["local"], str)):
-                raise ValueError("앞단 전문가 랭크 선택을 확인하십시오.")
-            _apply_rank(choices["local"])
+            valid_pcs = {r.get("pc") or "local" for r in rows}
+            if (not _has_front_rank(app, plan) or not isinstance(choices, dict)
+                    or not set(choices) <= valid_pcs
+                    or any(not isinstance(v, str) for v in choices.values())):
+                raise ValueError("전문가 랭크 선택을 확인하십시오.")
+            for pc_id, val in choices.items():
+                if pc_id == "local":
+                    _apply_rank(val)
+                else:
+                    for r in rows:
+                        if r.get("pc") == pc_id:
+                            if val in ("auto", "none", ""):
+                                r.pop("expert_rank", None)
+                            else:
+                                r["expert_rank"] = val
 
     for key in _ALLOWED_ENGINE_KEYS - {"kv-cache", "kv-cache-v", "engram-module", "rank-module"}:
         if key in settings:
