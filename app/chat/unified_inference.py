@@ -35,6 +35,35 @@ def chat_context(options):
     return max(256, min(size, 1048576)) if size else None
 
 
+def chat_presets(app):
+    """Report local admission only; never check, prepare, or connect to the worker."""
+    rows = []
+    for preset in app.presets.list_presets():
+        if not isinstance(preset, dict) or not all(isinstance(preset.get(k), str) for k in ("id", "name")):
+            continue
+        row = {"id": preset["id"], "name": preset["name"], "distributed": preset.get("layout_rows") is not None}
+        rows.append(row)
+        if not row["distributed"]:
+            continue
+        try:
+            plan = preset_chat.layout(app, preset)
+        except preset_chat.PresetError as exc:
+            row["chat_admission"] = {"status": "unsupported", "reason": str(exc)}
+            continue
+        row.update(route=preset_chat.PREFIX + row["id"], context=plan.context, cut=plan.cut, layers=plan.layers)
+        try:
+            # The send path owns actual worker and model checks. This only
+            # resolves local settings, including a front that uses saved plans.
+            preset_chat.runtime(app, plan)
+        except preset_chat.PresetError as exc:
+            row["chat_admission"] = {"status": "blocked", "reason": str(exc)}
+        except (TypeError, ValueError):
+            row["chat_admission"] = {"status": "blocked", "reason": "등록된 후단 PC 주소를 확인하세요."}
+        else:
+            row["chat_admission"] = {"status": "configured"}
+    return rows
+
+
 class UnifiedNodes(InferenceNodes):
     def selection_status(self, node_id):
         state = super().selection_status(node_id)
@@ -213,21 +242,7 @@ class UnifiedTransport:
             result = {"models": rows}
             if path == "/api/tags":
                 # Keep split routes out of the single-engine model list and /api/ps.
-                result["saved_presets"] = [
-                    {"id": p["id"], "name": p["name"],
-                     "distributed": p.get("layout_rows") is not None}
-                    for p in controller().presets.list_presets()
-                    if isinstance(p, dict) and isinstance(p.get("id"), str) and isinstance(p.get("name"), str)
-                ]
-                for item in result["saved_presets"]:
-                    if not item["distributed"]:
-                        continue
-                    route = preset_chat.PREFIX + item["id"]
-                    try:
-                        plan = preset_chat.resolve(controller(), route)
-                    except preset_chat.PresetError:
-                        continue
-                    item.update(route=route, context=plan.context, cut=plan.cut, layers=plan.layers)
+                result["saved_presets"] = chat_presets(controller())
             return result
         if path == "/api/chat" and payload and payload["model"].startswith(preset_chat.PREFIX):
             content, thinking = [], []

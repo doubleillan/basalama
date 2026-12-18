@@ -1318,6 +1318,8 @@ HTML = r"""
             <button type="button" class="preset-Variables-btn" onclick="location.href='/manager/#settings'">프리셋 편집</button>
           </div>
 
+          <div id="presetAdmissionNote" class="setting-note" role="status" hidden></div>
+
           <div class="settings-core-grid">
             <div class="setting-card">
               <div class="setting-card-head">
@@ -1864,7 +1866,12 @@ function updateSettingsSummary() {
   const thinkChip = document.getElementById("summaryThinkChip");
   const ctxChip = document.getElementById("summaryCtxChip");
   const sysPreview = document.getElementById("systemPromptPreview");
+  const admissionNote = document.getElementById("presetAdmissionNote");
+  const reason = modelSelect.selectedOptions[0]?.dataset.admissionReason || "";
+  admissionNote.hidden = !reason;
+  if (admissionNote.textContent !== reason) admissionNote.textContent = reason;
   if (modelChip) {
+    modelChip.title = reason;
     const m = modelSelect.value || "";
     modelChip.textContent = m ? presetName(m) : "모델 미선택";
   }
@@ -2355,15 +2362,24 @@ async function loadModels() {
       if(!preset.route)continue;
       presetContextLimits.set(preset.route,preset.context);
       modelDisplayNames.set(preset.route,preset.name+' · 분산 '+preset.cut+'+'+(preset.layers-preset.cut));
-      local.push({name:preset.route});
+      local.push({name:preset.route, admission:preset.chat_admission});
     }
-    modelSelect.replaceChildren(...local.map(model=>new Option(displayModel(model.name),model.name)));
+    modelSelect.replaceChildren(...local.map(model=>{
+      const blocked=model.admission?.status==='blocked';
+      const option=new Option(displayModel(model.name)+(blocked?' · 설정 필요':''),model.name);
+      if(blocked)option.dataset.admissionReason=model.admission.reason;
+      return option;
+    }));
     if(!modelSelect.options.length)modelSelect.add(new Option('로컬 모델 없음',''));
     for(const preset of (data.saved_presets || [])){
       if(preset.route)continue;
       const note=preset.distributed?'분산 · 채팅 실행 미지원':'관리 화면에서 적용';
       const option=new Option(preset.name+' · '+note,'saved-preset/'+preset.id);
       option.disabled=true;
+      if(preset.chat_admission?.reason){
+        option.dataset.admissionReason=preset.chat_admission.reason;
+        option.title=preset.chat_admission.reason;
+      }
       modelSelect.add(option);
     }
     if(before)restoreModelSelection(before);

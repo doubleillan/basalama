@@ -164,7 +164,9 @@ def test_chat_listing_displays_plans_without_exposing_them_as_loadable_models():
         active = transport("/api/ps")
     assert [m["name"] for m in tags["models"] if m.get("backend") == "illama"] == ["illama/qwen"]
     assert tags["saved_presets"] == [
-        {"id": "preset-1", "name": "qfnvfp4", "distributed": True},
+        {"id": "preset-1", "name": "qfnvfp4", "distributed": True,
+         "chat_admission": {"status": "unsupported",
+                            "reason": "첫 구간은 이 PC, 두 번째 구간은 등록된 작업기를 지정하세요."}},
         {"id": "preset-2", "name": "local", "distributed": False},
     ]
     assert active == {"models": []}
