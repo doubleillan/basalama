@@ -1,5 +1,6 @@
 """Verify app-owned rear lifecycle without launching an engine or reading weights."""
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
+from dataclasses import replace
 import json
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -8,6 +9,8 @@ import pytest
 
 from basalama import managed_worker as managed
 from basalama.native_stage import LINK_PROTOCOL, Peer, WorkerServer
+from basalama.manager_native_split import ManagerNativeSplit
+from basalama import preset_chat
 
 
 KEY = "t" * 48
@@ -97,3 +100,34 @@ def test_rear_configuration_rejects_unsafe_bindings_and_unpinned_preload(tmp_pat
     path.write_text(json.dumps({**{"host": REAR, "front_host": FRONT, "port": 19549}, **overrides}))
     with pytest.raises(ValueError):
         managed.rear_config(path, KEY)
+
+
+def test_saved_preset_prepares_only_the_pinned_worker_without_model_files(tmp_path, monkeypatch):
+    addresses = loopback_listener(monkeypatch)
+    settings_row = settings(tmp_path, model="fixture", cut=36, context=16384, allow_prepare=True)
+    cfg = managed.rear_config(settings_row, KEY)
+    prepared = Mock(return_value=nullcontext(SimpleNamespace(
+        model_ready=lambda: True, handle=lambda _: {"protocol": 1, "model": "fake-pin", "layers": 48,
+                                                    "cut": 36, "context": 16384, "lo": 36, "hi": 48, "width": 4})))
+    monkeypatch.setattr(managed, "prepare", prepared)
+    worker = managed.ManagedWorker(SimpleNamespace(reserve_idle_engine=lambda: nullcontext((0, 1))), *cfg)
+    front = ManagerNativeSplit(None, replace(cfg[0], model=None, cut=0, context=0, allow_prepare=True))
+    plan = preset_chat.Layout("fixture", "qwen4exp", 48, 36, 16384, "peer", None)
+    app = SimpleNamespace(native_split=front, cluster=SimpleNamespace(list_nodes=lambda: [
+        {"id": "peer", "url": "http://192.168.100.2:19542"},
+    ]))
+    split = preset_chat.runtime(app, plan)
+    assert (split.settings.model, split.settings.cut, split.settings.context) == ("fixture", 36, 16384)
+    monkeypatch.setattr(split, "_peer", lambda: Peer(addresses[0], KEY.encode(), timeout=2))
+    with worker.run(), closing(Peer(addresses[0], KEY.encode(), timeout=2)) as peer:
+        msg = {"op": "prepare", "model": "fixture", "cut": 36, "context": 16384}
+        for invalid in (dict(msg, model="other"), dict(msg, cut=True), dict(msg, context=8192), dict(msg, path="fake")):
+            assert "error" in peer.call(invalid)
+        with ExitStack() as resources, pytest.raises(Exception, match="모델 미준비"):
+            split._preflight(resources)
+        prepared.assert_not_called()
+        with ExitStack() as resources:
+            _, described = split._preflight(resources, prepare_worker=True)
+        assert described["model"] == "fake-pin"
+        assert peer.call(msg) == {"status": "ready"}
+        prepared.assert_called_once()

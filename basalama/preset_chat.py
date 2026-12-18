@@ -1,5 +1,5 @@
 """Resolve server-owned two-stage presets for text chat. Never use the status port for inference."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
 from .native_stage import StageError
@@ -77,13 +77,16 @@ def runtime(app, plan):
     split = getattr(app, "native_split", None)
     if not split:
         raise PresetError("분산 추론 작업기 미설정. PC 상태 조회가 되더라도 추론 작업기가 따로 연결돼야 합니다.")
-    if not split.settings.model:
-        raise PresetError("분산 작업기가 연결 확인 전용으로 설정돼 있습니다. 추론용 모델은 준비되지 않았습니다.")
     from .status_worker import registration_host
     s = split.settings
     url = node.get("url", "")
     if registration_host(url) != s.host or urlsplit(url).port == s.port:
         raise PresetError("등록된 후단 PC와 추론 주소가 다르거나 상태 조회 포트를 지정했습니다.")
+    if not s.model:
+        if not s.allow_prepare:
+            raise PresetError("분산 작업기가 연결 확인 전용으로 설정돼 있습니다. 추론용 모델은 준비되지 않았습니다.")
+        from .manager_native_split import ManagerNativeSplit
+        return ManagerNativeSplit(split.session, replace(s, model=plan.model, cut=plan.cut, context=plan.context))
     if (s.model, s.cut, s.context) != (plan.model, plan.cut, plan.context):
         raise PresetError(f"추론 설정과 프리셋이 다릅니다. 원본 모델, 분할 {plan.cut}, 컨텍스트 {plan.context}를 확인하세요.")
     return split
@@ -118,6 +121,8 @@ def stream(app, payload, cancel=None):
         detail = str(exc)
         if "모델 미준비" in detail:
             reason = "작업기는 연결됐지만 후단 모델이 준비되지 않았습니다."
+        elif detail in ("후단 모델 준비 실패", "후단 모델 준비 시간 초과", "후단이 이 프리셋의 원격 준비를 허용하지 않습니다."):
+            reason = detail
         elif "일치하지" in detail or "mismatch" in detail:
             reason = "후단 모델·분할·컨텍스트 또는 프로토콜이 일치하지 않습니다."
         elif "authentication" in detail:

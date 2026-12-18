@@ -51,6 +51,7 @@ class NativeSplitSettings:
     resident_budget_gib: float | None = None
     stage_pair: tuple[str, str] | None = None
     expert_profile: Path | None = None
+    allow_prepare: bool = False
 
     @classmethod
     def from_file(cls, path: Path) -> NativeSplitSettings:
@@ -58,9 +59,13 @@ class NativeSplitSettings:
 
     @classmethod
     def parse(cls, row, key: str) -> NativeSplitSettings:
+        row = dict(row) if isinstance(row, dict) else row
+        allow_prepare = row.pop("allow_prepare", False) if isinstance(row, dict) else False
+        if type(allow_prepare) is not bool:
+            raise ValueError("allow_prepare must be a boolean")
         if isinstance(row, dict) and row.keys() == {"host", "port"}:
             endpoint = Endpoint(row["host"], row["port"], key.encode())
-            return cls(None, endpoint.host, endpoint.port, 0, 0, endpoint.key)
+            return cls(None, endpoint.host, endpoint.port, 0, 0, endpoint.key, allow_prepare=allow_prepare)
         required = {"model", "host", "port", "cut", "context"}
         if not isinstance(row, dict) or not required <= row.keys() or row.keys() - (required | {"resident_budget_gib", "stage_pair", "expert_profile"}):
             raise ValueError("분산 실행 설정에 model, host, port, cut, context를 지정하십시오.")
@@ -82,7 +87,7 @@ class NativeSplitSettings:
         return cls(model, endpoint.host, endpoint.port,
                    _integer(row["cut"], 2, 1023, "cut"), _integer(row["context"], 64, 131072, "context"),
                    endpoint.key, budget, tuple(pair) if pair else None,
-                   Path(profile) if profile is not None else None)
+                   Path(profile) if profile is not None else None, allow_prepare=allow_prepare)
 
 
 def _sampled_model_id(path: Path) -> str:
@@ -195,7 +200,7 @@ class ManagerNativeSplit:
         s = self.settings
         return probe(Endpoint(s.host, s.port, s.key))
 
-    def _preflight(self, resources):
+    def _preflight(self, resources, *, prepare_worker=False, cancel=None):
         if self.settings.model is None:
             raise ValueError("연결 전용 설정입니다. 모델과 분할 설정이 필요합니다.")
         peer = self._peer()
@@ -203,6 +208,28 @@ class ManagerNativeSplit:
         # A v1 describe also works on workers predating hello. Do this before
         # refreshing the catalog, fingerprinting the GGUF or reading the PLE.
         row = peer.call({"op": "describe"})
+        if row == {"error": "model not ready"} and prepare_worker and self.settings.allow_prepare:
+            s = self.settings
+            request = dict(op="prepare", model=s.model, cut=s.cut, context=s.context)
+            deadline = time.monotonic() + 905
+            while row == {"error": "model not ready"}:
+                if cancel:
+                    cancel()
+                reply = peer.call(request)
+                status = reply.get("status")
+                if reply.get("error") == "model or topology mismatch":
+                    raise StageError("후단의 허용 모델·레이어 범위·컨텍스트가 일치하지 않습니다.")
+                if status == "model_failed":
+                    raise StageError("후단 모델 준비 실패")
+                if status not in ("loading", "ready"):
+                    raise StageError("후단이 이 프리셋의 원격 준비를 허용하지 않습니다.")
+                if time.monotonic() >= deadline:
+                    raise StageError("후단 모델 준비 시간 초과")
+                if status == "loading":
+                    time.sleep(0.5)
+                row = peer.call({"op": "describe"})
+                if status == "ready" and row == {"error": "model not ready"}:
+                    raise StageError("후단 모델 준비 실패")
         if row == {"error": "model not ready"}:
             raise StageError("작업기 연결 및 인증 성공 · 모델 미준비")
         if type(row.get("protocol")) is not int or row["protocol"] != 1:
@@ -269,7 +296,7 @@ class ManagerNativeSplit:
     def _running(self, messages, count, think, plan=None, cancel=None):
         s = self.settings
         with ExitStack() as resources:
-            peer, row = self._preflight(resources)
+            peer, row = self._preflight(resources, prepare_worker=plan is not None, cancel=cancel)
             config, catalog = resources.enter_context(self.session.reserve_idle_engine())
             model, layers, model_id, spec = self._model(catalog)
             if plan and (model["arch"], layers, s.model, s.cut, s.context) != (
