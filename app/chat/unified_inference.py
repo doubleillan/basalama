@@ -13,6 +13,7 @@ from inference_nodes import InferenceNodes, request_json
 from local_inference import LocalInferenceError, LocalStore
 from illama_inference import BASE, reservation, IllamaThinkingRegistry
 from runtime_metrics import openai_metrics
+from basalama import preset_chat
 
 
 def controller():
@@ -52,6 +53,8 @@ class UnifiedNodes(InferenceNodes):
             if name.startswith(prefix):
                 name = name[len(prefix) :]
                 break
+        if name.startswith(preset_chat.PREFIX):
+            return name
         return "illama/" + name
 
     def models(self, node_id):
@@ -72,6 +75,13 @@ class UnifiedNodes(InferenceNodes):
             return {"reused": True}
         model = self.resolve_model(node_id, model)
         name = model.removeprefix("illama/")
+        if model.startswith(preset_chat.PREFIX):
+            # No model load on selection. Resolve again at send time against the current saved rows.
+            try:
+                preset_chat.resolve(controller(), model)
+            except preset_chat.PresetError as exc:
+                raise self.Error(str(exc)) from None
+            return {"reused": False}
         before = self.provider.runtime.status()
         if name not in before["models"]:
             raise self.Error(f"설치된 basalama 모델을 선택하십시오: {name}")
@@ -202,15 +212,30 @@ class UnifiedTransport:
                 rows += chat.API_PROVIDERS.model_listing()["models"]
             result = {"models": rows}
             if path == "/api/tags":
-                # A saved layout isn't an inference route. Keep it out of the
-                # loadable models list so it cannot silently run the base model.
+                # Keep split routes out of the single-engine model list and /api/ps.
                 result["saved_presets"] = [
                     {"id": p["id"], "name": p["name"],
                      "distributed": p.get("layout_rows") is not None}
                     for p in controller().presets.list_presets()
                     if isinstance(p, dict) and isinstance(p.get("id"), str) and isinstance(p.get("name"), str)
                 ]
+                for item in result["saved_presets"]:
+                    if not item["distributed"]:
+                        continue
+                    route = preset_chat.PREFIX + item["id"]
+                    try:
+                        plan = preset_chat.resolve(controller(), route)
+                    except preset_chat.PresetError:
+                        continue
+                    item.update(route=route, context=plan.context, cut=plan.cut, layers=plan.layers)
             return result
+        if path == "/api/chat" and payload and payload["model"].startswith(preset_chat.PREFIX):
+            content, thinking = [], []
+            for event in self.stream(payload, timeout):
+                content.append(event["message"]["content"])
+                thinking.append(event["message"]["thinking"])
+            return {**event, "message": {"role": "assistant", "content": "".join(content),
+                                        "thinking": "".join(thinking)}}
         if path == "/api/chat" and payload and payload["model"].startswith("illama/"):
             result = request_json(self.api_base, "/v1/chat/completions", payload=self.wire(payload), timeout=timeout)
             m = result["choices"][0]["message"]
@@ -227,7 +252,18 @@ class UnifiedTransport:
             }
         return self.fallback(path, payload=payload, timeout=timeout)
 
-    def stream(self, payload, timeout, progress=None):
+    def stream(self, payload, timeout, progress=None, *, cancel=None):
+        if payload["model"].startswith(preset_chat.PREFIX):
+            try:
+                with closing(preset_chat.stream(controller(), payload, cancel)) as events:
+                    for event in events:
+                        msg = {"role": "assistant", "content": event.pop("content", ""),
+                               "thinking": event.pop("thinking", "")}
+                        yield {"model": payload["model"], "backend": "basalama-split", "done": False,
+                               "message": msg, **event}
+            except preset_chat.PresetError as exc:
+                raise LocalInferenceError("분산 프리셋 · " + str(exc)) from None
+            return
         req = urllib.request.Request(
             self.api_base + "/v1/chat/completions",
             data=json.dumps(self.wire(payload, True)).encode("utf-8"),
@@ -305,13 +341,20 @@ class UnifiedLocalInference:
                 return self.nodes.call("local", payload, timeout)
         return self.provider(path, payload, timeout)
 
-    def stream(self, payload, fallback, timeout=600, progress=None):
+    def split_context_limit(self, model):
+        return preset_chat.resolve(controller(), model).context
+
+    def stream(self, payload, fallback, timeout=600, progress=None, *, cancel=None):
         payload = {**payload, "model": self.nodes.resolve_model("local", payload.get("model"))}
         with self.active_job():
             if is_api_model(payload["model"]):
                 yield from fallback(payload, timeout)
                 return
             with reservation(self.nodes):
+                if payload["model"].startswith(preset_chat.PREFIX):
+                    self.nodes.report(progress, "loading", engine="basalama-split")
+                    yield from self.provider.stream(payload, timeout, progress=progress, cancel=cancel)
+                    return
                 prepared = self.nodes.ensure_model("local", payload["model"], progress, payload.get("options"))
                 self.nodes.report(progress, "inferencing", engine="basalama", model_reused=prepared["reused"])
                 yield from self.provider.stream(payload, timeout, progress=progress)
@@ -398,6 +441,16 @@ class UnifiedThinkingRegistry(IllamaThinkingRegistry):
         from thinking_controls import controls
         if not is_api_model(model):
             route = self.local().nodes.resolve_model("local", model)
+            if route.startswith(preset_chat.PREFIX):
+                plan = preset_chat.resolve(controller(), route)
+                qwen = plan.arch in QWEN_PROMPT_ARCHES
+                info = controls([True, False] if qwen else [], default=plan.think, source="basalama-split")
+                info["choices"][0]["label"] = info["choices"][0]["label"].replace("모델 기본값", "프리셋 기본값")
+                info["context_limit"] = plan.context
+                info["note"] = (f"분산 {plan.cut}+{plan.layers-plan.cut}층 · 전체 {plan.context:,}토큰 · "
+                                "최고 확률 토큰 선택. " + ("사고 켜기·끄기만 지원합니다." if qwen
+                                                       else "사고 설정을 지원하지 않습니다."))
+                return info
             entry = controller().catalog.get(route.removeprefix("illama/"))
             if entry:
                 arch = entry.get("arch")

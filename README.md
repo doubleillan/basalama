@@ -119,7 +119,9 @@ During a supported generation with those same settings, localhost Chat can offer
 
 Use the same `BASALAMA_STAGE_KEY` on both processes (a random secret of 32–128 bytes; never put it in the JSON). The rear must already be serving the authenticated native protocol with the corresponding full model, partition and context. The model ID used at the protocol level is the same sampled-GGUF fingerprint as the native-stage client. The front uses a catalog Qwen4Exp GGUF with compatible Engram. Its standalone model must be unloaded before starting this test.
 
-Open Manager on `127.0.0.1` to check the rear's reported readiness or run a single greedy text prompt (maximum 128 new tokens). Only generation exercises both stages. This panel does not enable split execution in the ordinary Chat or OpenAI API and does not start a remote process. Frames are authenticated but not encrypted; use a trusted private LAN.
+Open Manager on `127.0.0.1` to check the rear's reported readiness or run a single greedy text prompt (maximum 128 new tokens). Only generation exercises both stages. The panel does not start a remote process. Frames are authenticated but not encrypted; use a trusted private LAN.
+
+Ordinary Chat can also select a compatible saved two-PC preset on the front PC. Its model, layer cut, context, and rear PC must match the configured native worker. Chat uses the preset's fixed context, streams greedy text, and supports Qwen thinking on/off; graded reasoning effort, attachments, and exact continuation are not supported on this route. An unavailable worker gives an error instead of falling back to local execution. The separate OpenAI-compatible API does not expose these preset IDs.
 
 ---
 

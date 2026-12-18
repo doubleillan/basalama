@@ -278,6 +278,7 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
     csrf_token = "basalama-local-csrf"
     native_split_token = secrets.token_urlsafe(32) if native_split else ""
     native_split_generation = threading.Lock()
+    controller.native_split = native_split
 
     class BasalamaUnifiedHandler(chat_mod.Handler):
         def _send_manager_json(self, obj: Any, status: int = 200) -> None:

@@ -1172,6 +1172,7 @@ HTML = r"""
     .thinking-effort-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(72px,100px);align-items:center;gap:8px}
     .thinking-effort-row[hidden]{display:none}
     .ctx-presets{display:flex;gap:4px;flex-wrap:wrap}
+    .ctx-presets[hidden],.sampling-drawer[hidden]{display:none}
     .ctx-preset-btn{padding:2px 7px;min-height:22px;font-size:11px;font-weight:600;border-radius:6px;background:var(--panel-inset);border:1px solid var(--border);color:var(--muted);cursor:pointer}
     .ctx-preset-btn:hover{color:var(--text);border-color:var(--accent)}
     .ctx-preset-btn.active{color:var(--accent);border-color:var(--accent);background:var(--action-bg)}
@@ -1372,6 +1373,7 @@ HTML = r"""
                 </div>
               </div>
               <input id="inputCtxInput" type="number" min="1152" max="1048576" step="1024" value="262144">
+              <output id="splitContextDisplay" hidden></output>
             </div>
 
             <div class="setting-card">
@@ -1510,6 +1512,9 @@ function validateThinkingInput() {
 function loadThinking(model, preferred = 'default', refresh = false) {
   const revision = ++thinkingRevision;
   thinkingModel = model;
+  const split = model.startsWith('saved-preset/');
+  document.querySelector('.sampling-drawer').hidden = split;
+  updatePresetContext(model);
   thinkingPreference = preferred;
   thinkingBounds = null;
   thinkingSelect.disabled = true;
@@ -1525,6 +1530,10 @@ function loadThinking(model, preferred = 'default', refresh = false) {
       thinkingSelect.replaceChildren(...data.choices.map(c => new Option(c.label, c.id)));
       thinkingSelect.value = data.choices.some(c => c.id === preferred) ? preferred : 'default';
       thinkingBounds = data.numeric_range || null;
+      if (split && Number.isSafeInteger(data.context_limit) && data.context_limit >= 64) {
+        presetContextLimits.set(model, data.context_limit);
+        updatePresetContext(model);
+      }
       if (thinkingBounds) {
         const {min, max, initial} = thinkingBounds;
         thinkingSelect.add(new Option('직접 입력', 'custom'));
@@ -1755,13 +1764,26 @@ function restoreChatScroll(position) {
 
 // The largest context any local engine here serves (DeepSeek V4.1); 262,144 stays the default for a new chat.
 const MAX_CONTEXT = 1048576;
+const presetContextLimits = new Map();
+function updatePresetContext(model) {
+  const context = presetContextLimits.get(model);
+  const display = document.getElementById('splitContextDisplay');
+  inputCtxInput.hidden = Boolean(context);
+  document.querySelector('.ctx-presets[data-ctx-target="inputCtxInput"]').hidden = Boolean(context);
+  display.hidden = !context;
+  display.textContent = context ? context.toLocaleString() + ' 토큰 · 프리셋 고정' : '';
+}
 function getOutputCtx() {
   const n = parseInt(numPredictInput.value || "4096", 10);
+  const preset = presetContextLimits.get(modelSelect.value);
+  if (preset) return Math.max(1, Math.min(Number.isFinite(n) ? n : 4096, preset - 1));
   if (!Number.isFinite(n)) return 4096;
   return Math.max(128, Math.min(n, MAX_CONTEXT - 1024));
 }
 
 function getMaxCtx() {
+  const preset = presetContextLimits.get(modelSelect.value);
+  if (preset) return preset;
   const n = parseInt(inputCtxInput.value || "262144", 10);
   return Math.max(getOutputCtx() + 1024, Math.min(Number.isFinite(n) ? n : 262144, MAX_CONTEXT));
 }
@@ -1855,7 +1877,7 @@ function updateSettingsSummary() {
 }
 
 function normalizeContextInputs() {
-  inputCtxInput.value = String(getMaxCtx());
+  if (!presetContextLimits.has(modelSelect.value)) inputCtxInput.value = String(getMaxCtx());
   numPredictInput.value = String(getOutputCtx());
   updateSettingsSummary();
 }
@@ -2284,7 +2306,11 @@ function restoreModelSelection(name) {
   if(name==='api/illama-local/deepseek-v4.1-flash-1017-xq-v3')name='illama/deepseek-v4.1-flash-1017-xq-v3';
   if(!name)return;
   if(!Array.from(modelSelect.options).some(option=>option.value===name)){
-    const option=new Option(displayModel(name),name);option.hidden=name.startsWith('api/');modelSelect.append(option);
+    const saved=name.startsWith('saved-preset/');
+    const option=new Option(saved?'분산 프리셋 · 사용 불가':displayModel(name),name);
+    option.hidden=name.startsWith('api/');
+    option.disabled=saved;
+    modelSelect.append(option);
   }
   modelSelect.value=name;
   window.BoundedSelect?.sync(modelSelect);
@@ -2308,15 +2334,23 @@ async function loadModels() {
     const local=(data.models||[]).filter(model=>!model.name.startsWith('api/'));
     local.sort((a,b)=>Number(b.name.startsWith('llama/'))-Number(a.name.startsWith('llama/'))||a.name.localeCompare(b.name));
     modelDisplayNames = new Map(local.filter(m=>m.is_preset&&typeof m.display_name==='string'&&m.display_name.trim()).map(m=>[m.name,m.display_name]));
+    presetContextLimits.clear();
+    for(const preset of data.saved_presets||[]){
+      if(!preset.route)continue;
+      presetContextLimits.set(preset.route,preset.context);
+      modelDisplayNames.set(preset.route,preset.name+' · 분산 '+preset.cut+'+'+(preset.layers-preset.cut));
+      local.push({name:preset.route});
+    }
     modelSelect.replaceChildren(...local.map(model=>new Option(displayModel(model.name),model.name)));
-    if(before)restoreModelSelection(before);
     if(!modelSelect.options.length)modelSelect.add(new Option('로컬 모델 없음',''));
     for(const preset of (data.saved_presets || [])){
+      if(preset.route)continue;
       const note=preset.distributed?'분산 · 채팅 실행 미지원':'관리 화면에서 적용';
       const option=new Option(preset.name+' · '+note,'saved-preset/'+preset.id);
       option.disabled=true;
       modelSelect.add(option);
     }
+    if(before)restoreModelSelection(before);
     window.BoundedSelect?.sync(modelSelect);
     renderChatList();
     updateHeader(getCurrentMeta());
@@ -3351,7 +3385,7 @@ async function generateAssistantFromCurrentHistory(extra = {}) {
     const body = {
       chat_id:chatId, request_id:requestId, background:true, stream:true, model, tps_limit:window.savedDecodeLimit(),
       messages:compactMessagesForOllama(), thinking_selection:thinkingPreference,
-      web_search:webSearchToggle.checked, math_tools:mathToolsToggle.checked, input_ctx:getInputCtx(),
+      web_search:webSearchToggle.checked, math_tools:!model.startsWith('saved-preset/') && mathToolsToggle.checked, input_ctx:getInputCtx(),
       output_ctx:outputCtx, num_predict:outputCtx, num_ctx:getNumCtx(),
       system_prompt:systemPromptInput.value || '', hidden_continue:!!extra.hidden_continue,
       append_to_index:extra.append_to_index, sampling:getSamplingSettings(), settings:currentSettings()
@@ -4320,8 +4354,11 @@ def stream_chat(payload, timeout=600, progress=None):
     yield from local_inference().stream(payload, _stream_model_backend, timeout, progress)
 
 
-def stream_with_math_tools(payload, chat_id, enabled, timeout=600, progress=None, output_budget=None):
-    invoke=lambda request: stream_chat(request,timeout=timeout,progress=progress)
+def stream_with_math_tools(payload, chat_id, enabled, timeout=600, progress=None, output_budget=None, cancel=None):
+    def invoke(request):
+        if request["model"].startswith("saved-preset/"):
+            return local_inference().stream(request, _stream_model_backend, timeout, progress, cancel=cancel)
+        return stream_chat(request, timeout=timeout, progress=progress)
     if enabled:
         yield from math_tools.stream(payload,invoke,_attachment_dir(chat_id)/'math',progress,output_budget=output_budget)
     else:
@@ -4531,6 +4568,9 @@ def execute_chat_generation(data, job):
     model = local_inference().nodes.resolve_model("local", model)
     messages = sanitize_messages(data.get("messages", []))
     exact_resume = job.exact_resume
+    split_chat = model.startswith("saved-preset/")
+    if split_chat and (exact_resume is not None or any(m.get("attachments") for m in messages)):
+        raise ValueError("분산 프리셋은 첨부 파일과 정확한 이어쓰기를 지원하지 않습니다.")
     selection = data.get("thinking_selection")
     if exact_resume is not None:
         think = None
@@ -4557,6 +4597,7 @@ def execute_chat_generation(data, job):
         output_ctx = int(data.get("output_ctx", output_setting))
     except Exception:
         output_ctx = 4096
+    requested_output_ctx = output_ctx
     output_ctx = max(128, min(output_ctx, MAX_CONTEXT - 1024))
 
     legacy_total_ctx = data.get("num_ctx", 16384)
@@ -4572,8 +4613,14 @@ def execute_chat_generation(data, job):
 
     # Ollama의 num_ctx는 입력과 출력이 함께 사용하는 전체 컨텍스트다.
     input_ctx = max(1024, min(input_ctx, MAX_CONTEXT - output_ctx))
+    if split_chat:
+        num_ctx = local_inference().split_context_limit(model)
+        output_ctx = max(1, min(requested_output_ctx, num_ctx - 1))
+        input_ctx = num_ctx - output_ctx
+        math_tools_enabled = False
+    else:
+        num_ctx = input_ctx + output_ctx
     num_predict = output_ctx
-    num_ctx = input_ctx + output_ctx
 
     if not model:
         raise ValueError("model is required")
@@ -4641,7 +4688,7 @@ def execute_chat_generation(data, job):
     raw_sampling = data.get("sampling")
     if not isinstance(raw_sampling, dict) and isinstance(data.get("settings"), dict):
         raw_sampling = data["settings"].get("sampling")
-    if isinstance(raw_sampling, dict):
+    if isinstance(raw_sampling, dict) and not split_chat:
         sampling_specs = (
             ("temperature", float, 0.0, 2.0),
             ("top_p", float, 0.0, 1.0),
@@ -4713,7 +4760,7 @@ def execute_chat_generation(data, job):
                                                              literal_observer=job.read_literal_receipt if exact_start else None)
     else:
         chunk_source = stream_with_math_tools(payload, chat["id"], math_tools_enabled, timeout=600,
-                output_budget=output_ctx if hidden_continue else None, progress=progress)
+                output_budget=output_ctx if hidden_continue else None, progress=progress, cancel=job.check_cancelled)
     with closing(chunk_source) as chunks:
         for chunk in chunks:
             native_drain = chunk.get("_native_exact") is True

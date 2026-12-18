@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import math
 import os
@@ -233,12 +234,50 @@ class ManagerNativeSplit:
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > _MAX_PROMPT_CHARS:
             raise ValueError("비어 있지 않은 텍스트 프롬프트가 필요합니다 (최대 16,000자).")
         count = _integer(count, 1, _MAX_NEW, "출력 토큰")
+        messages = [{"role": "user", "content": prompt}]
+        with self._running(messages, count, False) as (ready, coordinator, tok, tokens, stop, _):
+            begin = time.perf_counter()
+            output = [token for token in coordinator.generate(tokens, count, stop) if token not in stop]
+            return {**ready, "executed_layers": True, "executed_steps": coordinator.pos,
+                    "prompt_tokens": len(tokens), "output_tokens": len(output),
+                    "elapsed_s": round(time.perf_counter() - begin, 3), "text": tok.decode(output)}
+
+    def stream_chat(self, messages, count, *, think, plan, cancel=None):
+        from .engine_session import _ThinkStreamSplitter
+        if cancel:
+            cancel()
+        with self._running(messages, count, think, plan, cancel) as (_, coordinator, tok, tokens, stop, starts):
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            splitter = _ThinkStreamSplitter(starts)
+            generated = 0
+            for tid in coordinator.generate(tokens, count, stop, check_cancel=cancel):
+                if tid in stop:
+                    break
+                generated += 1
+                reason, content = splitter.feed(decoder.decode(tok.token_bytes(tid)))
+                if reason or content:
+                    yield {"content": content, "thinking": reason}
+            reason, content = splitter.feed(decoder.decode(b"", final=True))
+            tail_reason, tail_content = splitter.flush()
+            if reason or content or tail_reason or tail_content:
+                yield {"content": content + tail_content, "thinking": reason + tail_reason}
+        # A terminal event also confirms RESET/release and child cleanup.
+        yield {"done": True, "prompt_eval_count": len(tokens), "eval_count": generated,
+               "done_reason": "length" if generated == count else "stop"}
+
+    @contextmanager
+    def _running(self, messages, count, think, plan=None, cancel=None):
         s = self.settings
         with ExitStack() as resources:
             peer, row = self._preflight(resources)
             config, catalog = resources.enter_context(self.session.reserve_idle_engine())
             model, layers, model_id, spec = self._model(catalog)
+            if plan and (model["arch"], layers, s.model, s.cut, s.context) != (
+                    plan.arch, plan.layers, plan.model, plan.cut, plan.context):
+                raise StageError("saved layout mismatch")
             ready = self._describe(peer, layers, model_id, row=row, spec=spec)
+            if cancel:
+                cancel()
             applied, engram = model, None
             if spec is None:
                 applied = apply_modules(catalog, model,
@@ -252,17 +291,17 @@ class ManagerNativeSplit:
                 raise ValueError("Basalt 엔진 실행 파일이 없습니다.")
             tok = _load_basalt_tokenizer(Path(applied["path"]))
             arch = model["arch"]
-            messages = [{"role": "user", "content": prompt}]
             if arch == "deepseek41":
-                tokens, _ = tokenize_chat_prompt(tok, messages, think=False, arch=arch)
+                tokens, starts = tokenize_chat_prompt(tok, messages, think=think, arch=arch)
                 stop = native_stop_ids(tok, arch)
                 if not stop:
                     raise ValueError("DeepSeek 토크나이저에 EOS가 없습니다.")
             else:
-                prefix = "<bos><|turn>user\n" if arch == "gemma4" else "<|im_start|>user\n"
                 endings = ("<turn|>", "<eos>") if arch == "gemma4" else ("<|im_end|>", "<|endoftext|>")
-                text = format_chatml_prompt(messages, think=False, arch=arch)
-                tokens = tok.encode(text, parse_special=True, plain=[(len(prefix), len(prefix) + len(prompt))])
+                plain = []
+                text = format_chatml_prompt(messages, think=think, arch=arch, plain_spans=plain)
+                starts = text.rstrip().endswith("<think>")
+                tokens = tok.encode(text, parse_special=True, plain=plain)
                 stop = set()
                 for word in endings:
                     eos = tok.encode(word, parse_special=True)
@@ -277,14 +316,12 @@ class ManagerNativeSplit:
                 manifest = resources.enter_context(open_model_reference(applied, engram, cache)).manifest_path
             cmd = stage_model.command(engine, manifest, s, False, count, legacy=spec is None)
             stage_engine_options(cmd, model, s, layers, cache, legacy=spec is None, rear=False)
+            if cancel:
+                cancel()
             native = NativeStage(cmd, 1, timeout=900)
             resources.callback(native.close)
             if spec:
                 stage_model.check_shape(native, s, spec, False)
             peer.timeout = 130
             coordinator = resources.enter_context(_split_session(native, peer, model_id, layers, s.cut))
-            begin = time.perf_counter()
-            output = [token for token in coordinator.generate(tokens, count, stop) if token not in stop]
-            return {**ready, "executed_layers": True, "executed_steps": coordinator.pos,
-                    "prompt_tokens": len(tokens), "output_tokens": len(output),
-                    "elapsed_s": round(time.perf_counter() - begin, 3), "text": tok.decode(output)}
+            yield ready, coordinator, tok, tokens, stop, starts

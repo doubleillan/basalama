@@ -192,12 +192,19 @@ def format_chatml_prompt(
     continue_final: Optional[str] = None,
     add_generation_prompt: bool = True,
     arch: str = "",
+    plain_spans: list[tuple[int, int]] | None = None,
 ) -> str:
     """Format OpenAI-style messages using the selected model's turn format."""
     if arch == DEEPSEEK_ARCH:
         prompt, _ = _deepseek_text_prompt(messages, think=think, continue_final=continue_final,
                                          add_generation_prompt=add_generation_prompt)
         return prompt
+    def turn(prefix, content, suffix):
+        if plain_spans is not None and content:
+            start = sum(map(len, parts)) + len(prefix)
+            plain_spans.append((start, start + len(content)))
+        parts.append(prefix + content + suffix)
+
     if arch == "gemma4":
         parts = ["<bos>"]
         for msg in messages:
@@ -213,7 +220,7 @@ def format_chatml_prompt(
                 )
             else:
                 content = str(raw_content or "")
-            parts.append(f"<|turn>{role}\n{content}<turn|>\n")
+            turn(f"<|turn>{role}\n", content, "<turn|>\n")
         if continue_final is not None:
             if parts and parts[-1].endswith("<turn|>\n"):
                 parts[-1] = parts[-1][: -len("<turn|>\n")]
@@ -238,7 +245,7 @@ def format_chatml_prompt(
         reasoning = str(msg.get("reasoning_content") or msg.get("thinking") or "")
         if role == "assistant" and reasoning and "<think>" not in content:
             content = f"<think>\n{reasoning}\n</think>\n{content}"
-        parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+        turn(f"<|im_start|>{role}\n", content, "<|im_end|>\n")
 
     if continue_final is not None:
         # Continue generating from the end of an assistant message (or reasoning block)

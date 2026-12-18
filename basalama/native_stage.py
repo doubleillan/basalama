@@ -642,15 +642,19 @@ class Coordinator:
         self.pos = 0
         self.poisoned = False
 
-    def generate(self, prompt, count, stop=()):
+    def generate(self, prompt, count, stop=(), *, check_cancel=None):
         require(bool(prompt) and self.pos == 0, "reset required before new prompt")
         exact_int(count, 1, self.native.shape["context"] - len(prompt) + 1)
         for token in prompt:
+            if check_cancel:
+                check_cancel()
             predicted = self.step(token)
         for index in range(count):
             yield predicted
             if predicted in stop or index + 1 == count:
                 break
+            if check_cancel:
+                check_cancel()
             predicted = self.step(predicted)
 
 

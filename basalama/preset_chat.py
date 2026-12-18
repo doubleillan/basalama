@@ -1,0 +1,124 @@
+"""Resolve server-owned two-stage presets for text chat. Never use the status port for inference."""
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+from .native_stage import StageError
+from .native_thinking import QWEN_PROMPT_ARCHES, local_thinking_wire
+
+PREFIX = "saved-preset/"
+
+
+class PresetError(ValueError):
+    """Messages safe to show in the chat."""
+
+
+@dataclass(frozen=True)
+class Layout:
+    model: str
+    arch: str
+    layers: int
+    cut: int
+    context: int
+    peer: str
+    think: bool | None
+
+
+def layout(app, preset):
+    if not preset or not isinstance(preset.get("model_id"), str):
+        raise PresetError("저장된 분산 프리셋을 찾을 수 없습니다. 모델 목록을 새로 고치세요.")
+    rows = preset.get("layout_rows")
+    if not isinstance(rows, list) or len(rows) != 2 or not all(isinstance(r, dict) for r in rows):
+        raise PresetError("분산 채팅은 로컬 앞단과 등록된 후단 PC 두 구간을 지원합니다.")
+    front, rear = rows
+    peer = rear.get("pc")
+    if front.get("pc") != "local" or not isinstance(peer, str) or not peer or peer == "local":
+        raise PresetError("첫 구간은 이 PC, 두 번째 구간은 등록된 작업기를 지정하세요.")
+    mid = preset["model_id"]
+    if any(row.get("model") != mid for row in rows):
+        raise PresetError("두 구간의 모델 ID가 프리셋의 원본 모델과 일치해야 합니다.")
+    if any(r.get("memory") != "gpu" or type(r.get("gpu")) is not int or r["gpu"] != 0
+           or r.get("structure", "auto") != "auto" or r.get("expert_placement", True) is not True
+           or any(r.get(k) for k in ("projector", "engram", "draft_model", "expert_rank")) for r in rows):
+        raise PresetError("분산 채팅은 각 PC의 GPU 0과 자동 배치, 기본 모듈만 지원합니다.")
+    if (preset.get("kv") != "fp16" or preset.get("spec_mode") != "off" or preset.get("modules")
+            or preset.get("tps_limit")):
+        raise PresetError("분산 채팅은 FP16 KV, 기본 모듈, 추측 디코딩 및 속도 제한 끄기가 필요합니다.")
+    model = app.catalog.get(mid) or {}
+    arch, layers = model.get("arch"), model.get("layers")
+    if arch != "qwen4exp" and not (arch in ("qwen35", "gemma4") and model.get("structure") == "dense"
+                                    and not model.get("expert_count")):
+        raise PresetError("이 모델 또는 구조는 저장 프리셋 분산 채팅에서 지원하지 않습니다.")
+    cut, context = front.get("end"), preset.get("context")
+    if (any(type(x) is not int for x in (front.get("start"), cut, rear.get("start"), rear.get("end"), layers, context))
+            or not 2 <= cut < layers <= 1024 or (front["start"], rear["start"], rear["end"]) != (0, cut, layers)
+            or not 64 <= context <= 131072):
+        raise PresetError("저장된 레이어 구간이나 컨텍스트를 확인하세요.")
+    think = preset.get("think") if arch in QWEN_PROMPT_ARCHES else None
+    if think is not None and type(think) is not bool:
+        raise PresetError("이 분산 경로는 사고 켜기·끄기만 지원합니다.")
+    return Layout(mid, arch, layers, cut, context, peer, think)
+
+
+def resolve(app, route):
+    pid = route.removeprefix(PREFIX)
+    preset = next((p for p in app.presets.list_presets() if p.get("id") == pid), None)
+    return layout(app, preset)
+
+
+def runtime(app, plan):
+    node = next((n for n in app.cluster.list_nodes() if n.get("id") == plan.peer), None)
+    if not node:
+        raise PresetError("저장된 후단 PC의 등록이 없습니다. Manager에서 PC 등록을 확인하세요.")
+    split = getattr(app, "native_split", None)
+    if not split or not split.settings.model:
+        raise PresetError("분산 추론 작업기 미설정. 상태 조회와 별도로 --native-split-config와 "
+                          "BASALAMA_STAGE_KEY를 설정하고 후단 추론 작업기를 준비하세요.")
+    from .status_worker import registration_host
+    s = split.settings
+    url = node.get("url", "")
+    if registration_host(url) != s.host or urlsplit(url).port == s.port:
+        raise PresetError("등록된 후단 PC와 추론 주소가 다르거나 상태 조회 포트를 지정했습니다.")
+    if (s.model, s.cut, s.context) != (plan.model, plan.cut, plan.context):
+        raise PresetError(f"추론 설정과 프리셋이 다릅니다. 원본 모델, 분할 {plan.cut}, 컨텍스트 {plan.context}를 확인하세요.")
+    return split
+
+
+def stream(app, payload, cancel=None):
+    route = payload["model"]
+    plan = resolve(app, route)
+    if payload.get("format") or payload.get("illama_continue_reasoning") is not None:
+        raise PresetError("분산 채팅은 일반 텍스트만 지원합니다. 출력 형식과 정확한 이어쓰기를 해제하세요.")
+    messages = payload.get("messages")
+    if not messages or not isinstance(messages, list) or any(
+            not isinstance(m, dict) or m.get("role") not in ("system", "user", "assistant")
+            or not isinstance(m.get("content"), str) or m.get("images") or m.get("attachments")
+            or m.get("tool_calls") for m in messages):
+        raise PresetError("분산 채팅은 첨부 파일 없는 텍스트 대화만 지원합니다.")
+    try:
+        think = local_thinking_wire(payload, arch=plan.arch)
+    except ValueError as exc:
+        raise PresetError(str(exc)) from None
+    if think is None:
+        think = plan.think
+    count = (payload.get("options") or {}).get("num_predict", 1024)
+    if type(count) is not int or count < 1 or count > plan.context:
+        raise PresetError(f"출력 토큰 수를 프리셋 컨텍스트({plan.context}) 안으로 줄이세요.")
+    split = runtime(app, plan)
+    try:
+        yield from split.stream_chat(messages, count, think=think, plan=plan, cancel=cancel)
+    except StageError as exc:
+        detail = str(exc)
+        if "모델 미준비" in detail:
+            reason = "작업기는 연결됐지만 후단 모델이 준비되지 않았습니다."
+        elif "일치하지" in detail or "mismatch" in detail:
+            reason = "후단 모델·분할·컨텍스트 또는 프로토콜이 일치하지 않습니다."
+        elif "authentication" in detail:
+            reason = "작업기 인증에 실패했습니다. 양쪽 추론 전용 키를 확인하세요."
+        else:
+            reason = "작업기 연결 또는 분산 단계 실행에 실패했습니다. 후단 상태와 추론 포트를 확인하세요."
+        raise PresetError(reason) from None
+    except (ValueError, RuntimeError, OSError, EOFError) as exc:
+        if str(exc) in ("이 PC의 Basalama 엔진이 사용 중입니다.", "분산 테스트 전에 이 PC의 단독 실행 모델을 내려야 합니다.",
+                        "입력과 출력 토큰이 설정된 컨텍스트를 초과합니다.", "앞단에 사용할 호환 Engram 모듈을 선택하십시오."):
+            raise PresetError(str(exc)) from None
+        raise PresetError("분산 추론을 시작하거나 계속할 수 없습니다. 작업기 연결과 로컬 모델·엔진 설정을 확인하세요.") from None
