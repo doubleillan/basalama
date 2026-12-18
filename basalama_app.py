@@ -94,6 +94,23 @@ def _status_catalog(controller: BasalamaController) -> list[dict[str, Any]]:
     ]
 
 
+def _local_tailscale_ip() -> str | None:
+    """Return this host's active Tailscale IPv4 (100.64.0.0/10) if present."""
+    import ipaddress
+    net = ipaddress.IPv4Network("100.64.0.0/10")
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            try:
+                if ipaddress.IPv4Address(ip) in net:
+                    return ip
+            except ValueError:
+                continue
+    except OSError:
+        pass
+    return None
+
+
 def _start_status_listener(controller: BasalamaController) -> ThreadingHTTPServer | None:
     """Opt-in, private authenticated telemetry; unrelated to engine and simulator."""
     path = LOCAL_DIR / "status_link.json"
@@ -111,11 +128,21 @@ def _start_status_listener(controller: BasalamaController) -> ThreadingHTTPServe
         with key_path.open("rb") as stream:
             key_text = stream.read(129).decode("ascii").strip()
         key = status_key(key_text)
-        server = make_status_server(socket.gethostname(), conf["host"], conf["port"],
-                                    conf["peer_host"], key,
-                                    catalog_provider=lambda: _status_catalog(controller))
+        bind_host = conf["host"]
+        try:
+            server = make_status_server(socket.gethostname(), bind_host, conf["port"],
+                                        conf["peer_host"], key,
+                                        catalog_provider=lambda: _status_catalog(controller))
+        except OSError:
+            ts_ip = _local_tailscale_ip()
+            if not ts_ip or ts_ip == bind_host:
+                raise
+            bind_host = ts_ip
+            server = make_status_server(socket.gethostname(), bind_host, conf["port"],
+                                        conf["peer_host"], key,
+                                        catalog_provider=lambda: _status_catalog(controller))
         controller.cluster.monitor_key = key
-        controller.status_link_url = f'http://{conf["host"]}:{server.server_port}'
+        controller.status_link_url = f"http://{bind_host}:{server.server_port}"
         return server
     except (TypeError, ValueError, OSError) as exc:
         print(f"Basalama PC status listener unavailable: {type(exc).__name__}", file=sys.stderr, flush=True)
@@ -776,9 +803,23 @@ def main(argv: list[str] | None = None) -> int:
                 stack.enter_context(worker.run())
             except OSError:
                 stack.close()
-                controller.native_worker_phase = "listener_failed"
-                print("Basalama native worker could not bind its configured address.", flush=True)
-                return
+                ts_ip = _local_tailscale_ip()
+                if ts_ip and ts_ip != worker.settings.host:
+                    from dataclasses import replace
+                    worker = ManagedWorker(controller.session, replace(worker.settings, host=ts_ip),
+                                           worker.allowed, worker.preload, worker.allow_prepare)
+                    stack = ExitStack()
+                    try:
+                        stack.enter_context(worker.run())
+                    except OSError:
+                        stack.close()
+                        controller.native_worker_phase = "listener_failed"
+                        print("Basalama native worker could not bind its configured address.", flush=True)
+                        return
+                else:
+                    controller.native_worker_phase = "listener_failed"
+                    print("Basalama native worker could not bind its configured address.", flush=True)
+                    return
             controller.native_worker = worker
             worker_stack.append(stack)
 
