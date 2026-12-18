@@ -2311,6 +2311,12 @@ async function loadModels() {
     modelSelect.replaceChildren(...local.map(model=>new Option(displayModel(model.name),model.name)));
     if(before)restoreModelSelection(before);
     if(!modelSelect.options.length)modelSelect.add(new Option('로컬 모델 없음',''));
+    for(const preset of (data.saved_presets || [])){
+      const note=preset.distributed?'분산 · 채팅 실행 미지원':'관리 화면에서 적용';
+      const option=new Option(preset.name+' · '+note,'saved-preset/'+preset.id);
+      option.disabled=true;
+      modelSelect.add(option);
+    }
     window.BoundedSelect?.sync(modelSelect);
     renderChatList();
     updateHeader(getCurrentMeta());
@@ -5055,7 +5061,7 @@ class Handler(BaseHTTPRequestHandler):
                         })
 
                 simplified.sort(key=lambda x: x["name"].lower())
-                json_response(self, {"models": simplified})
+                json_response(self, {"models": simplified, "saved_presets": data.get("saved_presets", [])})
             except Exception as e:
                 json_response(self, {"error": str(e)}, status=500)
             return

@@ -127,6 +127,49 @@ def test_registry_and_gui_wire_numeric_setting_only_for_supported_solo_path():
     assert local_thinking_wire(payload, arch="deepseek41") == 64
 
 
+def test_qwen_chat_thinking_toggle_changes_the_native_prompt():
+    local = Mock()
+    local.return_value.nodes.resolve_model.side_effect = lambda _, model: model
+    registry = unified.UnifiedThinkingRegistry(local, Mock(), Mock())
+    with patch.object(unified, "controller", return_value=SimpleNamespace(
+        catalog=SimpleNamespace(get=lambda _: {"arch": "qwen4exp"})
+    )):
+        caps = registry._discover("illama/qwen")
+    assert "numeric_range" not in caps
+    messages = [{"role": "user", "content": "hello"}]
+    for selection, suffix, starts in [
+        ("default", "assistant\n", False),
+        ("on", "<think>\n", True),
+        ("off", "</think>\n\n", False),
+    ]:
+        payload = unified.UnifiedTransport.wire(
+            None, {"model": "illama/qwen", "messages": messages, "think": selected_value(caps, selection)}
+        )
+        tok = Mock()
+        _, inside = tokenize_chat_prompt(tok, messages, think=local_thinking_wire(payload, arch="qwen4exp"),
+                                         arch="qwen4exp")
+        assert tok.encode.call_args.args[0].endswith(suffix)
+        assert inside is starts
+
+
+def test_chat_listing_displays_plans_without_exposing_them_as_loadable_models():
+    transport = unified.UnifiedTransport(Mock())
+    transport.runtime = SimpleNamespace(status=lambda: {"loaded_models": [], "profiles": [{"model": "qwen"}]})
+    store = SimpleNamespace(list_presets=lambda: [
+        {"id": "preset-1", "name": "qfnvfp4", "layout_rows": [{}, {}], "model_id": "qwen", "modules": {"rank": "hidden"}},
+        {"id": "preset-2", "name": "local", "model_id": "qwen"},
+    ])
+    with patch.object(unified, "controller", return_value=SimpleNamespace(presets=store)):
+        tags = transport("/api/tags")
+        active = transport("/api/ps")
+    assert [m["name"] for m in tags["models"] if m.get("backend") == "illama"] == ["illama/qwen"]
+    assert tags["saved_presets"] == [
+        {"id": "preset-1", "name": "qfnvfp4", "distributed": True},
+        {"id": "preset-2", "name": "local", "distributed": False},
+    ]
+    assert active == {"models": []}
+
+
 def _fixture(path, *, drafter=True, stage=False, bad_magic=False):
     meta = {"name":"fixture", "geometry":{"block_count":40,"embedding_length":5120,"expert_count":384},
             "gguf_kv":{"general.architecture":"deepseek41","deepseek41.context_length":1048576}}

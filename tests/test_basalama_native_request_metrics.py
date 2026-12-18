@@ -128,7 +128,7 @@ class NativeRequestMetricsTests(TestCase):
         registry = unified.UnifiedThinkingRegistry(local, Mock(), Mock())
         app = SimpleNamespace(catalog=SimpleNamespace(get=models.get))
         with patch.object(unified, "controller", return_value=app):
-            for model, expected in (("qwen", ["default", "off"]), ("gemma", ["default"]), ("unknown", ["default"])):
+            for model, expected in (("qwen", ["default", "on", "off"]), ("gemma", ["default"]), ("unknown", ["default"])):
                 info = registry._discover("illama/" + model)
                 self.assertEqual([c["id"] for c in info["choices"]], expected)
                 self.assertNotIn("numeric_range", info)

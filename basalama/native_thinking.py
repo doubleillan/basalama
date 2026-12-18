@@ -6,7 +6,7 @@ import re
 
 
 # Only these native model families use the Qwen ChatML prompt supported by
-# this adapter. The adapter can prime a closed thought, not enforce a budget.
+# this adapter. The adapter can open or close the thought, not enforce a budget.
 QWEN_PROMPT_ARCHES = frozenset(("qwen4exp", "qwen35", "qwen35moe"))
 DEEPSEEK_ARCH = "deepseek41"
 PROMPT_TOGGLE_ARCHES = QWEN_PROMPT_ARCHES | {DEEPSEEK_ARCH}
@@ -73,5 +73,7 @@ def local_thinking_wire(body: dict, *, arch: str | None = None) -> bool | int | 
         if arch is not None and arch not in PROMPT_TOGGLE_ARCHES:
             raise ValueError("이 모델의 Basalama 실행 경로는 사고 끄기를 지원하지 않습니다.")
         return False
-    # The default prompt and explicit enable have the same native behavior.
+    if True in choices and arch in QWEN_PROMPT_ARCHES:
+        return True
+    # DeepSeek's default prompt already opens the thought.
     return next(iter(efforts), None)

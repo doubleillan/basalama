@@ -261,7 +261,9 @@ def format_chatml_prompt(
 
     if add_generation_prompt:
         parts.append("<|im_start|>assistant\n")
-        if think is False or str(think).lower() in ("false", "off", "none", "0"):
+        if think is True:
+            parts.append("<think>\n")
+        elif think is False or (isinstance(think, str) and think.lower() in ("false", "off", "none", "0")):
             parts.append("<think>\n\n</think>\n\n")
     return "".join(parts)
 

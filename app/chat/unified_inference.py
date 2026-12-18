@@ -200,7 +200,17 @@ class UnifiedTransport:
             chat = sys.modules.get("illama_chat")
             if path == "/api/tags" and chat:
                 rows += chat.API_PROVIDERS.model_listing()["models"]
-            return {"models": rows}
+            result = {"models": rows}
+            if path == "/api/tags":
+                # A saved layout isn't an inference route. Keep it out of the
+                # loadable models list so it cannot silently run the base model.
+                result["saved_presets"] = [
+                    {"id": p["id"], "name": p["name"],
+                     "distributed": p.get("layout_rows") is not None}
+                    for p in controller().presets.list_presets()
+                    if isinstance(p, dict) and isinstance(p.get("id"), str) and isinstance(p.get("name"), str)
+                ]
+            return result
         if path == "/api/chat" and payload and payload["model"].startswith("illama/"):
             result = request_json(self.api_base, "/v1/chat/completions", payload=self.wire(payload), timeout=timeout)
             m = result["choices"][0]["message"]
@@ -400,8 +410,8 @@ class UnifiedThinkingRegistry(IllamaThinkingRegistry):
                                          numeric_range=DEEPSEEK_EFFORT_RANGE),
                                 note="사고 강도를 프롬프트에 반영합니다. 사고 토큰 수는 제한하지 않습니다.")
                 qwen_prompt = arch in QWEN_PROMPT_ARCHES
-                return dict(controls([False] if qwen_prompt else [], source="basalama-native-prompt"),
-                            note=("이 실행 경로는 모델 기본값과 사고 생략 프롬프트만 지원합니다." if qwen_prompt
+                return dict(controls([True, False] if qwen_prompt else [], source="basalama-native-prompt"),
+                            note=("단독 채팅에서 사고 켜기·끄기만 지원합니다. 단계·숫자 강도는 지원하지 않습니다." if qwen_prompt
                                   else "이 실행 경로는 사고 강도 설정을 지원하지 않습니다."))
             return controls()
         return super()._discover(model)
