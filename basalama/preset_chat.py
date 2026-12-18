@@ -170,14 +170,16 @@ def runtime(app, plan):
         host, port = registration_host(url), urlsplit(url).port
     except ValueError:
         raise PresetError("등록된 후단 PC 주소를 확인하세요.") from None
-    if host != s.host or port == s.port:
-        raise PresetError("등록된 후단 PC와 추론 주소가 다르거나 상태 조회 포트를 지정했습니다.")
+    if port == s.port:
+        raise PresetError("등록된 후단 PC의 상태 조회 포트와 추론 포트가 같습니다.")
     if not s.model:
         if not s.allow_prepare:
             raise PresetError("앞단이 연결 확인 전용입니다. 작업기 설정에서 앞단 모드를 ‘저장된 프리셋 사용’으로 지정해야 합니다.")
         from .manager_native_split import ManagerNativeSplit
         return ManagerNativeSplit(split.session, replace(
-            s, model=plan.model, cut=plan.cut, context=plan.context, kv_cache=plan.kv_cache))
+            s, host=host, model=plan.model, cut=plan.cut, context=plan.context, kv_cache=plan.kv_cache))
+    if host != s.host:
+        raise PresetError("등록된 후단 PC와 추론 주소가 다르거나 상태 조회 포트를 지정했습니다.")
     if s.kv_cache != plan.kv_cache:
         raise PresetError(f"프리셋 KV 형식({plan.kv_cache.upper()})이 앞단 추론 설정({s.kv_cache.upper()})과 다릅니다.")
     if (s.model, s.cut, s.context) != (plan.model, plan.cut, plan.context):
