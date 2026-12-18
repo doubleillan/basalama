@@ -43,8 +43,6 @@ def save_config(local_dir, role, row, catalog):
     else:
         for field in ("model", "cut", "context", "kv_cache"):
             cfg.pop(field)
-        if not cfg["allow_prepare"]:
-            cfg.pop("allow_prepare")
     try:
         previous = read_settings(path)
     except FileNotFoundError:

@@ -55,7 +55,7 @@ def rear_config(path: Path, key: str):
     else:
         allowed = private_host(raw_front)
     preload = row.pop("load_model_on_start", False)
-    allow_prepare = row.pop("allow_prepare", False)
+    allow_prepare = row.pop("allow_prepare", True)
     if type(preload) is not bool or type(allow_prepare) is not bool:
         raise ValueError("Worker startup policies must be booleans")
     settings = NativeSplitSettings.parse(row, key)

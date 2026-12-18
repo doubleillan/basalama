@@ -134,7 +134,7 @@ async function readStageSettings(){
   $('stage-cut').value=s.cut||'';
   $('stage-context').value=s.context||16384;
   $('stage-kv').value=s.kv_cache||'fp16';
-  $('stage-allow').checked=!!s.allow_prepare;
+  $('stage-allow').checked=s.allow_prepare!==false;
   stageFields();save.disabled=!!locked;
   stageMessage(locked?'실행 옵션으로 지정된 설정은 여기서 변경할 수 없습니다.':'');
  }catch(e){if(revision===stageRevision)stageMessage(e.message,true);}

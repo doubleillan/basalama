@@ -49,7 +49,7 @@ class StageSettingsTests(TestCase):
         front = {k: v for k, v in self.row.items() if k != "front_host"}
         front.update(model="", allow_prepare=False)
         self.assertEqual(save_config(self.root, "front", front, {}),
-                         {"host": front["host"], "port": front["port"]})
+                         {"host": front["host"], "port": front["port"], "allow_prepare": False})
 
 
 

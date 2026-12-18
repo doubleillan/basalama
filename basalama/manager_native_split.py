@@ -54,7 +54,7 @@ class NativeSplitSettings:
     resident_budget_gib: float | None = None
     stage_pair: tuple[str, str] | None = None
     expert_profile: Path | None = None
-    allow_prepare: bool = False
+    allow_prepare: bool = True
     kv_cache: str = "fp16"
     segments: tuple[tuple[int, int], ...] | None = None
 
@@ -65,7 +65,7 @@ class NativeSplitSettings:
     @classmethod
     def parse(cls, row, key: str) -> NativeSplitSettings:
         row = dict(row) if isinstance(row, dict) else row
-        allow_prepare = row.pop("allow_prepare", False) if isinstance(row, dict) else False
+        allow_prepare = row.pop("allow_prepare", True) if isinstance(row, dict) else True
         if type(allow_prepare) is not bool:
             raise ValueError("allow_prepare must be a boolean")
         if isinstance(row, dict) and row.keys() == {"host", "port"}:
@@ -548,11 +548,16 @@ class ManagerNativeSplit:
                 raise StageError("saved layout mismatch")
             try:
                 ready = self._describe(peer, layers, model_id, row=row, spec=spec)
-            except StageError:
+            except StageError as mismatch:
                 if not s.allow_prepare:
                     raise
                 stale = row
-                row = self._prepare_peer(peer, cancel=cancel, wait_while=lambda cur: cur == stale)
+                try:
+                    row = self._prepare_peer(peer, cancel=cancel, wait_while=lambda cur: cur == stale)
+                except StageError as prep_err:
+                    if str(prep_err) == "후단이 이 프리셋의 원격 준비를 허용하지 않습니다.":
+                        raise mismatch from None
+                    raise
                 ready = self._describe(peer, layers, model_id, row=row, spec=spec)
             # Release the preflight TCP connection before the long front reference
             # and engine load so the rear server does not hit its idle read timeout.
