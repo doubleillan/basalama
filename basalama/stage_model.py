@@ -40,6 +40,13 @@ _KV_BY_ARCH = {
     "gemma4": ("fp16", "fp8"),
     "deepseek41": ("fp16", "fp8"),
 }
+_KV_TYPES_UI_BY_ARCH = {
+    "qwen4exp": ("fp16", "int8", "q5_1", "q4_0", "nvfp4"),
+    "qwen35": ("fp16", "int8", "q5_1", "nvfp4"),
+    "qwen35moe": ("fp16", "int8", "q5_1", "nvfp4"),
+    "gemma4": ("fp16", "fp8"),
+    "deepseek41": ("fp16", "fp8"),
+}
 ALL_KV_MODES = frozenset(m for modes in _KV_BY_ARCH.values() for m in modes)
 
 
@@ -54,12 +61,125 @@ def allowed_kv_caches(model):
     return list(_KV_BY_ARCH.get(arch, ("fp16",)))
 
 
+def kv_types_for_ui(model):
+    arch = (model or {}).get("arch") or ""
+    return list(_KV_TYPES_UI_BY_ARCH.get(arch, ("fp16",)))
+
+
+def supports_split_kv(model):
+    arch = (model or {}).get("arch") or ""
+    return arch in ("qwen4exp", "qwen35", "qwen35moe")
+
+
+def split_kv_cache(mode):
+    m = (mode or "fp16").strip().lower()
+    if m == "k8v4":
+        return "int8", "q4_0"
+    if m == "k8v5":
+        return "int8", "q5_1"
+    return m, ""
+
+
+def resolve_kv_cache(model, kv_k, kv_v=None):
+    arch = (model or {}).get("arch") or ""
+    k = (kv_k or "fp16").strip().lower() if isinstance(kv_k, str) else ""
+    v_raw = (kv_v or "").strip().lower() if isinstance(kv_v, str) else ""
+    if not v_raw and k in ("k8v4", "k8v5"):
+        mode = k
+    else:
+        v = v_raw or k
+        if k == v:
+            mode = k
+        elif k == "int8" and v == "q4_0":
+            mode = "k8v4"
+        elif k == "int8" and v == "q5_1":
+            mode = "k8v5"
+        else:
+            raise ValueError(
+                f"{arch or '이'} 모델은 K={k}, V={v} 비대칭 KV 조합을 지원하지 않습니다 "
+                "(지원 비대칭 조합: K=int8+V=q4_0, K=int8+V=q5_1)."
+            )
+    return validate_kv_cache(model, mode)
+
+
 def validate_kv_cache(model, value):
     mode = parse_kv_cache(value)
     allowed = allowed_kv_caches(model)
     if mode not in allowed:
         raise ValueError(f"이 모델({(model or {}).get('arch')})은 {', '.join(allowed)} KV 형식만 지원합니다.")
     return mode
+
+
+_KV_BYTES_RATIO = {
+    "fp16": 1.0,
+    "fp8": 0.55,
+    "int8": 0.55,
+    "k8v5": 0.45,
+    "k8v4": 0.40,
+    "q4_0": 0.35,
+    "nvfp4": 0.35,
+}
+
+
+def query_free_vram_mib() -> int | None:
+    """Return free VRAM in MiB on GPU 0 via nvidia-smi, or None if unavailable."""
+    import subprocess
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            text=True,
+        )
+        first = (out.splitlines() or [""])[0].strip()
+        val = int(float(first))
+        return val if val > 0 else None
+    except Exception:
+        return None
+
+
+def auto_kv_resident_cells(arch: str, kv_mode: str, context: int, *, free_vram_mib: int | None = None,
+                           rear: bool = False) -> int | None:
+    """Guard against VRAM overflow by streaming excess KV cells from RAM when VRAM is tight.
+
+    Returns a `--kv-resident` cell count when full KV would starve the expert cache,
+    or None when full VRAM KV fits comfortably (or streaming is unsupported for this arch/kv).
+    """
+    if context <= 20480:
+        return None
+    if arch == "qwen4exp":
+        if kv_mode == "k8v4":
+            return None
+        min_cells = 20480
+        # Reference: qwen4exp 48-layer fp16 session is ~3450 MiB at 131072 tokens;
+        # fixed weights + hc8 + head + reserve + min expert cache need ~6200 MiB (front) / ~5500 MiB (rear).
+        fixed_mib = 5500.0 if rear else 6200.0
+        kv_mib_at_128k = 3450.0 * _KV_BYTES_RATIO.get(kv_mode, 1.0)
+    elif arch in ("qwen35", "qwen35moe"):
+        if kv_mode not in ("fp16", "int8"):
+            return None
+        min_cells = 20480
+        fixed_mib = 4500.0
+        kv_mib_at_128k = 3000.0 * _KV_BYTES_RATIO.get(kv_mode, 1.0)
+    else:
+        return None
+
+    free_mib = query_free_vram_mib() if free_vram_mib is None else free_vram_mib
+    if free_mib is None:
+        return None
+    est_kv_mib = (context / 131072.0) * kv_mib_at_128k
+    headroom_mib = 2048.0  # keep at least 2 GiB for expert cache + prefill scratch
+    avail_for_kv = free_mib - fixed_mib - headroom_mib
+    if avail_for_kv >= est_kv_mib:
+        return None
+    # Clamp resident cells into [min_cells, context - 4096], aligned to 256.
+    if avail_for_kv <= 0:
+        safe = min_cells
+    else:
+        ratio = avail_for_kv / max(est_kv_mib, 1.0)
+        safe = int((context * ratio) // 256) * 256
+        safe = max(min_cells, min(safe, context - 4096))
+    return safe if safe < context else None
 
 
 def _covers(bounds, begin, end, total):

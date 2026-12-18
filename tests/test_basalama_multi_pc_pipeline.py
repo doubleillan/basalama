@@ -163,3 +163,39 @@ def test_multi_front_host_allowlist(tmp_path):
     _settings, allowed, preload, allow_prepare = managed.rear_config(path, KEY.decode())
     assert allowed == ("192.168.137.1", "192.168.137.178")
     assert preload is False and allow_prepare is True
+
+
+def test_split_kv_and_vram_guard():
+    from basalama import stage_model
+
+    qwen4 = {"arch": "qwen4exp"}
+    qwen35 = {"arch": "qwen35"}
+    ds = {"arch": "deepseek41"}
+    gemma = {"arch": "gemma4"}
+
+    assert stage_model.supports_split_kv(qwen4) is True
+    assert stage_model.supports_split_kv(qwen35) is True
+    assert stage_model.supports_split_kv(ds) is False
+    assert stage_model.supports_split_kv(gemma) is False
+
+    assert stage_model.split_kv_cache("k8v4") == ("int8", "q4_0")
+    assert stage_model.split_kv_cache("k8v5") == ("int8", "q5_1")
+    assert stage_model.split_kv_cache("fp16") == ("fp16", "")
+
+    assert stage_model.resolve_kv_cache(qwen4, "int8", "q4_0") == "k8v4"
+    assert stage_model.resolve_kv_cache(qwen4, "int8", "q5_1") == "k8v5"
+    assert stage_model.resolve_kv_cache(qwen4, "nvfp4", None) == "nvfp4"
+    assert stage_model.resolve_kv_cache(qwen35, "int8", "q5_1") == "k8v5"
+    assert stage_model.resolve_kv_cache(ds, "fp8", None) == "fp8"
+    with pytest.raises(ValueError):
+        stage_model.resolve_kv_cache(qwen35, "int8", "q4_0")
+    with pytest.raises(ValueError):
+        stage_model.resolve_kv_cache(qwen4, "fp16", "q4_0")
+
+    # VRAM overflow guard: ample VRAM -> None; tight VRAM -> streams excess cells >= 20480
+    assert stage_model.auto_kv_resident_cells("qwen4exp", "fp16", 16384, free_vram_mib=8000) is None
+    assert stage_model.auto_kv_resident_cells("qwen4exp", "fp16", 131072, free_vram_mib=30000) is None
+    guarded = stage_model.auto_kv_resident_cells("qwen4exp", "fp16", 131072, free_vram_mib=9500)
+    assert guarded is not None and 20480 <= guarded < 131072
+    assert stage_model.auto_kv_resident_cells("qwen4exp", "k8v4", 131072, free_vram_mib=9500) is None
+    assert stage_model.auto_kv_resident_cells("qwen35", "nvfp4", 131072, free_vram_mib=9500) is None

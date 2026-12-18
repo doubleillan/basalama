@@ -2887,7 +2887,7 @@ function renderRunSettings(view) {
 
   const coreSec = makeSection("엔진 메모리 · 배치");
   coreSec.grid.append(row(view.kv_v === false ? "KV 캐시" : "KV 캐시 (K)", choice("kv-cache", view.kv_types || [], s["kv-cache"] || "int8")));
-  if (!view.native && view.kv_v !== false) coreSec.grid.append(row("KV 캐시 (V)", choice("kv-cache-v", view.kv_types || [], own["kv-cache-v"] || "", "K와 같음")));
+  if (view.kv_v !== false) coreSec.grid.append(row("KV 캐시 (V)", choice("kv-cache-v", view.kv_types || [], own["kv-cache-v"] || "", "K와 같음")));
   coreSec.grid.append(numberControl('batch','배치 크기 (-b)',1,view.dspark?512:4096));
   coreSec.grid.append(numberControl('ubatch','마이크로배치 (-ub)',1,4096));
   coreSec.grid.append(row('자동 배치',onOff('batch-auto',own['batch-auto'],'모델 기본값')));

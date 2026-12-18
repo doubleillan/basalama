@@ -949,6 +949,10 @@ class BasalamaEngineSession:
                     cmd.append("--vision-external")
                 if profile and profile.is_file():
                     cmd.extend(["--expert-profile", str(profile.resolve())])
+                from .stage_model import auto_kv_resident_cells
+                kv_res = auto_kv_resident_cells(model["arch"], eff_kv, eff_ctx, rear=False)
+                if kv_res is not None:
+                    cmd.extend(["--kv-resident", str(kv_res)])
 
                 self._stage("엔진 시작 및 가중치 로드")
                 from .native_stage import _stage_process_env

@@ -2,7 +2,7 @@
 from . import modules, preset_chat, split_engram, split_rank, stage_model
 
 _ALLOWED_ENGINE_KEYS = {
-    "kv-cache", "batch", "ubatch", "batch-auto", "prefill-mode", "moe-tier",
+    "kv-cache", "kv-cache-v", "batch", "ubatch", "batch-auto", "prefill-mode", "moe-tier",
     "threads", "expert-prediction", "mmproj-device", "mmproj-load-mode",
     "mtp-module", "mmproj-module", "engram-module", "rank-module",
 }
@@ -108,22 +108,28 @@ def view(app, route):
         public["rank_targets"] = [_target(plan, _rank_choices(app, plan), chosen_rank or "auto")]
 
     kv = getattr(plan, "kv_cache", "fp16")
-    kv_types = stage_model.allowed_kv_caches(model)
-    if kv not in kv_types:
-        kv_types = [kv, *kv_types]
+    kv_k, kv_v = stage_model.split_kv_cache(kv)
+    kv_types = stage_model.kv_types_for_ui(model)
+    if kv_k not in kv_types:
+        kv_types = [kv_k, *kv_types]
+    if kv_v and kv_v not in kv_types:
+        kv_types = [*kv_types, kv_v]
     saved_engine = dict(preset.get("engine_settings") or {})
     if chosen_engram:
         saved_engine["engram-module"] = chosen_engram
     if chosen_rank:
         saved_engine["rank-module"] = chosen_rank
+    kv_fields = {"kv-cache": kv_k}
+    if kv_v:
+        kv_fields["kv-cache-v"] = kv_v
     return {
         "route_model": route,
         "model": plan.model,
         "native": True,
-        "kv_v": False,
+        "kv_v": stage_model.supports_split_kv(model),
         "kv_types": kv_types,
-        "settings": {"kv-cache": kv, **saved_engine},
-        "saved": {"kv-cache": kv, **saved_engine},
+        "settings": {**kv_fields, **saved_engine},
+        "saved": {**kv_fields, **saved_engine},
         "preset_settings": {"distributed": True, "locked_engine": False, "unified_modules": unified_modules},
         "modules": public,
     }
@@ -142,8 +148,11 @@ def save(app, route, settings):
     new_kv = preset.get("kv", "fp16")
     engine_settings = dict(preset.get("engine_settings") or {})
 
-    if "kv-cache" in settings:
-        new_kv = stage_model.validate_kv_cache(model, settings["kv-cache"])
+    if "kv-cache" in settings or "kv-cache-v" in settings:
+        cur_k, cur_v = stage_model.split_kv_cache(new_kv)
+        eff_k = settings["kv-cache"] if "kv-cache" in settings else cur_k
+        eff_v = settings["kv-cache-v"] if "kv-cache-v" in settings else cur_v
+        new_kv = stage_model.resolve_kv_cache(model, eff_k, eff_v or None)
 
     def _apply_engram(value):
         if value in ("auto", "none", "", "embedded"):
@@ -186,7 +195,7 @@ def save(app, route, settings):
                 raise ValueError("앞단 전문가 랭크 선택을 확인하십시오.")
             _apply_rank(choices["local"])
 
-    for key in _ALLOWED_ENGINE_KEYS - {"kv-cache", "engram-module", "rank-module"}:
+    for key in _ALLOWED_ENGINE_KEYS - {"kv-cache", "kv-cache-v", "engram-module", "rank-module"}:
         if key in settings:
             val = settings[key]
             if val in (None, ""):

@@ -150,6 +150,10 @@ def stage_engine_options(command, model, settings, layers, cache, *, legacy, rea
         if legacy:
             command.append("--resident-experts")
         command += ["--resident-budget-gib", str(settings.resident_budget_gib)]
+    if "--kv-resident" not in command:
+        kv_res = stage_model.auto_kv_resident_cells(arch, settings.kv_cache, settings.context, rear=rear)
+        if kv_res is not None:
+            command += ["--kv-resident", str(kv_res)]
 
 
 @contextmanager

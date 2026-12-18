@@ -225,7 +225,7 @@ class BasalamaController:
             "mtp": bool(model.get("mtp")),
             "dspark": embedded_dspark,
             "draft_max": 8 if embedded_dspark else 16,
-            "kv_v": True,
+            "kv_v": str(model.get("arch") or "") not in ("deepseek41", "gemma4"),
             "expert_prediction": model.get("arch") == "qwen4exp",
             "context_length": model.get("context_length"),
             "kv_types": arch_kv_types,
