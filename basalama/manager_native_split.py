@@ -147,15 +147,8 @@ def stage_engine_options(command, model, settings, layers, cache, *, legacy, rea
     if profile is not None:
         if profile.is_file():
             command += ["--expert-profile", str(profile)]
-            if legacy and settings.resident_budget_gib is None and "--resident-experts" not in command:
-                # Enable resident RAM experts only when host RAM has comfortable headroom
-                # (keep at least 14 GiB free on Windows so WDDM + Python never OOM).
-                from .monitor import host_ram_info
-                ram = host_ram_info()
-                avail_gib = (ram.get("available_bytes") or 0) / (1024 ** 3)
-                if avail_gib >= 16.0:
-                    safe_budget = max(2, int(avail_gib - 14.0))
-                    command += ["--resident-experts", "--resident-budget-gib", str(safe_budget), "--ram-reserve-mib", "8192"]
+            if legacy and "--resident-experts" not in command:
+                command.append("--resident-experts")
         elif selected is not None:
             raise ValueError("지정한 전문가 순위 파일을 읽을 수 없습니다.")
     if settings.resident_budget_gib is not None:
