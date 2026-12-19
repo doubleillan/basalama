@@ -44,7 +44,8 @@ def prepare(config, settings, catalog):
             command = stage_model.command(engine, manifest, settings, True, 128, legacy=True, segments=segments)
             stage_engine_options(command, model, settings, layers, cache, legacy=True, rear=not needs_engram)
             native = NativeStage(command, 3, timeout=900)
-            ref_obj.release_ram_mappings()
+            if hasattr(ref_obj, "release_ram_mappings"):
+                ref_obj.release_ram_mappings()
             resources.callback(native.close)
             yield StageWorker(native, identity, layers, segments[0][0], segments=segments)
             return
@@ -58,7 +59,7 @@ def prepare(config, settings, catalog):
         command = stage_model.command(engine, manifest, settings, True, 128, legacy=spec is None)
         stage_engine_options(command, model, settings, layers, cache, legacy=spec is None, rear=True)
         native = NativeStage(command, 2, timeout=900)
-        if ref_obj is not None:
+        if ref_obj is not None and hasattr(ref_obj, "release_ram_mappings"):
             ref_obj.release_ram_mappings()
         resources.callback(native.close)
         if spec:

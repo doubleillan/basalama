@@ -147,8 +147,15 @@ def stage_engine_options(command, model, settings, layers, cache, *, legacy, rea
     if profile is not None:
         if profile.is_file():
             command += ["--expert-profile", str(profile)]
-            if legacy and "--resident-experts" not in command:
-                command.append("--resident-experts")
+            if legacy and settings.resident_budget_gib is None and "--resident-experts" not in command:
+                # Enable resident RAM experts only when host RAM has comfortable headroom
+                # (keep at least 14 GiB free on Windows so WDDM + Python never OOM).
+                from .monitor import host_ram_info
+                ram = host_ram_info()
+                avail_gib = (ram.get("available_bytes") or 0) / (1024 ** 3)
+                if avail_gib >= 16.0:
+                    safe_budget = max(2, int(avail_gib - 14.0))
+                    command += ["--resident-experts", "--resident-budget-gib", str(safe_budget), "--ram-reserve-mib", "8192"]
         elif selected is not None:
             raise ValueError("지정한 전문가 순위 파일을 읽을 수 없습니다.")
     if settings.resident_budget_gib is not None:
@@ -580,7 +587,8 @@ class ManagerNativeSplit:
                         local_native = front_stack.enter_context(
                             _close_stage_resource(NativeStage(cmd, 3, timeout=900), "local_pipeline_close")
                         )
-                        ref_obj.release_ram_mappings()
+                        if hasattr(ref_obj, "release_ram_mappings"):
+                            ref_obj.release_ram_mappings()
                     except BaseException:
                         front_stack.close()
                         raise
@@ -808,7 +816,7 @@ class ManagerNativeSplit:
                     native = front_stack.enter_context(
                         _close_stage_resource(NativeStage(cmd, 1, timeout=900), "front_close")
                     )
-                    if ref_obj is not None:
+                    if ref_obj is not None and hasattr(ref_obj, "release_ram_mappings"):
                         ref_obj.release_ram_mappings()
                     if spec:
                         stage_model.check_shape(native, s, spec, False)
