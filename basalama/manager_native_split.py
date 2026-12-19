@@ -158,7 +158,16 @@ def stage_engine_options(command, model, settings, layers, cache, *, legacy, rea
     if getattr(settings, "expert_prediction", False) and arch == "qwen4exp" and "--resident-experts" in command:
         command += ["--exp", "expert-prediction=1"]
     if "--kv-resident" not in command:
-        kv_res = stage_model.auto_kv_resident_cells(arch, settings.kv_cache, settings.context, rear=rear)
+        if settings.segments:
+            span = settings.segments[-1][1] - settings.segments[0][0]
+            frac = span / max(layers, 1)
+        elif rear:
+            frac = max(layers - settings.cut, 1) / max(layers, 1)
+        else:
+            frac = max(settings.cut, 1) / max(layers, 1)
+        kv_res = stage_model.auto_kv_resident_cells(
+            arch, settings.kv_cache, settings.context, rear=rear, layer_fraction=frac
+        )
         if kv_res is not None:
             command += ["--kv-resident", str(kv_res)]
 

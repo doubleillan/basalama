@@ -254,13 +254,22 @@ int sessions(Context& context) {
     // fixed in llama.cpp: allocation sized by the whole model instead of the device's own work.
     {
         const basalt::core::OnDevice on0(0);
-        const int64_t hi0 = multi_gpu ? split_at[0] : -1;
-        if (cudaMalloc(&sbuf, basalt::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
+        int64_t lo0 = 0;
+        int64_t hi0 = multi_gpu ? split_at[0] : -1;
+        if (!multi_gpu && context.expert_layers.restricted()) {
+            lo0 = context.expert_layers.segments.empty()
+                      ? context.expert_layers.begin
+                      : context.expert_layers.segments.front().first;
+            hi0 = context.expert_layers.segments.empty()
+                      ? context.expert_layers.upper(g.n_layers)
+                      : context.expert_layers.segments.back().second;
+        }
+        if (cudaMalloc(&sbuf, basalt::core::session_bytes(g, o.max_context, K, lo0, hi0)) != cudaSuccess) {
             basalt::log::error("basalt generate", "session state allocation failed");
             return 1;
         }
-        solo_kv_bytes = basalt::core::session_bytes(g, o.max_context, K, 0, hi0);
-        if (basalt::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
+        solo_kv_bytes = basalt::core::session_bytes(g, o.max_context, K, lo0, hi0);
+        if (basalt::core::session_init(g, o.max_context, K, sbuf, ss, lo0, hi0) == 0) {
             basalt::log::error("basalt generate", "session_init failed");
             return 1;
         }

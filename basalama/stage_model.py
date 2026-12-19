@@ -139,7 +139,7 @@ def query_free_vram_mib() -> int | None:
 
 
 def auto_kv_resident_cells(arch: str, kv_mode: str, context: int, *, free_vram_mib: int | None = None,
-                           rear: bool = False) -> int | None:
+                           rear: bool = False, layer_fraction: float = 1.0) -> int | None:
     """Guard against VRAM overflow by streaming excess KV cells from RAM when VRAM is tight.
 
     Returns a `--kv-resident` cell count when full KV would starve the expert cache,
@@ -147,20 +147,21 @@ def auto_kv_resident_cells(arch: str, kv_mode: str, context: int, *, free_vram_m
     """
     if context <= 20480:
         return None
+    frac = max(0.05, min(1.0, float(layer_fraction)))
     if arch == "qwen4exp":
         if kv_mode == "k8v4":
             return None
         min_cells = 20480
         # Reference: qwen4exp 48-layer fp16 session is ~3450 MiB at 131072 tokens;
-        # fixed weights + hc8 + head + reserve + min expert cache need ~6200 MiB (front) / ~5500 MiB (rear).
-        fixed_mib = 5500.0 if rear else 6200.0
-        kv_mib_at_128k = 3450.0 * _KV_BYTES_RATIO.get(kv_mode, 1.0)
+        # scale by owned layer fraction now that network stages carve KV to owned layers.
+        fixed_mib = 5200.0 if rear else 5800.0
+        kv_mib_at_128k = 3450.0 * _KV_BYTES_RATIO.get(kv_mode, 1.0) * frac
     elif arch in ("qwen35", "qwen35moe"):
         if kv_mode not in ("fp16", "int8"):
             return None
         min_cells = 20480
         fixed_mib = 4500.0
-        kv_mib_at_128k = 3000.0 * _KV_BYTES_RATIO.get(kv_mode, 1.0)
+        kv_mib_at_128k = 3000.0 * _KV_BYTES_RATIO.get(kv_mode, 1.0) * frac
     else:
         return None
 
