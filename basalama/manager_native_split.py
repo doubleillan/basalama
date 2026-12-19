@@ -571,7 +571,8 @@ class ManagerNativeSplit:
                         engine_options = []
                         stage_engine_options(engine_options, model, rank_settings, layers, cache,
                                              legacy=True, rear=not needs_engram)
-                        manifest = front_stack.enter_context(ref).manifest_path
+                        ref_obj = front_stack.enter_context(ref)
+                        manifest = ref_obj.manifest_path
                         cmd = stage_model.command(engine, manifest, s, not needs_engram, count,
                                                   legacy=True, segments=local_segs) + engine_options
                         if cancel:
@@ -579,6 +580,7 @@ class ManagerNativeSplit:
                         local_native = front_stack.enter_context(
                             _close_stage_resource(NativeStage(cmd, 3, timeout=900), "local_pipeline_close")
                         )
+                        ref_obj.release_ram_mappings()
                     except BaseException:
                         front_stack.close()
                         raise
@@ -793,10 +795,12 @@ class ManagerNativeSplit:
                     self.session.unload_split()
                 front_stack = ExitStack()
                 try:
+                    ref_obj = None
                     if arch == "deepseek41":
                         manifest = front_stack.enter_context(stage_model.deepseek_manifest(model, cache, False, spec=spec))
                     else:
-                        manifest = front_stack.enter_context(open_model_reference(applied, engram, cache)).manifest_path
+                        ref_obj = front_stack.enter_context(open_model_reference(applied, engram, cache))
+                        manifest = ref_obj.manifest_path
                     cmd = stage_model.command(engine, manifest, s, False, count, legacy=spec is None)
                     cmd += engine_options
                     if cancel:
@@ -804,6 +808,8 @@ class ManagerNativeSplit:
                     native = front_stack.enter_context(
                         _close_stage_resource(NativeStage(cmd, 1, timeout=900), "front_close")
                     )
+                    if ref_obj is not None:
+                        ref_obj.release_ram_mappings()
                     if spec:
                         stage_model.check_shape(native, s, spec, False)
                 except BaseException:

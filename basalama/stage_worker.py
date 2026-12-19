@@ -39,21 +39,27 @@ def prepare(config, settings, catalog):
                 ref = open_model_reference(applied, engram, cache)
             else:
                 ref = open_model_reference(model, None, cache, rear_stage_cut=segments[0][0])
-            manifest = resources.enter_context(ref).manifest_path
+            ref_obj = resources.enter_context(ref)
+            manifest = ref_obj.manifest_path
             command = stage_model.command(engine, manifest, settings, True, 128, legacy=True, segments=segments)
             stage_engine_options(command, model, settings, layers, cache, legacy=True, rear=not needs_engram)
             native = NativeStage(command, 3, timeout=900)
+            ref_obj.release_ram_mappings()
             resources.callback(native.close)
             yield StageWorker(native, identity, layers, segments[0][0], segments=segments)
             return
+        ref_obj = None
         if model["arch"] == "deepseek41":
             manifest = resources.enter_context(stage_model.deepseek_manifest(model, cache, True, spec=spec))
         else:
             ref = open_model_reference(model, None, cache, rear_stage_cut=None if spec else settings.cut)
-            manifest = resources.enter_context(ref).manifest_path
+            ref_obj = resources.enter_context(ref)
+            manifest = ref_obj.manifest_path
         command = stage_model.command(engine, manifest, settings, True, 128, legacy=spec is None)
         stage_engine_options(command, model, settings, layers, cache, legacy=spec is None, rear=True)
         native = NativeStage(command, 2, timeout=900)
+        if ref_obj is not None:
+            ref_obj.release_ram_mappings()
         resources.callback(native.close)
         if spec:
             stage_model.check_shape(native, settings, spec, True)
