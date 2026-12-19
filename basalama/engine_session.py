@@ -1128,7 +1128,11 @@ class BasalamaEngineSession:
                 if profile and profile.is_file():
                     cmd.extend(["--expert-profile", str(profile.resolve())])
                     if model["arch"] == "qwen4exp":
-                        cmd.append("--resident-experts")
+                        from .monitor import host_ram_info
+                        avail_gib = (host_ram_info().get("available_bytes") or 0) / (1024 ** 3)
+                        if avail_gib >= 16.0:
+                            safe_budget = max(2, int(avail_gib - 14.0))
+                            cmd.extend(["--resident-experts", "--resident-budget-gib", str(safe_budget), "--ram-reserve-mib", "8192"])
                 from .stage_model import auto_kv_resident_cells
                 kv_res = auto_kv_resident_cells(model["arch"], eff_kv, eff_ctx, rear=False)
                 if kv_res is not None:
