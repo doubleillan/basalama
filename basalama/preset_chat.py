@@ -2,7 +2,7 @@
 from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
-from .native_stage import StageError
+from .native_stage import SAMPLER_UNAVAILABLE, StageError, split_sampling
 from .native_thinking import GEMMA4_ARCH, QWEN_PROMPT_ARCHES, flash_effort_model, local_thinking_wire
 from . import split_engram, split_rank, stage_model
 
@@ -31,9 +31,18 @@ class Layout:
     is_pipeline: bool = False
     remote_ranks: tuple[tuple[str, str], ...] = ()
     expert_prediction: bool = False
+    tps_limit: float | None = None
 
     def segments_by_pc(self):
         return dict(self.pc_segments)
+
+
+def _rate(value):
+    if value is None:
+        return None
+    if type(value) not in (int, float) or (value != 0 and not 0.01 <= value <= 10000):
+        raise PresetError("분산 TPS 제한은 0 또는 0.01~10000 사이의 수여야 합니다.")
+    return float(value) or None
 
 
 def layout(app, preset):
@@ -49,12 +58,12 @@ def layout(app, preset):
            or r.get("structure", "auto") != "auto" or r.get("expert_placement", True) is not True
            or any(r.get(k) for k in ("projector", "draft_model")) for r in rows):
         raise PresetError("분산 채팅은 각 PC의 GPU 0과 자동 배치, 기본 모듈만 지원합니다.")
-    if (preset.get("spec_mode") != "off" or preset.get("modules")
-            or preset.get("tps_limit")):
-        raise PresetError("분산 채팅은 기본 모듈, 추측 디코딩 및 속도 제한 끄기가 필요합니다.")
+    if preset.get("spec_mode") != "off" or preset.get("modules"):
+        raise PresetError("분산 채팅은 기본 모듈과 추측 디코딩 끄기가 필요합니다.")
+    rate = _rate(preset.get("tps_limit"))
     model = app.catalog.get(mid) or {}
     arch, layers = model.get("arch"), model.get("layers")
-    if arch != "qwen4exp" and not (arch in ("qwen35", "gemma4") and model.get("structure") == "dense"
+    if arch not in ("qwen4exp", "deepseek41") and not (arch in ("qwen35", "gemma4") and model.get("structure") == "dense"
                                     and not model.get("expert_count")):
         raise PresetError("이 모델 또는 구조는 저장 프리셋 분산 채팅에서 지원하지 않습니다.")
     try:
@@ -92,12 +101,17 @@ def layout(app, preset):
     if not classic_two and arch != "qwen4exp":
         raise PresetError("3개 이상 구간 또는 원격 우선 분산은 현재 qwen4exp 모델만 지원합니다.")
     cut = rows[0]["end"]
+    if arch == "deepseek41":
+        from .deepseek_handoff import LAYER_CUT, CACHE_LAYER_CUT, MODEL_LAYERS, EMBEDDING_WIDTH
+        if (layers != MODEL_LAYERS or model.get("embedding_length") != EMBEDDING_WIDTH or
+                cut not in (LAYER_CUT, CACHE_LAYER_CUT) or model.get("format") == "basalt-pack"):
+            raise PresetError("DeepSeek 1214 분산 채팅에는 분할 20 또는 31의 검증된 GGUF 구간이 필요합니다.")
     if classic_two and not 2 <= cut < layers:
         raise PresetError("저장된 레이어 구간이나 컨텍스트를 확인하세요.")
     try:
         if classic_two:
             engram_id = split_engram.selector(rows[0], rows[1], model, cut)
-            rank_id = split_rank.selector(rows[0], rows[1], model)
+            rank_id = split_rank.selector(rows[0], {}, model)
         else:
             local_rows = [r for r in rows if r["pc"] == "local"]
             first_local = local_rows[0] if local_rows and local_rows[0]["start"] == 0 else None
@@ -106,7 +120,7 @@ def layout(app, preset):
             rank_id = split_rank.selector(local_rows[0], {}, model) if local_rows else None
     except (split_engram.SplitEngramError, split_rank.SplitRankError) as exc:
         raise PresetError(str(exc)) from None
-    think = preset.get("think") if arch in (QWEN_PROMPT_ARCHES | {GEMMA4_ARCH}) else None
+    think = preset.get("think") if arch in (QWEN_PROMPT_ARCHES | {GEMMA4_ARCH, "deepseek41"}) else None
     flash = flash_effort_model(model)
     if think is not None and type(think) is not bool:
         try:
@@ -117,13 +131,17 @@ def layout(app, preset):
     remote_ranks_map: dict[str, str] = {}
     for r in rows:
         pc_id = r.get("pc")
-        if pc_id and pc_id != "local" and isinstance(r.get("expert_rank"), str) and r["expert_rank"] not in ("", "auto", "none"):
-            remote_ranks_map.setdefault(pc_id, r["expert_rank"])
+        asset = r.get("expert_rank")
+        if pc_id and pc_id != "local" and asset not in (None, "", "auto", "none"):
+            if not isinstance(asset, str) or len(asset) > 256:
+                raise PresetError("작업기의 모듈 목록에서 전문가 순위 하나를 선택하십시오.")
+            if remote_ranks_map.setdefault(pc_id, asset) != asset:
+                raise PresetError("같은 작업기에 속한 구간에는 같은 전문가 순위를 지정하십시오.")
     eng_cfg = preset.get("engine_settings") or {}
     exp_pred = bool(eng_cfg.get("expert-prediction") is True and arch == "qwen4exp")
     return Layout(mid, arch, layers, cut, context, remote_pcs[0], think, flash, engram_id, rank_id, kv_cache,
                   steps=tuple(steps), pc_segments=pc_segments, is_pipeline=not classic_two,
-                  remote_ranks=tuple(remote_ranks_map.items()), expert_prediction=exp_pred)
+                  remote_ranks=tuple(remote_ranks_map.items()), expert_prediction=exp_pred, tps_limit=rate)
 
 
 def resolve(app, route):
@@ -135,6 +153,7 @@ def resolve(app, route):
 
 
 def _peer_hosts(app, plan, stage_port):
+    from .stage_link import choose_reachable_host
     from .status_worker import registration_host
     nodes = {n.get("id"): n for n in app.cluster.list_nodes() if isinstance(n, dict) and n.get("id")}
     resolved = {}
@@ -153,6 +172,13 @@ def _peer_hosts(app, plan, stage_port):
             raise PresetError("등록된 원격 PC 주소를 확인하세요.") from None
         if port == stage_port:
             raise PresetError("원격 PC 추론 포트가 상태 조회 포트와 같습니다.")
+        fb_host = None
+        if isinstance(node.get("fallback_url"), str) and node["fallback_url"].strip():
+            try:
+                fb_host = registration_host(node["fallback_url"])
+            except ValueError:
+                fb_host = None
+        host = choose_reachable_host(host, fb_host, stage_port)
         resolved[pc_id] = (host, stage_port)
     return resolved
 
@@ -162,6 +188,13 @@ def runtime(app, plan):
     if not split:
         raise PresetError("분산 추론 작업기 미설정. PC 상태 조회가 되더라도 추론 작업기가 따로 연결돼야 합니다.")
     s = split.settings
+    if plan.arch == "deepseek41":
+        if not s.model or s.model != plan.model or s.cut != plan.cut:
+            raise PresetError("DeepSeek 1214의 등록된 모델과 분할 경계를 확인하십시오.")
+        try:
+            stage_model.validate_stage_selection(app.catalog.get(plan.model), s)
+        except ValueError as exc:
+            raise PresetError(str(exc)) from None
     remote_rank_map = dict(plan.remote_ranks)
     if plan.is_pipeline:
         if not s.allow_prepare:
@@ -187,9 +220,19 @@ def runtime(app, plan):
     if not s.model:
         if not s.allow_prepare:
             raise PresetError("앞단이 연결 확인 전용입니다. 작업기 설정에서 앞단 모드를 ‘저장된 프리셋 사용’으로 지정해야 합니다.")
+        from .stage_link import choose_reachable_host
+        fb_host = None
+        if isinstance(node.get("fallback_url"), str) and node["fallback_url"].strip():
+            try:
+                fb_host = registration_host(node["fallback_url"])
+            except ValueError:
+                fb_host = None
+        if not fb_host and s.host and s.host != host:
+            fb_host = s.host
+        chosen_host = choose_reachable_host(host, fb_host, s.port)
         from .manager_native_split import ManagerNativeSplit
         return ManagerNativeSplit(split.session, replace(
-            s, host=host, model=plan.model, cut=plan.cut, context=plan.context, kv_cache=plan.kv_cache,
+            s, host=chosen_host, model=plan.model, cut=plan.cut, context=plan.context, kv_cache=plan.kv_cache,
             expert_prediction=plan.expert_prediction, rear_rank=remote_rank_map.get(plan.peer)))
     if host != s.host:
         raise PresetError("등록된 후단 PC와 추론 주소가 다르거나 상태 조회 포트를 지정했습니다.")
@@ -197,6 +240,11 @@ def runtime(app, plan):
         raise PresetError(f"프리셋 KV 형식({plan.kv_cache.upper()})이 앞단 추론 설정({s.kv_cache.upper()})과 다릅니다.")
     if (s.model, s.cut, s.context) != (plan.model, plan.cut, plan.context):
         raise PresetError(f"추론 설정과 프리셋이 다릅니다. 원본 모델, 분할 {plan.cut}, 컨텍스트 {plan.context}를 확인하세요.")
+    if plan.peer in remote_rank_map:
+        if not s.allow_prepare:
+            raise PresetError("후단 전문가 순위를 적용하려면 원격 모델 준비를 허용해야 합니다.")
+        from .manager_native_split import ManagerNativeSplit
+        return ManagerNativeSplit(split.session, replace(s, rear_rank=remote_rank_map[plan.peer]))
     return split
 
 
@@ -248,6 +296,15 @@ def stream(app, payload, cancel=None):
     }
     if options.keys() - allowed_opts:
         raise PresetError("지원하지 않는 분산 채팅 실행 옵션이 포함되어 있습니다.")
+    raw_sampling = {key: value for key, value in options.items() if key not in ("num_ctx", "num_predict")}
+    sampling = None
+    if raw_sampling:
+        try:
+            sampling = split_sampling(raw_sampling)
+            if raw_sampling.keys() == {"temperature"} and sampling["temperature"] == 0:
+                sampling = None
+        except StageError as exc:
+            raise PresetError(str(exc)) from None
     budget = options.get("num_ctx", plan.context)
     max_budget = max(plan.context, 1048576)
     if type(budget) is not int or not 64 <= budget <= max_budget:
@@ -255,7 +312,8 @@ def stream(app, payload, cancel=None):
     count = options.get("num_predict", min(1024, budget // 2))
     if type(count) is not int or not 1 <= count < budget:
         raise PresetError("출력 토큰 수를 줄여 입력 공간을 남겨 주세요.")
-    effective_plan = replace(plan, context=budget) if budget != plan.context else plan
+    rate = _rate(payload.get("illama_tps_limit", plan.tps_limit))
+    effective_plan = replace(plan, context=budget, tps_limit=rate)
     split = runtime(app, effective_plan)
     if cancel:
         cancel()
@@ -270,13 +328,16 @@ def stream(app, payload, cancel=None):
         if effective_plan.is_pipeline:
             peer_hosts = _peer_hosts(app, effective_plan, split.settings.port)
             yield from split.stream_pipeline(
-                messages, count, think=think, plan=effective_plan, peer_hosts=peer_hosts, budget=budget, cancel=cancel
+                messages, count, think=think, plan=effective_plan, peer_hosts=peer_hosts, budget=budget, cancel=cancel, sampling=sampling
             )
         else:
-            yield from split.stream_chat(messages, count, think=think, plan=effective_plan, budget=budget, cancel=cancel)
+            yield from split.stream_chat(messages, count, think=think, plan=effective_plan, budget=budget, cancel=cancel,
+                                         sampling=sampling)
     except StageError as exc:
         detail = str(exc)
-        if "모델 미준비" in detail:
+        if detail == SAMPLER_UNAVAILABLE:
+            reason = detail
+        elif "모델 미준비" in detail:
             reason = "작업기는 연결됐지만 후단 모델이 준비되지 않았습니다."
         elif detail in ("후단 모델 준비 실패", "후단 모델 준비 시간 초과",
                         "후단이 이 프리셋의 원격 준비를 허용하지 않습니다.", "후단 PC에서 다른 모델을 사용 중입니다.",

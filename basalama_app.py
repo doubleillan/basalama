@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
+import math
 import os
 import secrets
 import socket
@@ -19,6 +20,7 @@ import threading
 import time
 import urllib.parse
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -35,8 +37,11 @@ for p in (str(REPO_ROOT), str(APP_CHAT_DIR)):
 from basalama.api_server import make_api_server
 from basalama.controller import BasalamaController
 from basalama.config import LOCAL_DIR
-from basalama import manager_stage_config
-from basalama.status_worker import make_status_server, status_key
+from basalama import manager_stage_config, residency
+from basalama.expert_activity import merge_activity
+from basalama.status_worker import (
+    EXPERT_ACTIVITY_PATH, EXPERT_RANKS_PATH, RANK_ASSETS_PATH, make_status_server, status_key,
+)
 from basalama.manager_native_split import ManagerNativeSplit, NativeSplitSettings
 from basalama.managed_worker import ManagedWorker, configured_key, rear_config
 from basalama.stage_link import read_settings
@@ -111,15 +116,123 @@ def _local_tailscale_ip() -> str | None:
     return None
 
 
-def _local_residency(controller):
+def _local_activity(controller, pid=None):
+    read = getattr(controller.session, "expert_activity", None)
+    samples = [read()] if callable(read) else []
+    worker = getattr(controller, "native_worker", None)
+    if worker is not None:
+        samples.append(worker.expert_activity())
+    selected = next((row for row in samples if (row.get("supported") or row.get("cards")) and (pid is None or row.get("pid") == pid)), {})
+    spans = selected.get("segments")
+    if not spans:
+        return selected
+    return {**selected, "layers": [row for row in selected["layers"]
+                                    if any(lo <= row["layer"] < hi for lo, hi in spans)]}
+
+
+def _local_residency(controller, *, placement=False):
     snap = controller.session.residency_snapshot()
-    worker = getattr(controller, "managed_worker", None)
-    if worker is not None and hasattr(worker, "residency_snapshot"):
+    worker = getattr(controller, "native_worker", None)
+    if worker is not None:
         wsnap = worker.residency_snapshot()
         if wsnap.get("processes"):
             seen = {p.get("pid") for p in snap.get("processes", [])}
             snap = {**snap, "processes": [*snap.get("processes", []), *[p for p in wsnap["processes"] if p.get("pid") not in seen]]}
-    return snap
+    # Older runtime snapshots label process-wide working set as allocator output.
+    for process in snap["processes"]:
+        for component in process.get("components", []):
+            if component.get("allocation_source") == "engine-allocator":
+                component["allocation_source"] = "process-telemetry"
+                component["actual_locations"] = [
+                    tier for tier, key in (("VRAM", "gpu_bytes"), ("RAM", "ram_bytes")) if process.get(key)
+                ]
+    return residency.placement_view(snap, _local_activity(controller)) if placement else snap
+
+
+def _local_rank_view(controller, pid=None):
+    sources = [controller.session]
+    worker = getattr(controller, "native_worker", None)
+    if worker is not None:
+        sources.append(worker)
+    for owner in sources:
+        get_source = getattr(owner, "expert_rank_source", None)
+        if callable(get_source):
+            result = residency.rank_view(*get_source(pid))
+            if result["supported"]:
+                return result
+    return residency.rank_view(None, ())
+
+
+def _local_rank_reports(controller):
+    return {
+        str(process["pid"]): {
+            **_local_rank_view(controller, process["pid"]),
+            "model": next((row.get("model") for row in process.get("components", [])
+                           if row.get("model")), None),
+        }
+        for process in _local_residency(controller).get("processes", [])
+    }
+
+
+def _rank_assets(controller, *, public=False):
+    rows = module_library(controller.catalog).get("rank", [])
+    if public:
+        fields = ("id", "label", "layers", "experts", "format", "ranked", "covered_layers", "bytes")
+        return [{key: row[key] for key in fields if key in row} for row in rows]
+    return rows
+
+
+def _peer_reports(controller, pc, path):
+    def read(node_id):
+        try:
+            return controller.cluster.node_expert_report(node_id, path)
+        except (OSError, ValueError):
+            return None
+
+    if pc != "all":
+        return [(pc, read(pc))]
+    ids = [row["id"] for row in controller.cluster.list_nodes()]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return list(zip(ids, pool.map(read, ids)))
+
+
+def _pc_exec_view(controller):
+    state = controller.session.status()
+    model = controller.catalog.get(state.get("model") or "") if state.get("loaded") else None
+    if not model:
+        return {"supported": False}
+    saved = controller.get_saved_model_settings(model["id"])
+    fields = ["ram-margin-gib", "vram-margin-gib"]
+    if model.get("arch") == "qwen4exp":
+        fields.insert(0, "threads")
+    values = {key: saved[key] for key in fields if key in saved}
+    for tier in ("ram", "vram"):
+        if saved.get(f"{tier}-margin") is False:
+            values.pop(f"{tier}-margin-gib", None)
+    return {"supported": True, "model": model["id"], "fields": fields, "pc_settings": {"local": values}}
+
+
+def _save_pc_exec(controller, body):
+    view = _pc_exec_view(controller)
+    if body.get("pc") not in (None, "", "local") or not view["supported"]:
+        raise ValueError("현재 모델이 적재된 이 PC에서 실행 설정을 변경하십시오.")
+    values = body["values"]
+    fields = view["fields"]
+    if body.get("model") != view["model"] or not isinstance(values, dict) or not values.keys() <= set(fields):
+        raise ValueError("현재 모델과 설정 항목을 확인하십시오.")
+    for key, value in values.items():
+        if key == "threads":
+            valid = type(value) is int and 1 <= value <= 256
+        else:
+            valid = type(value) in (int, float) and math.isfinite(value) and 0.1 <= value <= 256
+        if not valid:
+            raise ValueError(f"{key} 범위가 올바르지 않습니다.")
+    settings = {key: values.get(key) for key in fields}
+    for tier in ("ram", "vram"):
+        settings[f"{tier}-margin"] = True if f"{tier}-margin-gib" in values else None
+    controller.application_model_settings({"model": view["model"], "settings": settings, "defer_reload": True})
+    return {"ok": True, "values": values, "live_applied": False}
+
 
 
 def _start_status_listener(controller: BasalamaController) -> ThreadingHTTPServer | None:
@@ -139,21 +252,39 @@ def _start_status_listener(controller: BasalamaController) -> ThreadingHTTPServe
         with key_path.open("rb") as stream:
             key_text = stream.read(129).decode("ascii").strip()
         key = status_key(key_text)
+        report_providers = {
+            EXPERT_ACTIVITY_PATH: lambda: _local_activity(controller),
+            EXPERT_RANKS_PATH: lambda: _local_rank_reports(controller),
+            RANK_ASSETS_PATH: lambda: _rank_assets(controller, public=True),
+        }
         bind_host = conf["host"]
+        ts_ip = _local_tailscale_ip()
         try:
             server = make_status_server(socket.gethostname(), bind_host, conf["port"],
                                         conf["peer_host"], key,
                                         catalog_provider=lambda: _status_catalog(controller),
-                                        residency_provider=lambda: _local_residency(controller))
+                                        residency_provider=lambda: _local_residency(controller, placement=True),
+                                        report_providers=report_providers)
+            if ts_ip and ts_ip != bind_host:
+                try:
+                    extra = make_status_server(socket.gethostname(), ts_ip, conf["port"],
+                                               conf["peer_host"], key,
+                                               catalog_provider=lambda: _status_catalog(controller),
+                                               residency_provider=lambda: _local_residency(controller, placement=True),
+                                               report_providers=report_providers)
+                    threading.Thread(target=extra.serve_forever, daemon=True, name="basalama-status-ts").start()
+                    controller._extra_status_server = extra
+                except OSError:
+                    pass
         except OSError:
-            ts_ip = _local_tailscale_ip()
             if not ts_ip or ts_ip == bind_host:
                 raise
             bind_host = ts_ip
             server = make_status_server(socket.gethostname(), bind_host, conf["port"],
                                         conf["peer_host"], key,
                                         catalog_provider=lambda: _status_catalog(controller),
-                                        residency_provider=lambda: _local_residency(controller))
+                                        residency_provider=lambda: _local_residency(controller, placement=True),
+                                        report_providers=report_providers)
         controller.cluster.monitor_key = key
         controller.status_link_url = f"http://{bind_host}:{server.server_port}"
         return server
@@ -307,7 +438,7 @@ def _pc_web_profile(controller: BasalamaController) -> dict[str, Any]:
             "model_references": 1,
             "preset_settings": 1,
             "vision_embeddings": 1,
-            "runtime_residency": 0,
+            "runtime_residency": 1,
         },
     }
 
@@ -476,7 +607,7 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                             "back": {"phase": "idle", "model": ""},
                             "session": {"active": bool(st.get("loaded")), "model": st.get("model") or "", "phase": phase},
                             "paths": controller.paths_info(),
-                            "capabilities": {"pc_exec_settings": False, "global_lru_policy": False},
+                            "capabilities": {"pc_exec_settings": True, "global_lru_policy": False},
                             "status": st,
                             **({"native_setup_token": native_split_token} if self._native_split_origin() else {}),
                             "native_worker": (controller.native_worker.status() if getattr(controller, "native_worker", None)
@@ -513,15 +644,12 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                             "name": socket.gethostname(),
                             "online": True,
                             "memory": _pc_web_memory(controller),
-                            "residency": _local_residency(controller),
+                            "residency": _local_residency(controller, placement=True),
                         }
                         remote_pcs = []
                         for n in controller.cluster.poll_nodes(timeout=1.5):
                             w = n.get("worker") or {}
-                            remote_res = w.get("residency") if isinstance(w.get("residency"), dict) else (
-                                {"schema": "illama.residency.v1", "state": "ready", "sampled_at": time.time(), "processes": []}
-                                if n.get("online") else None
-                            )
+                            remote_res = w.get("residency") if isinstance(w.get("residency"), dict) else None
                             remote_pcs.append(
                                 {
                                     "id": n["id"],
@@ -534,7 +662,7 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                                     "residency": remote_res,
                                 }
                             )
-                        self._send_manager_json({"pcs": [local_pc] + remote_pcs, "pc_exec": {"supported": False}})
+                        self._send_manager_json({"pcs": [local_pc] + remote_pcs, "pc_exec": _pc_exec_view(controller)})
                         return True
                     if sub == "/api/profile/info":
                         self._send_manager_json(_pc_web_profile(controller))
@@ -544,9 +672,9 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                         if pc == "local":
                             data = _pc_web_profile(controller)
                         elif any(n["id"] == pc for n in controller.cluster.list_nodes()):
-                            local_prof = _pc_web_profile(controller)
+                            remote_ranks = _peer_reports(controller, pc, RANK_ASSETS_PATH)[0][1]
                             data = {"models": controller.cluster.node_catalog(pc, timeout=4.0),
-                                    "rank_modules": local_prof.get("rank_modules", []),
+                                    "rank_modules": remote_ranks if isinstance(remote_ranks, list) else [],
                                     "mtp_modules": [], "mmproj_modules": []}
                         else:
                             raise ValueError("등록된 PC를 선택하십시오.")
@@ -694,38 +822,120 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                             raise ValueError("이 PC에 상태 조회용 사설 주소가 설정되어 있지 않습니다.")
                         self._send_manager_json({"name": socket.gethostname(), "url": url})
                         return True
-                    if sub in ("/api/pc-exec-settings", "/api/residency/lru-policy"):
+                    if sub == "/api/pc-exec-settings":
+                        result = _save_pc_exec(controller, body) if "values" in body else _pc_exec_view(controller)
+                        self._send_manager_json(result)
+                        return True
+                    if sub == "/api/residency/lru-policy":
                         self._send_manager_json({"ok": False, "supported": False, "error": "현재 Basalama 런타임에 이 설정이 연결되어 있지 않습니다."}, 501)
+                        return True
+                    if sub in ("/api/rank/list", "/api/rank/register"):
+                        pc = body.get("pc") or "local"
+                        if sub.endswith("/register"):
+                            if self._native_split_origin() is None or self.headers.get("Origin") != self._native_split_origin():
+                                self._send_manager_json({"error": "Open the Manager on this PC to register a file."}, 403)
+                                return True
+                            if pc != "local":
+                                raise ValueError("Register rank files in the Manager running on their PC.")
+                            registered = residency.register_rank(controller.catalog, body.get("path"), body.get("label"))
+                        else:
+                            registered = None
+                        if pc == "local":
+                            assets = _rank_assets(controller)
+                            root = str(controller.config.modules_dir / "rank")
+                        else:
+                            assets = _peer_reports(controller, pc, RANK_ASSETS_PATH)[0][1]
+                            root = None
+                        if not isinstance(assets, list):
+                            raise ValueError("Worker rank inventory unavailable.")
+                        self._send_manager_json({"assets": assets, "registered": registered, "root": root})
                         return True
                     if sub == "/api/residency/save-preset":
                         st = controller.session.status()
                         if not st.get("loaded"):
                             raise ValueError("적재된 모델이 없습니다.")
+                        name = str(body.get("name") or "").strip()
+                        if not 1 <= len(name) <= 100:
+                            raise ValueError("프리셋 이름은 1~100자여야 합니다.")
                         lib = module_library(controller.catalog)
+                        modules = {
+                            f"{kind}-module": matches[0]["id"]
+                            for kind, label in (st.get("active_modules") or {}).items()
+                            if (matches := [r for r in lib.get(kind, [])
+                                            if r.get("label") == label]) and len(matches) == 1
+                        }
+                        rank = residency.capture_rank(controller.catalog, controller.catalog.get(st["model"]),
+                                                      _local_activity(controller))
+                        if rank:
+                            modules["rank-module"] = rank["id"]
                         rec = controller.presets.save({
-                            "name": body.get("name"), "model_id": st["model"],
+                            "name": name, "model_id": st["model"],
                             "kv": st["kv"], "context": st["context"],
-                            "spec_mode": st.get("spec_mode") or "off",
-                            "modules": {
-                                f"{kind}-module": matches[0]["id"]
-                                for kind, label in (st.get("active_modules") or {}).items()
-                                if (matches := [r for r in lib.get(kind, [])
-                                                if r.get("label") == label]) and len(matches) == 1
-                            },
+                            "spec_mode": st.get("spec_mode") or "off", "modules": modules,
                         })
-                        self._send_manager_json({"ok": True, "preset": rec})
+                        self._send_manager_json({"ok": True, "preset": rec, "rank": rank})
                         return True
-                    if sub == "/api/residency/expert-activity":
+                    if sub in ("/api/residency/expert-activity", "/api/residency/rank-order", "/api/residency/slot-limits") and "limits" not in body:
                         pc = str(body.get("pc") or "local")
-                        if pc not in ("local", "all"):
-                            payload = {"supported": False, "live": False, "source": "remote-unavailable",
-                                       "scope": "none", "layers": []}
+                        pid = body.get("pid")
+                        layer = body.get("layer", -1)
+                        if pid is not None and (type(pid) is not int or pid <= 0):
+                            raise ValueError("Invalid process ID.")
+                        if type(layer) is not int or not -1 <= layer <= 4096:
+                            raise ValueError("Invalid layer index.")
+                        if sub.endswith("/rank-order"):
+                            model = body.get("model")
+                            if model and not isinstance(model, str):
+                                raise ValueError("Invalid model ID.")
+                            reports = []
+                            if pc in ("local", "all"):
+                                if model:
+                                    local_ranks = _local_rank_reports(controller)
+                                    reports.extend([local_ranks.get(str(pid), {})] if pid is not None else local_ranks.values())
+                                else:
+                                    reports.append(_local_rank_view(controller, pid))
+                            if pc != "local":
+                                for _, ranks in _peer_reports(controller, pc, EXPERT_RANKS_PATH):
+                                    if isinstance(ranks, dict):
+                                        reports.extend([ranks.get(str(pid), {})] if pid is not None else ranks.values())
+                            orders = {}
+                            sources = []
+                            for report in reports:
+                                if report.get("supported") and (not model or report.get("model") == model):
+                                    sources.append(report["source"])
+                                    for key, order in report["orders"].items():
+                                        orders.setdefault(key, order)
+                            result = {"supported": bool(orders), "source": " + ".join(dict.fromkeys(sources))}
+                            if layer == -1:
+                                result["orders"] = orders
+                            else:
+                                result["order"] = orders.get(str(layer), [])
                         else:
-                            payload = {**controller.session.expert_activity(), "scope": "local"}
-                        self._send_manager_json(payload)
-                        return True
-                    if sub == "/api/residency/rank-order" or (sub == "/api/residency/slot-limits" and "limits" not in body):
-                        self._send_manager_json({"ok": True, "supported": False, "note": "이 적재 정보는 아직 조회할 수 없습니다."})
+                            probe_running = native_split_generation.locked()
+                            activity = _local_activity(controller, pid) if pc in ("local", "all") and not probe_running else {}
+                            peers = _peer_reports(controller, pc, EXPERT_ACTIVITY_PATH) if pc != "local" else []
+                            peers = [(key, sample) for key, sample in peers if isinstance(sample, dict)
+                                     and (pid is None or sample.get("pid") == pid)]
+                            if sub.endswith("/slot-limits"):
+                                view = activity if pc == "local" else (peers[0][1] if peers else {})
+                                row = next((r for r in view.get("layers", []) if r["layer"] == layer), None)
+                                defaults = ({"gpu": row["tier"].count(0) + row["tier"].count(3),
+                                             "ram": row["tier"].count(1), "file": row["tier"].count(2)}
+                                            if row else None)
+                                result = {"supported": bool(row), "writable": False, "occupied": defaults}
+                            else:
+                                if pc == "all":
+                                    result = merge_activity([("local", activity), *peers])
+                                elif pc == "local":
+                                    result = {"scope": "local", **activity} if activity else {}
+                                else:
+                                    result = {"scope": "remote", **peers[0][1]} if peers and peers[0][1] else {}
+                                if not result.get("supported"):
+                                    source = "native-split-unavailable" if probe_running else (
+                                        "remote-unavailable" if pc not in ("local", "all") else "unavailable")
+                                    result = {"supported": False, "live": False, "scope": "none",
+                                              "source": source, "layers": []}
+                        self._send_manager_json({"ok": True, **result})
                         return True
                     if sub in ("/api/residency/slot-limits", "/api/residency/move-experts", "/api/residency/move-component"):
                         self._send_manager_json({"ok": False, "supported": False, "error": "Basalama의 수동 적재 조작은 아직 지원하지 않습니다."}, 501)
@@ -837,7 +1047,7 @@ def main(argv: list[str] | None = None) -> int:
         reload_native_worker(worker_config, strict=args.native_worker_config is not None)
     chat.UNIFIED_CONTROLLER = controller
 
-    api_server = make_api_server(controller.session, "127.0.0.1", args.api_port)
+    api_server = make_api_server(controller.session, "127.0.0.1", args.api_port, controller=controller)
     chat.LOCAL_API_BASE = f"http://127.0.0.1:{api_server.server_port}"
     chat.ensure_store()
 

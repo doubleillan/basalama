@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .config import LOCAL_DIR
-from .status_worker import NoRedirect, STATUS_KEY, read_catalog, read_status, registration_host, status_key
+from .status_worker import NoRedirect, STATUS_KEY, read_catalog, read_expert_report, read_status, registration_host, status_key
 
 DEFAULT_NODES_PATH = LOCAL_DIR / "nodes.json"
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
@@ -69,7 +69,10 @@ class ClusterCoordinator:
             if same_url is not None and same_url.get("id") != node_id:
                 raise ValueError("이미 다른 노드에 등록된 주소입니다.")
         nid = node_id or (same_url or {}).get("id") or f"node-{uuid.uuid4().hex[:8]}"
+        existing = next((r for r in rows if r.get("id") == nid), None) or {}
         row = {"id": nid, "name": name, "url": url, "stage_lo": int(stage_lo), "stage_hi": int(stage_hi)}
+        if existing.get("fallback_url"):
+            row["fallback_url"] = existing["fallback_url"]
         for i, saved in enumerate(rows):
             if saved.get("id") == nid:
                 rows[i] = row
@@ -87,23 +90,36 @@ class ClusterCoordinator:
         self._write(kept)
         return True
 
+    def _candidate_urls(self, node: dict[str, Any]) -> list[str]:
+        urls = [node["url"]]
+        fb = node.get("fallback_url")
+        if isinstance(fb, str) and fb.strip() and fb.strip().rstrip("/") not in urls:
+            urls.append(fb.strip().rstrip("/"))
+        return urls
+
     def poll_nodes(self, timeout: float = 2.0) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         for node in self.list_nodes():
             entry = dict(node)
-            try:
-                url = node["url"]
-                if registration_host(url) == "127.0.0.1":
-                    with _OPENER.open(url + "/worker/health", timeout=timeout) as resp:
-                        info = json.loads(resp.read(16385).decode("utf-8"))
-                    if (not isinstance(info, dict) or info.get("service") != "basalama-worker"
-                            or info.get("stage_backend") != "simulation" or info.get("executes_layers") is not False):
-                        raise ValueError("루프백 주소는 로컬 테스트 전용입니다.")
-                else:
-                    info = read_status(url, self.monitor_key or status_key(os.environ.get(STATUS_KEY)), timeout)
-                entry.update(online=True, worker=info, error="")
-            except Exception as exc:
-                entry.update(online=False, worker=None, error=str(exc))
+            last_exc: Exception | None = None
+            for idx, url in enumerate(self._candidate_urls(node)):
+                try:
+                    t = min(timeout, 0.8) if (idx == 0 and node.get("fallback_url")) else timeout
+                    if registration_host(url) == "127.0.0.1":
+                        with _OPENER.open(url + "/worker/health", timeout=t) as resp:
+                            info = json.loads(resp.read(16385).decode("utf-8"))
+                        if (not isinstance(info, dict) or info.get("service") != "basalama-worker"
+                                or info.get("stage_backend") != "simulation" or info.get("executes_layers") is not False):
+                            raise ValueError("루프백 주소는 로컬 테스트 전용입니다.")
+                    else:
+                        info = read_status(url, self.monitor_key or status_key(os.environ.get(STATUS_KEY)), t)
+                    entry.update(online=True, worker=info, error="", active_url=url)
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+            if last_exc is not None:
+                entry.update(online=False, worker=None, error=str(last_exc))
             results.append(entry)
         return results
 
@@ -111,10 +127,31 @@ class ClusterCoordinator:
         node = next((n for n in self.list_nodes() if n.get("id") == pc_id), None)
         if node is None:
             raise ValueError("등록된 PC를 선택하십시오.")
-        url = node["url"]
-        if registration_host(url) == "127.0.0.1":
-            raise ValueError("루프백 시뮬레이션에서 모델 목록을 조회할 수 없습니다.")
-        return read_catalog(url, self.monitor_key or status_key(os.environ.get(STATUS_KEY)), timeout)
+        key = self.monitor_key or status_key(os.environ.get(STATUS_KEY))
+        last_exc: Exception | None = None
+        for idx, url in enumerate(self._candidate_urls(node)):
+            if registration_host(url) == "127.0.0.1":
+                raise ValueError("루프백 시뮬레이션에서 모델 목록을 조회할 수 없습니다.")
+            try:
+                t = min(timeout, 0.8) if (idx == 0 and node.get("fallback_url")) else timeout
+                return read_catalog(url, key, t)
+            except Exception as exc:
+                last_exc = exc
+        raise last_exc
+
+    def node_expert_report(self, pc_id: str, path: str, timeout: float = 1.5) -> Any:
+        node = next((n for n in self.list_nodes() if n.get("id") == pc_id), None)
+        if node is None:
+            raise ValueError("Unknown worker.")
+        key = self.monitor_key or status_key(os.environ.get(STATUS_KEY))
+        last_exc: Exception | None = None
+        for idx, url in enumerate(self._candidate_urls(node)):
+            try:
+                t = min(timeout, 0.7) if (idx == 0 and node.get("fallback_url")) else timeout
+                return read_expert_report(url, path, key, t)
+            except Exception as exc:
+                last_exc = exc
+        raise last_exc
 
     def validate_stage_plan(self, total_layers: int) -> dict[str, Any]:
         nodes = sorted(self.list_nodes(), key=lambda n: (n.get("stage_lo", 0), n.get("stage_hi", 0)))

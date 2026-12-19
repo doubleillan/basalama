@@ -54,6 +54,36 @@ class Endpoint:
         return self.host, self.port
 
 
+def local_tailscale_ip() -> str | None:
+    """Return this machine's active Tailscale CGNAT IPv4 (100.64.0.0/10), if any."""
+    import socket
+    cgnat = ipaddress.IPv4Network("100.64.0.0/10")
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            try:
+                addr = ipaddress.IPv4Address(ip)
+            except ValueError:
+                continue
+            if addr in cgnat:
+                return ip
+    except OSError:
+        pass
+    return None
+
+
+def choose_reachable_host(primary_host: str, fallback_host: str | None, port: int, timeout: float = 0.6) -> str:
+    """Prefer primary_host (e.g. shared LAN/hotspot) when reachable; otherwise fall back (e.g. Tailscale)."""
+    if not fallback_host or fallback_host == primary_host:
+        return primary_host
+    import socket
+    try:
+        with socket.create_connection((primary_host, int(port)), timeout=timeout):
+            return primary_host
+    except OSError:
+        return fallback_host
+
+
 def probe(endpoint: Endpoint):
     """A fresh signed exchange, without reserving a session or disclosing model identity."""
     nonce = secrets.token_hex(32)

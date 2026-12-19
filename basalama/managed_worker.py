@@ -6,6 +6,7 @@ from threading import Event, RLock, Thread
 import os
 import time
 
+from .expert_activity import stage_activity
 from .manager_native_split import NativeSplitSettings
 from .native_stage import WorkerLink, WorkerServer, require
 from .stage_link import private_host, read_settings
@@ -106,44 +107,56 @@ class ManagedWorker:
         return {"phase": self.phase, "model_ready": self.phase == "ready" and
                 adapter is not None and adapter.model_ready()}
 
+    def _ready_native(self):
+        with self.guard:
+            adapter, settings = self.link.adapter, self.active_settings
+            if self.phase != "ready" or adapter is None or settings is None or not adapter.model_ready():
+                return None, None
+            return getattr(adapter, "native", None), settings
+
+    def expert_activity(self):
+        native, settings = self._ready_native()
+        return stage_activity(native, settings.model) if native is not None else {}
+
+    def expert_rank_source(self, pid=None):
+        from .residency import process_rank_source
+        native, _ = self._ready_native()
+        if native is None or (pid is not None and native.process.pid != pid):
+            return None, ()
+        return process_rank_source(native.process, native.segments)
+
     def residency_snapshot(self):
-        """Return `illama.residency.v1` process list for any active rear worker adapter."""
-        import time as _time
+        """Return the live rear process's measured working set and GPU use."""
         from .engine_session import BasalamaEngineSession
         from .stage_model import split_kv_cache
         procs = []
-        adapter = self.link.adapter
-        s = self._active_settings
-        if (self.phase == "ready" and adapter is not None and adapter.model_ready()
-                and getattr(adapter, "native", None) is not None and s is not None):
-            native = adapter.native
-            if native.process.poll() is None:
-                ram_b, gpu_b = BasalamaEngineSession._proc_mem_bytes(native.process.pid)
-                kv_k, kv_v = split_kv_cache(s.kv_cache)
-                segs = getattr(native, "segments", None) or [(native.shape.get("lo", 0), native.shape.get("hi", 0))]
-                seg_label = ", ".join(f"{a}–{b - 1}층" for a, b in segs)
-                procs.append({
-                    "pid": native.process.pid,
-                    "name": f"Basalt 후단 작업기 · {s.model} ({seg_label})",
+        native, settings = self._ready_native()
+        if native is not None and native.process.poll() is None:
+            ram_b, gpu_b = BasalamaEngineSession._proc_mem_bytes(native.process.pid)
+            kv_k, kv_v = split_kv_cache(settings.kv_cache)
+            seg_label = ", ".join(f"{a}–{b - 1}층" for a, b in native.segments)
+            procs.append({
+                "pid": native.process.pid,
+                "name": f"Basalt 후단 작업기 · {settings.model} ({seg_label})",
+                "gpu_bytes": gpu_b,
+                "ram_bytes": ram_b,
+                "components": [{
+                    "kind": "layers",
+                    "name": f"{settings.model} · {seg_label}",
+                    "model": settings.model,
+                    "context": settings.context,
+                    "cache_k": kv_k,
+                    "cache_v": kv_v or kv_k,
+                    "actual_locations": [tier for tier, size in (("VRAM", gpu_b), ("RAM", ram_b)) if size],
                     "gpu_bytes": gpu_b,
                     "ram_bytes": ram_b,
-                    "components": [{
-                        "kind": "layers",
-                        "name": f"{s.model} · {seg_label}",
-                        "model": s.model,
-                        "context": s.context,
-                        "cache_k": kv_k,
-                        "cache_v": kv_v or kv_k,
-                        "actual_locations": ["GPU 0", "RAM"] if ram_b > 0 else ["GPU 0"],
-                        "gpu_bytes": gpu_b,
-                        "ram_bytes": ram_b,
-                        "allocation_source": "engine-allocator",
-                    }],
-                })
+                    "allocation_source": "process-telemetry",
+                }],
+            })
         return {
             "schema": "illama.residency.v1",
             "state": "ready",
-            "sampled_at": _time.time(),
+            "sampled_at": time.time(),
             "processes": procs,
         }
 
@@ -186,16 +199,6 @@ class ManagedWorker:
             exp_pred = bool(request.get("expert_prediction") is True)
             req_rank = request.get("expert_rank")
             rank_path = None
-            if isinstance(req_rank, str) and req_rank not in ("", "auto", "none"):
-                from . import modules
-                cat = ModelCatalog(self.config)
-                cat.refresh()
-                for row in modules.library(cat).get("rank", []):
-                    if row.get("id") == req_rank or row.get("label") == req_rank:
-                        p = Path(row["path"])
-                        if p.is_file():
-                            rank_path = p
-                            break
             raw_segs = request.get("segments")
             segments = None
             if raw_segs is not None:
@@ -220,6 +223,21 @@ class ManagedWorker:
                     and type(context) is int and 64 <= context <= 1048576
                     and kv in stage_model.ALL_KV_MODES,
                     "model or topology mismatch")
+            require(req_rank is None or isinstance(req_rank, str), "invalid expert rank")
+            if req_rank not in (None, "", "auto", "none"):
+                from . import modules
+                from .catalog import ModelCatalog
+                from .split_rank import resolve
+
+                catalog = ModelCatalog(self.session.config)
+                catalog.refresh()
+                local_model = catalog.get(model)
+                require(local_model is not None, "unknown local model")
+                # Legacy coordinators send a file label. Require a unique inventory match.
+                matches = [row["id"] for row in modules.library(catalog).get("rank", [])
+                           if req_rank in (row["id"], row["label"])]
+                require(len(matches) == 1, "missing or ambiguous worker expert rank")
+                rank_path = resolve(catalog, local_model, matches[0])
             target = replace(s, model=model, cut=cut, context=context,
                              kv_cache=stage_model.parse_kv_cache(kv), segments=segments,
                              expert_prediction=exp_pred, expert_profile=rank_path)
@@ -344,11 +362,38 @@ class ManagedWorker:
             self._running = True
             self.phase = "starting"
         try:
-            with WorkerServer((self.settings.host, self.settings.port), None, self.settings.key,
-                              allowed_host=self.allowed) as server:
-                server.worker = self.link
-                thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
-                thread.start()
+            from .stage_link import local_tailscale_ip
+            bind_hosts = [self.settings.host]
+            ts_ip = local_tailscale_ip() if (self.settings.host != "127.0.0.1" and self.settings.port != 0) else None
+            if ts_ip and ts_ip not in bind_hosts and isinstance(self.allowed, tuple):
+                bind_hosts.append(ts_ip)
+            servers = []
+            threads = []
+            with ExitStack() as srv_stack:
+                last_err = None
+                for bh in bind_hosts:
+                    try:
+                        srv = srv_stack.enter_context(
+                            WorkerServer((bh, self.settings.port), None, self.settings.key, allowed_host=self.allowed)
+                        )
+                        srv.worker = self.link
+                        th = Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+                        th.start()
+                        servers.append(srv)
+                        threads.append(th)
+                    except OSError as exc:
+                        last_err = exc
+                if not servers and ts_ip and ts_ip not in bind_hosts:
+                    srv = srv_stack.enter_context(
+                        WorkerServer((ts_ip, self.settings.port), None, self.settings.key, allowed_host=self.allowed)
+                    )
+                    srv.worker = self.link
+                    th = Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+                    th.start()
+                    servers.append(srv)
+                    threads.append(th)
+                if not servers:
+                    raise last_err or OSError("Failed to bind rear worker")
                 self.phase = "listening"
                 try:
                     if self.preload:
@@ -361,8 +406,10 @@ class ManagedWorker:
                         self.wake.set()
                         loader = self.loader
                     try:
-                        server.shutdown()
-                        thread.join()
+                        for srv in servers:
+                            srv.shutdown()
+                        for th in threads:
+                            th.join()
                     finally:
                         if loader is not None:
                             loader.join()
