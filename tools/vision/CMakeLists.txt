@@ -73,7 +73,8 @@ add_library(vision_cuda STATIC
 target_include_directories(vision_cuda PUBLIC ${VISION_ROOT}/include ${VISION_ROOT}/src/vision)
 target_link_libraries(vision_cuda PUBLIC vision_core CUDA::cudart CUDA::cublas)
 
-add_executable(basalt-vision vision.cpp)
+add_executable(basalt-vision vision.cpp ${VISION_ROOT}/src/models/gemma4/vision.cpp)
+target_include_directories(basalt-vision PRIVATE ${VISION_ROOT}/src)
 target_compile_definitions(basalt-vision PRIVATE BASALT_VISION_CUDA)
 target_link_libraries(basalt-vision PRIVATE vision_cuda)
 basalt_ship_to_bin(basalt-vision)

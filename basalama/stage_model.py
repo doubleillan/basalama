@@ -39,6 +39,7 @@ _KV_BY_ARCH = {
     "qwen35moe": ("fp16", "int8", "nvfp4", "k8v5"),
     "gemma4": ("fp16", "fp8"),
     "deepseek41": ("fp16", "fp8"),
+    "museglimmer": ("fp16", "fp8", "int8", "nvfp4"),
 }
 _KV_TYPES_UI_BY_ARCH = {
     "qwen4exp": ("fp16", "int8", "q5_1", "q4_0", "nvfp4"),
@@ -46,6 +47,7 @@ _KV_TYPES_UI_BY_ARCH = {
     "qwen35moe": ("fp16", "int8", "q5_1", "nvfp4"),
     "gemma4": ("fp16", "fp8"),
     "deepseek41": ("fp16", "fp8"),
+    "museglimmer": ("fp16", "fp8", "int8", "nvfp4"),
 }
 ALL_KV_MODES = frozenset(m for modes in _KV_BY_ARCH.values() for m in modes)
 

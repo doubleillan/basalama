@@ -2,10 +2,10 @@
 """Safe Git push helper for basalama (invoked by git-push.bat).
 
 Safety guarantees:
-- Never uses `git add -A` or `git add .`.
-- New (untracked) files must be explicitly selected (`--add` or interactive prompt).
+- Automatically stages safe new (untracked) files while skipping forbidden ones
+  (use `--no-untracked` to skip new files, or `--add` to pick specific ones).
 - Blocks forbidden files (weights, binaries, caches, credentials, local configs)
-  even if they are already staged or present in unpushed commits.
+  if they are staged, modified, explicitly added, or present in unpushed commits.
 - Never force-pushes or rewrites history.
 - Supports `--preview` / `--dry-run` with zero mutations.
 """
@@ -13,6 +13,7 @@ Safety guarantees:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import os
 import re
 import subprocess
@@ -157,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-m", "--message", default=None, help="Commit message")
     parser.add_argument("--remote", default="origin", help="Target remote name (default: origin)")
     parser.add_argument("--add", action="append", default=[], help="Explicitly stage an untracked/modified file")
+    parser.add_argument("--no-untracked", action="store_true", help="Do not auto-stage new (untracked) files")
     parser.add_argument("--preview", "--dry-run", dest="preview", action="store_true", help="Show plan without modifying anything")
     parser.add_argument("--non-interactive", action="store_true", help="Do not prompt for stdin")
     parser.add_argument("--repo", default=None, help="Repository root (default: parent of scripts/)")
@@ -197,8 +199,9 @@ def main(argv: list[str] | None = None) -> int:
         for c in unpushed_commits[:10]:
             print(f"  *  {c}")
 
-    # Determine explicit additions
+    # Determine explicit additions / safe untracked auto-staging
     explicit_add: list[str] = []
+    skipped_untracked: list[tuple[str, str]] = []
     for item in args.add:
         norm = item.replace("\\", "/")
         if not (repo / norm).exists():
@@ -206,23 +209,21 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         explicit_add.append(norm)
 
-    if untracked and not explicit_add and not args.preview and not args.non_interactive and sys.stdin.isatty():
-        print("\nNew files are NOT staged automatically.")
-        ans = input("Select new files to stage? Enter comma-separated numbers (or Enter to skip): ").strip()
-        if ans:
-            for i, p in enumerate(untracked, 1):
-                print(f"  {i}. {p}")
-            try:
-                indices = sorted({int(x.strip()) for x in ans.split(",") if x.strip()})
-                for idx in indices:
-                    if not (1 <= idx <= len(untracked)):
-                        raise ValueError(f"Index out of range: {idx}")
-                    explicit_add.append(untracked[idx - 1])
-            except ValueError as exc:
-                print(f"[ERROR] Invalid selection: {exc}", file=sys.stderr)
-                return 1
+    if untracked and not explicit_add and not args.no_untracked:
+        for p in untracked:
+            reason = check_forbidden_path(repo, p)
+            if reason:
+                skipped_untracked.append((p, reason))
+            else:
+                explicit_add.append(p)
+        if explicit_add:
+            print(f"\nAuto-staging {len(explicit_add)} safe new file(s).")
+        if skipped_untracked:
+            print(f"Skipping {len(skipped_untracked)} forbidden new file(s):")
+            for p, reason in skipped_untracked:
+                print(f"  !  {p}: {reason}")
 
-    # Stage plan: already staged + modified tracked + explicitly selected untracked
+    # Stage plan: already staged + modified tracked + safe/selected untracked
     planned_commit_files = sorted(set(staged) | set(modified) | set(explicit_add))
 
     # Guard: block forbidden files EVEN IF ALREADY STAGED or in unpushed commits
@@ -253,10 +254,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.non_interactive or not sys.stdin.isatty():
                 print("[ERROR] Commit message is required (pass as argument or -m).", file=sys.stderr)
                 return 1
-            msg = input("Commit message > ").strip()
-            if not msg:
-                print("[ERROR] Empty commit message; aborted.", file=sys.stderr)
-                return 1
+            default_msg = f"Update basalama ({datetime.now().strftime('%Y-%m-%d %H:%M')})"
+            msg = input(f"Commit message (Enter = '{default_msg}') > ").strip() or default_msg
 
         # Stage only intended files (tracked modified + explicit_add), never `git add -A`
         to_stage = sorted(set(modified) | set(explicit_add))

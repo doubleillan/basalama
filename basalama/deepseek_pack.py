@@ -1,4 +1,4 @@
-"""Read-only inspection and direct solo use of full DeepSeek Basalt v2 packs."""
+"""Read-only inspection and direct solo use of full DeepSeek and Muse Glimmer Basalt v2 packs."""
 from __future__ import annotations
 
 import json
@@ -10,7 +10,7 @@ _META_LIMIT = 32 * (1 << 20)
 _TOKENS = ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json")
 
 
-def open_deepseek_pack(path):
+def open_native_pack(path):
     from serve.engine.modelfile import ModelFile
     file = Path(path)
     try:
@@ -33,8 +33,43 @@ def open_deepseek_pack(path):
     if not isinstance(meta, dict):
         raise ValueError("Native pack metadata must be an object.")
     kv = meta.get("gguf_kv")
-    if not isinstance(kv, dict) or kv.get("general.architecture") != "deepseek41":
-        raise ValueError("This native pack path supports DeepSeek V4.1 only.")
+    arch = meta.get("arch") or (kv.get("general.architecture") if isinstance(kv, dict) else None)
+    if not isinstance(kv, dict) or kv.get("general.architecture", arch) != arch:
+        raise ValueError("Invalid native pack architecture.")
+    if arch == "museglimmer":
+        if meta.get("arch") != arch or "stage.recipe" in pack.sections or "stage_source" in meta or "illama_reference" in meta:
+            raise ValueError("Muse Glimmer requires a full native pack.")
+        layers, width = kv.get("museglimmer.block_count"), kv.get("museglimmer.embedding_length")
+        if (layers, width) != (52, 6656):
+            raise ValueError("Invalid Muse Glimmer 1.5 30B pack geometry.")
+        _, size = section("gguf")
+        for name in (*_TOKENS, "chat_template.jinja"):
+            section("tokenizer/" + name, _META_LIMIT, allow_empty=(name == "merges.txt"))
+        tensors = meta.get("tensors")
+        if not isinstance(tensors, dict) or "token_embd.weight" not in tensors or "output.weight" not in tensors:
+            raise ValueError("Missing Muse Glimmer weights.")
+        for name, tensor in tensors.items():
+            if not isinstance(tensor, dict) or tensor.get("section", "gguf") != "gguf":
+                raise ValueError(f"Invalid Muse Glimmer tensor section: {name}")
+            off, count = tensor.get("offset"), tensor.get("bytes")
+            if type(off) is not int or type(count) is not int or off < 0 or count <= 0 or off + count > size:
+                raise ValueError(f"Invalid Muse Glimmer tensor range: {name}")
+        block = kv.get("museglimmer.dflash.block_size", 0)
+        has_drafter = any(k.startswith("dflash.") for k in tensors)
+        if type(block) is not int or (block != 0 and not 2 <= block <= 16) or bool(block) != has_drafter or bool(kv.get("museglimmer.dflash.block_count")) != has_drafter:
+            raise ValueError("Inconsistent Muse Glimmer DFlash 2 metadata.")
+        return pack, {
+            "arch": "museglimmer", "format": _FORMAT,
+            "name": meta.get("name") or kv.get("general.name") or file.stem,
+            "structure": "dense", "layers": layers, "expert_count": 0, "embedding_length": width,
+            "context_length": kv.get("museglimmer.context_length") or 131072,
+            "engram_embedded": False,
+            "dspark_embedded": False,
+            "vision_embedded": bool(kv.get("museglimmer.vision.block_count")),
+            "dflash_embedded": has_drafter, "dflash_block_size": block,
+        }
+    if not isinstance(kv, dict) or arch != "deepseek41":
+        raise ValueError("This native pack path supports DeepSeek V4.1 and Muse Glimmer only.")
     if ("stage.recipe" in pack.sections or "stage_source" in meta
             or any(k in kv for k in ("basalama.stage.first_layer", "basalama.stage.last_layer"))):
         raise ValueError("A stage manifest is not a full DeepSeek model.")
@@ -67,7 +102,18 @@ def open_deepseek_pack(path):
     }
 
 
+def open_deepseek_pack(path):
+    pack, info = open_native_pack(path)
+    if info["arch"] != "deepseek41":
+        raise ValueError("Expected a DeepSeek V4.1 pack.")
+    return pack, info
+
+
 def load_pack_tokenizer(path):
     from serve.server import tokenizer_of
-    pack, _ = open_deepseek_pack(path)
-    return tokenizer_of({name: pack.read("tokenizer/" + name) for name in _TOKENS})
+    pack, info = open_native_pack(path)
+    tok = tokenizer_of({name: pack.read("tokenizer/" + name) for name in _TOKENS})
+    if info["arch"] == "museglimmer":
+        from serve.models.museglimmer import MuseGlimmer
+        tok.muse_template = MuseGlimmer().template(pack.read("tokenizer/chat_template.jinja").decode("utf-8"))
+    return tok

@@ -87,6 +87,9 @@ class StubTokenizer:
         self.inputs.append((text, parse_special, plain))
         return [2, 5]
 
+    def token_bytes(self, token):
+        return str(token).encode("ascii")
+
     def decode(self, tokens):
         return "/".join(map(str, tokens))
 
@@ -310,3 +313,25 @@ def test_bad_acknowledgements_not_accepted(rig):
             rig.front.generate("text", 1)
         assert adapter.owner is None
         assert not any(stage.steps for stage in rig.stages)
+
+
+@pytest.mark.parametrize("rig", [LAYER_CUT, CACHE_LAYER_CUT], indirect=True)
+def test_pinned_preset_chat(rig):
+    from basalama import preset_chat
+    s = rig.settings
+    with rig.front.session.reserve_idle_engine() as (_, catalog):
+        preset = dict(id="ds", model_id=s.model, context=s.context, spec_mode="off", think=False,
+                      layout_rows=[dict(pc=pc, model=s.model, start=lo, end=hi, memory="gpu", gpu=0)
+                                   for pc, lo, hi in (("local", 0, s.cut), ("rear", s.cut, 40))])
+        app = NS(catalog=catalog, native_split=rig.front, presets=NS(list_presets=lambda: [preset]),
+                 cluster=NS(list_nodes=lambda: [dict(id="rear", url="http://192.168.10.7:19542")]))
+        data = dict(model="saved-preset/ds", messages=[dict(role="user", content="hello")],
+                    options={"num_predict": 3})
+        with rig.rear() as adapter:
+            rig.link.adapter = adapter
+            events = list(preset_chat.stream(app, data))
+            assert events[-1]["done"] and events[-1]["eval_count"] > 0
+            assert adapter.owner is None
+        rig.front.settings = replace(s, stage_pair=None)
+        with pytest.raises(preset_chat.PresetError, match="stage_pair"):
+            list(preset_chat.stream(app, data))

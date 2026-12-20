@@ -14,6 +14,7 @@ from local_inference import LocalInferenceError, LocalStore
 from illama_inference import BASE, reservation, IllamaThinkingRegistry
 from runtime_metrics import openai_metrics
 from basalama import preset_chat
+from basalama.chat_vision import has_images
 
 
 def controller():
@@ -84,6 +85,11 @@ class UnifiedNodes(InferenceNodes):
                 break
         if name.startswith(preset_chat.PREFIX):
             return name
+        app = getattr(sys.modules.get("illama_chat"), "UNIFIED_CONTROLLER", None)
+        if name and app and hasattr(getattr(app, "catalog", None), "canonical_id"):
+            if not app.catalog.models:
+                app.catalog.refresh()
+            name = app.catalog.canonical_id(name)
         return "illama/" + name
 
     def models(self, node_id):
@@ -124,7 +130,8 @@ class UnifiedNodes(InferenceNodes):
             str(saved.get("kv-cache-v") or "") or None,
         )
         st = controller().session.status()
-        if st.get("loaded") and st.get("model") == name and st.get("context") == context and st.get("kv") == kv:
+        if (st.get("loaded") and st.get("model") == name and st.get("context") == context
+                and st.get("kv") == kv and name not in getattr(controller().session, "pending_settings", ())):
             return {"reused": True}
         self.report(progress, "loading", engine="basalama", runtime_model=name)
         request_json(
@@ -206,10 +213,11 @@ class UnifiedTransport:
         body = openai_payload(payload)
         body["model"] = payload["model"].removeprefix("illama/").removeprefix("basalama/")
         body["stream"] = stream
-        for key in ("temperature", "top_p", "top_k", "min_p", "repeat_penalty", "seed", "stop"):
+        for key in ("temperature", "top_p", "top_k", "min_p", "repeat_penalty", "presence_penalty",
+                    "frequency_penalty", "dry_multiplier", "dry_base", "dry_allowed_length", "seed", "stop"):
             if key in (payload.get("options") or {}):
                 body[key] = payload["options"][key]
-        for key in ("illama_continue_reasoning", "illama_tps_limit"):
+        for key in ("illama_continue_reasoning", "illama_tps_limit", "illama_live_id", "basalama_image_context"):
             if key in payload:
                 body[key] = payload[key]
         if "illama_continue_reasoning" in payload:
@@ -375,6 +383,15 @@ class UnifiedLocalInference:
                     self.nodes.report(progress, "loading", engine="basalama-split")
                     yield from self.provider.stream(payload, timeout, progress=progress, cancel=cancel)
                     return
+                if has_images(payload.get("messages", [])):
+                    name = payload["model"].removeprefix("illama/")
+                    saved = controller().get_saved_model_settings(name)
+                    if saved.get("mmproj-load-mode", "sequential") == "sequential":
+                        # Encode first so a cold image request loads the body only once.
+                        payload["basalama_image_context"] = chat_context(payload.get("options")) or int(saved.get("context") or 16384)
+                        self.nodes.report(progress, "loading", engine="basalama")
+                        yield from self.provider.stream(payload, timeout, progress=progress)
+                        return
                 prepared = self.nodes.ensure_model("local", payload["model"], progress, payload.get("options"))
                 self.nodes.report(progress, "inferencing", engine="basalama", model_reused=prepared["reused"])
                 yield from self.provider.stream(payload, timeout, progress=progress)
@@ -405,13 +422,13 @@ class UnifiedLocalInference:
                 think = local_thinking_wire(body, arch=session.state.arch, flash_effort=flash)
                 native = session.stream_chat(body["messages"], model_id=name, max_tokens=body["max_tokens"],
                                              temperature=0, think=think, tps_limit=body.get("illama_tps_limit"),
-                                             cancel_event=cancel_event, _capture_exact=True,
+                                             cancel_event=cancel_event, live_id=payload.get("illama_live_id"), _capture_exact=True,
                                              _literal_live_input=literal_observer is not None)
             else:
                 # No ensure_model, prompt, template, sampling, or fallback for a continuation.
                 native = session.stream_chat([], model_id=name, max_tokens=max_tokens, temperature=0,
                                              tps_limit=payload.get("illama_tps_limit"), cancel_event=cancel_event,
-                                             _exact_continue=resume)
+                                             live_id=payload.get("illama_live_id"), _exact_continue=resume)
             with closing(native):
                 for ev in native:
                     if literal_observer is not None and resume is None:
@@ -464,6 +481,7 @@ class UnifiedLocalInference:
 class UnifiedThinkingRegistry(IllamaThinkingRegistry):
     def _discover(self, model):
         from basalama.native_thinking import (DEEPSEEK_ARCH, DEEPSEEK_EFFORT_RANGE, FLASH_EFFORTS,
+                                              MUSEGLIMMER_ARCH, MUSEGLIMMER_EFFORTS,
                                               GEMMA4_ARCH, QWEN_PROMPT_ARCHES, flash_effort_model)
         from thinking_controls import controls
         if not is_api_model(model):
@@ -495,6 +513,9 @@ class UnifiedThinkingRegistry(IllamaThinkingRegistry):
                 if flash_effort_model(entry):
                     return dict(controls([False, *FLASH_EFFORTS], source="basalama-flash-prompt"),
                                 note="모델 프롬프트의 사고 강도를 바꿉니다. 사고 토큰 수를 고정하지 않습니다.")
+                if arch == MUSEGLIMMER_ARCH:
+                    return dict(controls(list(MUSEGLIMMER_EFFORTS), source="basalama-muse-prompt"),
+                                note="Muse는 low부터 xhigh까지 지원합니다. 사고를 완전히 끄는 설정은 없습니다.")
                 if arch == DEEPSEEK_ARCH:
                     if entry.get("format") != "basalt-pack":
                         return dict(controls(source="basalama-native-prompt"),

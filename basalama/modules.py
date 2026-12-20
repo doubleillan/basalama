@@ -17,6 +17,8 @@ import json
 import os
 import struct
 import tempfile
+import threading
+import uuid
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -51,16 +53,45 @@ def _asset_id(prefix: str, path: Path) -> str:
     return f"{prefix}:{hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]}"
 
 
-def _read_readonly_mmproj_bindings(catalog: ModelCatalog) -> list[dict[str, Any]]:
-    path = catalog.config.readonly_mmproj_bindings
+_binding_lock = threading.Lock()
+
+
+def _bindings(path, *, strict=False):
     if not path or not path.is_file():
         return []
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         rows = data.get("bindings", [])
-        return rows if isinstance(rows, list) else []
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ValueError("잘못된 프로젝터 등록 파일입니다.")
+        return rows
     except (OSError, ValueError):
+        if strict:
+            raise
         return []
+
+
+def register_projector(catalog, model, row):
+    path = catalog.projector_registry
+    base, module = Path(model["path"]).resolve(), Path(row["path"]).resolve()
+    if not base.is_file() or not module.is_file():
+        raise ValueError("본체 또는 프로젝터 파일이 없습니다.")
+    with _binding_lock:
+        rows = _bindings(path, strict=True)
+        for record in rows:
+            if record.get("base") == str(base) and record.get("file") == str(module):
+                return record
+        record = dict(base=str(base), file=str(module), model_id=model["id"], module_id=row["id"],
+                      source="user_selection", inference_verified=False)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix("." + uuid.uuid4().hex + ".tmp")
+        try:
+            tmp.write_text(json.dumps({"version": 1, "bindings": rows + [record]}, ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return record
 
 
 def _rank_bytes(path: Path) -> bytes:
@@ -324,27 +355,37 @@ def check_mmproj_compatibility(
     if not p.is_file():
         return "missing", f"파일이 존재하지 않습니다: {p}"
 
-    # 1. Explicit read-only binding takes precedence
+    from .chat_vision import PROJECTORS
+    expected = PROJECTORS.get(model.get("arch"))
+    if not expected:
+        return "incompatible", "단독 이미지 입력을 지원하지 않는 모델입니다."
+    try:
+        clip = (_module_header(p) or {}).get("clip") or {}
+    except (OSError, ValueError, struct.error):
+        return "unchecked", "mmproj GGUF 헤더를 읽지 못했습니다."
+    if any(clip.get(key, value) != value for key, value in
+           (("embedding_length", 1152), ("heads", 16), ("ffn", 4304), ("patch", 16))):
+        return "incompatible", "현재 이미지 인코더에서 지원하지 않는 비전 모델 크기입니다."
+    if clip.get("projector_type") != expected:
+        return "incompatible", f"{expected} 프로젝터가 필요합니다."
+    if (clip.get("projection_dim") and model.get("embedding_length")
+            and clip["projection_dim"] != model["embedding_length"]):
+        return "incompatible", "프로젝터 출력과 모델 임베딩 차원이 다릅니다."
+
+    # Local and imported bindings use exact paths.
     base_key = _path_key(model["path"])
     mod_key = _path_key(p)
-    for row in _read_readonly_mmproj_bindings(catalog):
+    for row in _bindings(getattr(catalog, "projector_registry", None)) + _bindings(catalog.config.readonly_mmproj_bindings):
         try:
             if _path_key(row["base"]) == base_key and _path_key(row["file"]) == mod_key:
-                return "compatible", f"읽기 전용 명시적 바인딩 일치 ({row.get('source', 'binding')})"
+                return "compatible", f"명시적 바인딩 일치 ({row.get('source', 'binding')})"
         except (KeyError, OSError):
             continue
 
     # 2. Header-only metadata check (never auto-bind by filename)
-    try:
-        head = _module_header(p)
-    except (OSError, struct.error):
-        return "unchecked", "mmproj GGUF 헤더를 읽지 못했습니다."
-    clip = (head or {}).get("clip") or {}
     proj_dim = clip.get("projection_dim")
     body_embd = model.get("embedding_length")
     if proj_dim and body_embd:
-        if proj_dim != body_embd:
-            return "incompatible", f"projection_dim({proj_dim}) != 본체 embedding_length({body_embd})"
         return "compatible", f"mmproj projection_dim({proj_dim}) == 본체 embedding_length({body_embd})"
     return "unchecked", "명시적 바인딩이 없고 헤더만으로 호환을 확정할 수 없습니다."
 
@@ -384,7 +425,7 @@ def _cached_mtp_check(
             except (OSError, KeyError, ValueError, struct.error, SystemExit) as exc:
                 return "incompatible", f"Qwen4Exp DFlash2 파일 확인 실패: {exc}"
             return "compatible", "Qwen4Exp DFlash2 단독 실행용: 토크나이저 및 텐서 형식 일치"
-        return "compatible", f"DFlash embedding_length({d_embd}) == 본체({model_embd})"
+        return "unchecked", "임베딩 크기는 일치하지만 본체 아키텍처의 DFlash 실행 호환성을 확인할 수 없습니다."
     return "unchecked", "명시적 바인딩 또는 호환 메타데이터가 부족합니다."
 
 

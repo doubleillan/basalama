@@ -83,7 +83,8 @@ class DenseStageSession {
 public:
     virtual ~DenseStageSession() = default;
     virtual bool reset_stage(std::string& err) = 0;
-    virtual bool step_stage(int64_t pos, int32_t token, std::span<float> handoff, int32_t& picked, std::string& err) = 0;
+    virtual bool step_stage(int64_t pos, int32_t token, std::span<float> handoff, int32_t& picked,
+                            const model::DecodeRequest& request, std::string& err) = 0;
 };
 
 class Gemma4Model final : public model::LoadedModel {

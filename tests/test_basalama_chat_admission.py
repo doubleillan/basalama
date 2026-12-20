@@ -57,7 +57,7 @@ def test_preset_admission_keeps_valid_layouts_selectable(fake_chat, case, expect
     if case == "saved-plan":
         f.app.native_split.settings = replace(settings, model=None, cut=0, context=0, allow_prepare=True)
     elif case == "connect-only":
-        f.app.native_split.settings = replace(settings, model=None, cut=0, context=0)
+        f.app.native_split.settings = replace(settings, model=None, cut=0, context=0, allow_prepare=False)
     elif case == "missing-front":
         f.app.native_split = None
     elif case == "missing-peer":

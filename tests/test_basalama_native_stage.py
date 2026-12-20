@@ -7,8 +7,8 @@ from contextlib import contextmanager
 import pytest
 
 from basalama.native_stage import (
-    Coordinator, NativeStage, Peer, StageError, StageWorker, WorkerServer,
-    frame_read, frame_write,
+    Coordinator, NativeStage, Peer, PipelineCoordinator, PipelinePeer, StageError, StageWorker, WorkerServer,
+    frame_read, frame_write, split_sampling,
 )
 
 FAKE = """
@@ -16,13 +16,28 @@ import sys, time
 stage = int(sys.argv[1])
 mode = sys.argv[2]
 print("loading", flush=True)
-print(f"STAGE_READY 1 {0 if stage == 1 else 2} {2 if stage == 1 else 4} 2 8", flush=True)
+caps = f" caps={int(stage == 2)},3" if mode == "batch" else ""
+print(f"STAGE_READY 1 {0 if stage == 1 else 2} {2 if stage == 1 else 4} 2 8{caps}", flush=True)
 position = 0
+increment = 1
 for request in sys.stdin:
     op, *args = request.split()
     if op == "RESET":
         position = 0
+        increment = 1
         print("STAGE_RESET", flush=True)
+    elif op == "PREFILL" and mode == "batch":
+        _, pos, count, *data = args
+        pos, count = int(pos), int(count)
+        assert position == pos
+        rows = "".join(f"{int(tok):04x}" for tok in data[:-1])
+        assert len(rows) == count * 4 and data[-1] == ("-" if stage == 1 else rows)
+        position += count
+        print(f"STAGE_PREFILL {pos} {count} {rows if stage == 1 else '-'}", flush=True)
+    elif op == "SAMPLE_RUN" and mode == "batch" and stage == 2:
+        assert args == ["0.8", "55", "0.9", "0.1", "1.2", "64", "123", "0", "0.3", "-0.4", "0.5", "1.75", "3"]
+        increment = 2
+        print(f"STAGE_SAMPLER {position}", flush=True)
     elif op == "STEP":
         pos, token = map(int, args[:2])
         if pos != position:
@@ -34,7 +49,7 @@ for request in sys.stdin:
         elif stage == 1:
             print(f"STAGE_HAND {pos} {token:04x}", flush=True)
         elif int(args[2], 16) == token:
-            print(f"STAGE_TOKEN {pos} {token + 1}", flush=True)
+            print(f"STAGE_TOKEN {pos} {token + increment}", flush=True)
         else:
             print("STAGE_ERROR bad hidden state", flush=True)
 """
@@ -50,8 +65,8 @@ def stage(number, mode="normal", timeout=2):
 
 
 @contextmanager
-def connected(remote):
-    worker = StageWorker(remote, "fixture-sha256", 4, 2)
+def connected(remote, *, segments=None):
+    worker = StageWorker(remote, "fixture-sha256", 4, 2, segments=segments)
     with WorkerServer(("127.0.0.1", 0), worker, b"fixture-key", timeout=2) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -471,3 +486,51 @@ def test_interrupted_exchange_discards_socket_without_another_send(monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         peer.call({"op": "step"})
     assert conn.closed and peer.sock is None and len(sends) == 1
+
+
+@pytest.mark.parametrize("pipeline", [False, True])
+def test_batched_prefill_and_sampling_over_signed_transport(monkeypatch, pipeline):
+    segments = [(2, 4)] if pipeline else None
+    with stage(1, "batch") as local, stage(2, "batch") as remote, connected(remote, segments=segments) as (worker, peer):
+        trace = []
+        call = peer.call
+
+        def traced(req):
+            trace.append(req)
+            return call(req)
+
+        monkeypatch.setattr(peer, "call", traced)
+        if pipeline:
+            stage_peer = PipelinePeer(peer, "fixture-sha256", 4, segments, 8, width=2)
+            runner = PipelineCoordinator([(local, 0, 0, 2), (stage_peer, 0, 2, 4)], 4, 8, 2)
+        else:
+            runner = Coordinator(local, peer, "fixture-sha256", 4, 2)
+        step_op = "step_seg" if pipeline else "step"
+        settings = split_sampling(dict(temperature=0.8, top_k=55, top_p=0.9, min_p=0.1,
+                                       repeat_penalty=1.2, presence_penalty=0.3, frequency_penalty=-0.4,
+                                       dry_multiplier=0.5, dry_allowed_length=3, seed=123))
+        assert list(runner.generate([1, 2, 3, 4, 5, 6], 3, sampling=settings)) == [8, 10, 12]
+        assert [(r["op"], r["pos"]) for r in trace if "pos" in r] == [
+            ("prefill", 0), ("prefill", 3), ("sampler", 5), (step_op, 5), (step_op, 6), (step_op, 7),
+        ]
+        assert trace[2]["tokens"] == [1, 2, 3]
+        assert trace[3]["tokens"] == [4, 5]
+        assert trace[4]["settings"] == settings
+        assert runner.pos == worker.pos == 8
+        runner.reset()
+        assert list(runner.generate([5], 1)) == [6]
+        runner.reset(release=True)
+
+
+def test_worker_prefill_replay_checks_positions_and_does_not_commit_twice():
+    with stage(2, "batch") as remote, connected(remote) as (worker, peer):
+        sid = "a" * 32
+        assert peer.call(open_request(worker, "a")) == {"opened": True}
+        req = dict(op="prefill", session=sid, id=1, seg=0, pos=0, tokens=[2, 3], hidden="00020003")
+        assert "error" in peer.call(dict(req, pos=1))
+        assert "error" in peer.call(dict(req, tokens=[True, 3]))
+        assert peer.call(req) == {"hidden": "-"}
+        peer.close()
+        assert peer.call(req) == {"hidden": "-"}
+        assert worker.pos == 2
+        assert peer.call(dict(op="step", session=sid, id=2, pos=2, token=4, hidden="0004")) == {"token": 5}

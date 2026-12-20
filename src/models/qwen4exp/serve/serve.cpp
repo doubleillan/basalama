@@ -5,11 +5,15 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/model/batch_check.hpp"
+#include "basalt/model/stage_sampling.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "../../../program/serve/console_stats.hpp"
 #include "../../../program/serve/session_engine.hpp"
-#include "network_sampling.hpp"
 #include "session.hpp"
+
+#include <array>
+#include <chrono>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -385,18 +389,23 @@ int Engine::network_stage_loop() {
     for (const auto& [lo, hi] : network_segments_) {
         if (hi == g.n_layers) has_head_seg = true;
     }
+    int max_prefill = basalt::kernels::kVerifySegMaxT;
+    for (size_t seg = 0; seg < n_seg; ++seg)
+        max_prefill = std::min(max_prefill, network_ver(seg).solo_max_t());
     if (n_seg == 1) {
-        std::printf("STAGE_READY 1 %lld %lld %zu %lld\n",
+        std::printf("STAGE_READY 1 %lld %lld %zu %lld caps=%d,%d\n",
                     (long long) network_segments_[0].first, (long long) network_segments_[0].second,
-                    network_hand_bytes_, (long long) o.max_context);
+                    network_hand_bytes_, (long long) o.max_context, (int) has_head_seg, max_prefill);
     } else {
         std::string spec;
         for (size_t i = 0; i < n_seg; ++i) {
             if (i > 0) spec += ",";
             spec += std::to_string(network_segments_[i].first) + ":" + std::to_string(network_segments_[i].second);
         }
-        std::printf("STAGE_READY 2 %s %zu %lld\n", spec.c_str(), network_hand_bytes_, (long long) o.max_context);
+        std::printf("STAGE_READY 2 %s %zu %lld caps=%d,%d\n",
+                    spec.c_str(), network_hand_bytes_, (long long) o.max_context, (int) has_head_seg, max_prefill);
     }
+    if (g.n_expert > 0) std::puts("INFO expert_activity=1");
     std::fflush(stdout);
     auto reject = [](const char* why) {
         std::printf("STAGE_ERROR %s\n", why);
@@ -413,11 +422,30 @@ int Engine::network_stage_loop() {
         return p;
     };
     auto sampling = default_sampling();
+    bool keep_sampling = false;
     std::string line;
-    const size_t max_line = network_hand_bytes_ * 2 + 128;
+    const size_t max_line = network_hand_bytes_ * 2 * max_prefill + 256;
+    std::array<int32_t, basalt::kernels::kVerifySegMaxT> tokens{}, picks{};
+    bool activity_on = false;
+    auto last_activity = std::chrono::steady_clock::time_point{};
+    auto report_activity = [&] {
+        std::vector<uint8_t> homes;
+        std::vector<uint32_t> counts;
+        if (expert_activity(homes, counts)) {
+            const auto report = basalt::program::serve::ConsoleStats::expert_activity_line((int) g.n_expert, homes, counts);
+            std::fputs(report.c_str(), stdout);
+        }
+        last_activity = std::chrono::steady_clock::now();
+    };
     while (std::getline(std::cin, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line == "EXIT") return 0;
+        if (line == "EXPERT_ACTIVITY" && g.n_expert > 0) {
+            activity_on = true;
+            report_activity();
+            std::fflush(stdout);
+            continue;
+        }
         if (line == "RESET") {
             std::string e;
             bool ok = !poisoned;
@@ -428,6 +456,8 @@ int Engine::network_stage_loop() {
                 std::fill(next_pos.begin(), next_pos.end(), 0);
                 slot_zeroed = false;
                 sampling = default_sampling();
+                keep_sampling = false;
+                if (activity_on) report_activity();
                 std::printf("STAGE_RESET\n");
                 std::fflush(stdout);
             } else {
@@ -440,10 +470,11 @@ int Engine::network_stage_loop() {
             reject("invalid frame or poisoned stage");
             continue;
         }
-        if (line.rfind("SAMPLE ", 0) == 0) {
-            if (!has_head_seg || !parse_network_sampling(line, history_cap, sampling)) {
+        if (line.rfind("SAMPLE ", 0) == 0 || line.rfind("SAMPLE_RUN ", 0) == 0) {
+            if (!has_head_seg || !basalt::model::parse_network_sampling(line, history_cap, sampling)) {
                 reject("invalid or unsupported SAMPLE parameters");
             } else {
+                keep_sampling = line.rfind("SAMPLE_RUN ", 0) == 0;
                 const int64_t head_pos = next_pos.back();
                 std::printf("STAGE_SAMPLER %lld\n", (long long) head_pos);
                 std::fflush(stdout);
@@ -452,26 +483,28 @@ int Engine::network_stage_loop() {
         }
         std::istringstream in(line);
         std::string op, data, extra;
-        int64_t seg_idx = 0, pos = -1, tok64 = -1;
-        bool parsed = false;
-        if (in >> op) {
-            if (op == "STEP") {
-                parsed = bool(in >> pos >> tok64 >> data) && !(in >> extra);
-            } else if (op == "STEP_SEG") {
-                parsed = bool(in >> seg_idx >> pos >> tok64 >> data) && !(in >> extra);
-            }
-        }
-        if (!parsed || seg_idx < 0 || (size_t) seg_idx >= n_seg ||
-            pos != next_pos[(size_t) seg_idx] || pos >= o.max_context || tok64 < 0 || tok64 >= n_vocab) {
-            reject("STEP expects a valid segment, the next position and an in-range token");
+        int64_t seg_idx = 0, pos = -1;
+        int rows = 1;
+        in >> op;
+        const bool prefill = op == "PREFILL";
+        bool parsed = (op == "STEP" || op == "STEP_SEG" || prefill);
+        if (parsed && op != "STEP") parsed = bool(in >> seg_idx);
+        parsed = parsed && bool(in >> pos);
+        if (parsed && prefill) parsed = bool(in >> rows) && rows >= 1 && rows <= max_prefill;
+        for (int t = 0; parsed && t < rows; ++t)
+            parsed = bool(in >> tokens[t]) && tokens[t] >= 0 && tokens[t] < n_vocab;
+        if (!parsed || !(in >> data) || (in >> extra) || seg_idx < 0 || (size_t) seg_idx >= n_seg ||
+            pos != next_pos[(size_t) seg_idx] || pos > o.max_context - rows) {
+            reject("stage expects a valid segment, the next position and in-range tokens");
             continue;
         }
+        const size_t hand_bytes = network_hand_bytes_ * rows;
         const auto [seg_lo, seg_hi] = network_segments_[(size_t) seg_idx];
         const bool needs_in = seg_lo > 0;
         const bool emits_token = seg_hi == g.n_layers;
         auto* raw_in = reinterpret_cast<uint8_t*>(network_hand_in_host_);
         auto* raw_out = reinterpret_cast<uint8_t*>(network_hand_out_host_);
-        if (!needs_in ? data != "-" : data.size() != network_hand_bytes_ * 2) {
+        if (!needs_in ? data != "-" : data.size() != hand_bytes * 2) {
             reject("handoff byte count mismatch");
             continue;
         }
@@ -479,31 +512,33 @@ int Engine::network_stage_loop() {
             auto digit = [](char c) -> int { return c >= '0' && c <= '9' ? c - '0' :
                                                    c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
             bool valid = true;
-            for (size_t i = 0; i < network_hand_bytes_; ++i) {
+            for (size_t i = 0; i < hand_bytes; ++i) {
                 const int a = digit(data[2*i]), b = digit(data[2*i+1]);
                 if (a < 0 || b < 0) { valid = false; break; }
                 raw_in[i] = (uint8_t) ((a << 4) | b);
             }
-            for (size_t i = 0; valid && i < network_hand_bytes_ / sizeof(float); ++i)
+            for (size_t i = 0; valid && i < hand_bytes / sizeof(float); ++i)
                 valid = std::isfinite(network_hand_in_host_[i]);
             if (!valid) { reject("invalid handoff values"); continue; }
         }
         std::string e;
-        int32_t picked = -1;
         drive.d.layers = 0;
         drive.d.experts = 0;
         drive.d.failed = false;
         auto& active_ver = network_ver((size_t) seg_idx);
-        active_ver.set_sampling(sampling);
-        if (emits_token && !sampling.greedy &&
+        active_ver.set_sampling(prefill ? default_sampling() : sampling);
+        if (emits_token && !prefill && !sampling.greedy &&
             basalt::kernels::sampler_list_len(sampling.top_k, (int) n_vocab) > basalt::kernels::kSamplerNarrowMax &&
             !active_ver.reserve_wide_sampler(e)) {
             reject("wide sampler allocation failed");
             continue;
         }
-        const int hn = emits_token
-            ? network_sample_history(history.data(), history_cap, pos, (int32_t) tok64, sampling.penalty_last_n,
-                                     hist_stage.data()) : 0;
+        int hn = 0;
+        if (emits_token) {
+            for (int t = 0; t < rows; ++t)
+                hn = basalt::model::network_sample_history(history.data(), history_cap, pos + t, tokens[t],
+                                            prefill ? 0 : sampling.penalty_last_n, hist_stage.data());
+        }
         if (hn > 0) {
             const basalt::core::OnDevice on_h(hist_dev);
             if (basalt::core::device_copy(d_hist, hist_stage.data(), (size_t) hn * sizeof(int32_t),
@@ -515,27 +550,36 @@ int Engine::network_stage_loop() {
         }
         active_ver.set_history(hn > 0 ? d_hist : nullptr, hn);
         if ((!slot_zeroed && !zero_slot(0, e)) ||
-            !active_ver.run_external((int32_t) tok64, pos, win_pool_fn, win_pool_user, emits_token ? &picked : nullptr, e) ||
-            drive.d.failed || (emits_token && (picked < 0 || picked >= n_vocab))) {
+            !active_ver.run_external(rows, tokens.data(), pos, win_pool_fn, win_pool_user,
+                                     emits_token ? picks.data() : nullptr, e) ||
+            drive.d.failed || (emits_token && !prefill && (picks[0] < 0 || picks[0] >= n_vocab))) {
             poisoned = true;
             if (!e.empty()) basalt::log::error("basalt stage", "%s", e.c_str());
             reject("stage execution failed; restart the process");
             continue;
         }
         slot_zeroed = true;
-        ++next_pos[(size_t) seg_idx];
-        if (emits_token) sampling = default_sampling(); // opt-in is per row, not silently inherited
+        next_pos[(size_t) seg_idx] += rows;
+        if (emits_token && !prefill && !keep_sampling) sampling = default_sampling();
         if (!emits_token) {
             constexpr char hex[] = "0123456789abcdef";
-            data.resize(network_hand_bytes_ * 2);
-            for (size_t i = 0; i < network_hand_bytes_; ++i) {
+            data.resize(hand_bytes * 2);
+            for (size_t i = 0; i < hand_bytes; ++i) {
                 data[2*i] = hex[raw_out[i] >> 4];
                 data[2*i+1] = hex[raw_out[i] & 15];
             }
+        } else {
+            data = "-";
+        }
+        if (prefill) {
+            std::printf("STAGE_PREFILL %lld %d %s\n", (long long) pos, rows, data.c_str());
+        } else if (!emits_token) {
             std::printf("STAGE_HAND %lld %s\n", (long long) pos, data.c_str());
         } else {
-            std::printf("STAGE_TOKEN %lld %d\n", (long long) pos, (int) picked);
+            std::printf("STAGE_TOKEN %lld %d\n", (long long) pos, (int) picks[0]);
         }
+        if (activity_on && std::chrono::steady_clock::now() - last_activity >= std::chrono::milliseconds(500))
+            report_activity();
         std::fflush(stdout);
     }
     return 0;

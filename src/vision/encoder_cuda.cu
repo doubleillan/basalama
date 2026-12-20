@@ -559,7 +559,15 @@ struct CudaEncoder::Impl {
             std::memcpy(image + off, t->data, (size_t) count * esize);
         };
         auto f32 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 0, c, 4); };
-        auto b16 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 30, c, 2); };
+        auto b16 = [&](size_t off, const std::string& n, int64_t c) {
+            // The standalone F32 projector uses the same staged BF16 image as the pack.
+            const auto* t = m.find(n);
+            if (t && t->type == 0 && t->elems() == c) {
+                auto* dst = reinterpret_cast<uint16_t*>(image + off);
+                const auto* src = static_cast<const float*>(static_cast<const void*>(t->data));
+                for (int64_t i = 0; i < c; ++i) dst[i] = hy4::bf16_of(src[i]);
+            } else put(off, n, 30, c, 2);
+        };
         if (const auto* w = m.need("v.patch_embd.weight", 0, (int64_t) E * PV, er)) {   // [E][3][patch][patch]: channel, row, column
             uint16_t* d = (uint16_t*) (image + o_wpatch16);
             for (int64_t i = 0; i < (int64_t) E * PV; ++i) d[i] = hy4::bf16_of(((const float*) w->data)[i]);

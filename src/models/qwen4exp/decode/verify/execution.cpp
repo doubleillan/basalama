@@ -100,7 +100,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     return true;
 }
 
-bool Verifier::run_external(int32_t token, int64_t pos, PoolMultiFn pool, void* user, int32_t* out,
+bool Verifier::run_external(int T, const int32_t* tokens, int64_t pos, PoolMultiFn pool, void* user, int32_t* out,
                             std::string& err) {
     if (next_ || (lb_ == 0 && le_ >= g_->n_layers) || !h_flag_) {
         err = "verify: external run requires one partitioned stage";
@@ -112,14 +112,14 @@ bool Verifier::run_external(int32_t token, int64_t pos, PoolMultiFn pool, void* 
         basalt::platform::store_fence();
         *(volatile uint32_t*) (h_flag_ + 12) = 1;
     }
-    if (!run_begin(1, &token, pos, err)) return false;
+    if (!run_begin(T, tokens, pos, err)) return false;
     if (!run_serve(pool, user, err)) {
         release_gpu_waits(5000);
         (void) peer_released();
         return false;
     }
     if (!run_end(out, err)) return false;
-    return commit(1, err) && wait_commit(err);
+    return commit(T, err) && wait_commit(err);
 }
 
 // The window's staging and launch, and the flags that need no host service.

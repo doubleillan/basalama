@@ -117,6 +117,7 @@ struct LoadRequest {
     int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
     bool diag_tier_frozen = false;    ///< diagnostic: the VRAM tier keeps what it holds, no bus copy and no promotion
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
+    int64_t kv_floor = 0;             ///< --kv-floor: minimum KV cells per slot (0: unset)
     std::string ple_io = "direct";    ///< --ple-io: n-gram table read mode ("direct" or "ram")
     RopeFlags rope;                   ///< the rope scaling flags, for a model that takes them (rope_flags.hpp)
     RouteFlags route;                 ///< the lossy routing flags, for a model that takes them (route_flags.hpp)
@@ -504,6 +505,13 @@ public:
         (void) patches; (void) w; (void) h; (void) rows;
         return {Status::NotImplemented, "this model reads no video"};
     }
+    virtual Result encode_video(const std::string& path, double fps, int max_frames,
+                                const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
+                                ImageGrid& grid, std::vector<double>& times) {
+        (void) path; (void) fps; (void) max_frames; (void) group; (void) groups; (void) grid; (void) times;
+        return {Status::NotImplemented, "this model reads no video"};
+    }
+    virtual bool reads_video() const { return false; }
     virtual bool reads_patches() const { return false; }
     /// A request's pictures are encoded: the encoder gives its memory back.
     virtual void images_done() {}

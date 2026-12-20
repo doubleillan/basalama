@@ -1,4 +1,6 @@
 #pragma once
+#include "basalt/model/stage_sampling.hpp"
+
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
@@ -13,11 +15,12 @@ template<class Step, class Reset>
 int stage_pipe(int lo, int hi, int64_t ctx, int vocab, size_t bytes, Step step, Reset reset) {
     if (!bytes || bytes > 512u * 1024u || ctx <= 0 || vocab <= 0 || lo < 0 || hi <= lo) return 2;
     std::vector<unsigned char> row(bytes);
-    std::printf("STAGE_READY 1 %d %d %zu %lld\n", lo, hi, bytes, (long long) ctx);
+    std::printf("STAGE_READY 1 %d %d %zu %lld caps=%d,1\n", lo, hi, bytes, (long long) ctx, (int) (lo > 0));
     std::fflush(stdout);
     auto reject = [] { std::puts("STAGE_ERROR invalid or failed stage request"); std::fflush(stdout); return 1; };
     constexpr char hex[] = "0123456789abcdef";
     int64_t next = 0;
+    StageSampler sampler;
     std::string line, op, data, extra;
     for (;;) {
         line.clear();
@@ -31,7 +34,11 @@ int stage_pipe(int lo, int hi, int64_t ctx, int vocab, size_t bytes, Step step, 
         if (line == "RESET") {
             if (!reset()) return reject();
             next = 0;
+            sampler.reset();
             std::puts("STAGE_RESET");
+        } else if (line.rfind("SAMPLE_RUN ", 0) == 0) {
+            if (!lo || !sampler.configure(line)) return reject();
+            std::printf("STAGE_SAMPLER %lld\n", (long long) next);
         } else {
             std::istringstream in(line);
             int64_t pos, token;
@@ -54,7 +61,9 @@ int stage_pipe(int lo, int hi, int64_t ctx, int vocab, size_t bytes, Step step, 
                 }
             }
             int32_t picked = -1;
-            if (!step(pos, (int32_t)token, row.data(), picked)) return reject();
+            const auto tok = (int32_t) token;
+            const auto draw = lo ? sampler.next(pos, tok) : DecodeRequest{};
+            if (!step(pos, tok, row.data(), picked, draw)) return reject();
             if (lo) {
                 if (picked < 0 || picked >= vocab) return reject();
                 std::printf("STAGE_TOKEN %lld %d\n", (long long)pos, picked);

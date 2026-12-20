@@ -4,6 +4,7 @@
 // goes with CUDA0. The plan is host only; place() queues the reads and points the weight table at the block.
 #pragma once
 
+#include "basalt/core/expert_layer_range.hpp"
 #include "basalt/core/model_file.hpp"
 
 #include <cstdint>
@@ -84,6 +85,10 @@ public:
     static bool holds(const Tensor& t, int64_t lb, int64_t le, bool outside) {
         return t.layer < 0 ? outside : t.layer >= lb && t.layer < le;
     }
+    /// Whether a network stage owning `range` holds `t`.
+    static bool holds_range(const Tensor& t, const basalt::core::ExpertLayerRange& range, int64_t n_layers, bool outside) {
+        return t.layer < 0 ? outside : range.contains(t.layer, n_layers);
+    }
     /// The block of the card that runs layers [lb, le): its tensors in order, each at its offset in the block.
     std::vector<Placed> place_plan(int64_t lb, int64_t le, bool outside) const {
         std::vector<Placed> p;
@@ -95,10 +100,26 @@ public:
             }
         return p;
     }
+    std::vector<Placed> place_plan(const basalt::core::ExpertLayerRange& range, int64_t n_layers, bool outside) const {
+        std::vector<Placed> p;
+        uint64_t at = 0;
+        for (const Tensor& t : t_)
+            if (holds_range(t, range, n_layers, outside)) {
+                p.push_back({&t, at});
+                at += t.bytes();
+            }
+        return p;
+    }
     uint64_t bytes(int64_t lb, int64_t le, bool outside) const {
         uint64_t n = 0;
         for (const Tensor& t : t_)
             if (holds(t, lb, le, outside)) n += t.bytes();
+        return n;
+    }
+    uint64_t bytes(const basalt::core::ExpertLayerRange& range, int64_t n_layers, bool outside) const {
+        uint64_t n = 0;
+        for (const Tensor& t : t_)
+            if (holds_range(t, range, n_layers, outside)) n += t.bytes();
         return n;
     }
     /// Per layer (n_layers entries) and outside every layer.
@@ -116,6 +137,9 @@ public:
     /// activation scratch on that device), the projections decode reads also as native int8-row matrices.
     bool place(const basalt::core::ModelFile& mf, basalt::core::WeightTable& wt, uint8_t* block, int64_t lb, int64_t le,
                bool outside, int dev, void* q8_1, basalt::core::LoadPlan& reads, std::string& err) const;
+    bool place(const basalt::core::ModelFile& mf, basalt::core::WeightTable& wt, uint8_t* block,
+               const basalt::core::ExpertLayerRange& range, int64_t n_layers, bool outside, int dev, void* q8_1,
+               basalt::core::LoadPlan& reads, std::string& err) const;
 
 private:
     std::vector<Tensor> t_;

@@ -211,8 +211,12 @@ def read_gguf_header(path: str | Path) -> Optional[dict[str, Any]]:
         if ple_layers or ple_width
         else None,
         "clip": {
-            "projector_type": meta.get("clip.projector_type"),
+            "projector_type": meta.get("clip.projector_type") or meta.get("clip.vision.projector_type"),
             "projection_dim": meta.get("clip.vision.projection_dim"),
+            "embedding_length": meta.get("clip.vision.embedding_length"),
+            "heads": meta.get("clip.vision.attention.head_count"),
+            "ffn": meta.get("clip.vision.feed_forward_length"),
+            "patch": meta.get("clip.vision.patch_size"),
         }
         if arch == "clip" or meta.get("clip.projector_type")
         else None,

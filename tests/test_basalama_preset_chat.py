@@ -277,3 +277,29 @@ def test_split_stream_reports_inferencing_progress_and_durations():
         assert terminal["done"] is True
         assert type(terminal["prompt_eval_duration"]) is int and terminal["prompt_eval_duration"] >= 0
         assert type(terminal["eval_duration"]) is int and terminal["eval_duration"] >= 0
+
+
+def test_unavailable_split_samplers_are_reported():
+    with fake_app() as f:
+        for options, message in (
+            ({"temperature": False}, "temperature"),
+            ({"dry_multiplier": 6}, "dry_multiplier"),
+            ({"temperature": 0.8, "seed": 33}, "분산 엔진을 업데이트"),
+        ):
+            with pytest.raises(LocalInferenceError, match=message):
+                list(f.local.stream(dict(f.payload, options=options), None))
+        f.front.step.assert_not_called()
+        f.rear.step.assert_not_called()
+
+
+def test_preset_sampling_reaches_the_final_stage_before_first_output():
+    with fake_app() as f:
+        f.worker.identity["sampler"] = True
+        options = dict(temperature=1.2, top_k=45, presence_penalty=0.6, seed=42,
+                       dry_multiplier=0.5, dry_base=1.85, dry_allowed_length=5)
+        events = list(f.local.stream(dict(f.payload, options=options), None))
+        assert events[-1]["done"] is True
+        expected = wire.split_sampling(options)
+        f.rear.configure_sampler.assert_called_once_with(1, expected)
+        where = f.calls.index("sampler")
+        assert f.calls[where - 1:where + 2] == ["step", "sampler", "step"]

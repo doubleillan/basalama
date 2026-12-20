@@ -8,6 +8,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/model/stage_sampling.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
 #include "basalt/program/options.hpp"
 #include "models/gemma4/meta.hpp"
@@ -73,11 +74,13 @@ int run_dense_stage(const program::CommonOptions& o, StageRole role, int cut) {
     const StageLayout& layout = engine.stage_layout();
     std::vector<float> residual((size_t) engine.geo().n_embd);
     const size_t bytes = residual.size() * sizeof(float);
-    std::printf("STAGE_READY 1 %d %d %zu %lld\n", layout.lo, layout.hi, bytes, (long long) engine.context());
+    std::printf("STAGE_READY 1 %d %d %zu %lld caps=%d,1\n", layout.lo, layout.hi, bytes,
+                (long long) engine.context(), (int) layout.head());
     std::fflush(stdout);
     auto reject = [](const char* why) { std::printf("STAGE_ERROR %s\n", why); std::fflush(stdout); };
     bool poisoned = false;
     int64_t next = 0;
+    model::StageSampler sampler;
     std::string line, data;
     while (true) {
         const auto result = stage_protocol::read_line(std::cin, line, bytes * 2 + 100);
@@ -91,12 +94,22 @@ int run_dense_stage(const program::CommonOptions& o, StageRole role, int cut) {
                 reject("stage state is unavailable; restart the process");
             } else {
                 next = 0;
+                sampler.reset();
                 std::printf("STAGE_RESET\n");
                 std::fflush(stdout);
             }
             continue;
         }
         if (poisoned) { reject("stage state is unavailable; restart the process"); continue; }
+        if (line.rfind("SAMPLE_RUN ", 0) == 0) {
+            if (!layout.head() || !sampler.configure(line)) {
+                reject("invalid or unsupported SAMPLE parameters");
+            } else {
+                std::printf("STAGE_SAMPLER %lld\n", (long long) next);
+                std::fflush(stdout);
+            }
+            continue;
+        }
         std::istringstream in(line);
         std::string op, extra;
         int64_t pos = -1, token = -1;
@@ -112,7 +125,9 @@ int run_dense_stage(const program::CommonOptions& o, StageRole role, int cut) {
         std::string err;
         int32_t picked = -1;
         try {
-            if (!stage->step_stage(pos, (int32_t) token, residual, picked, err)) poisoned = true;
+            const auto tok = (int32_t) token;
+            const auto request = layout.head() ? sampler.next(pos, tok) : model::DecodeRequest{};
+            if (!stage->step_stage(pos, tok, residual, picked, request, err)) poisoned = true;
         } catch (const std::exception& e) {
             err = e.what();
             poisoned = true;

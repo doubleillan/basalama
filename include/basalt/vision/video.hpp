@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,8 @@
 namespace basalt::vision {
 
 struct VideoOptions {
+    std::function<std::vector<int64_t>(int64_t total, double src_fps)> sample;
+    bool source_size = false;
     double fps = 2.0;                  ///< frames sampled per second of the source
     int min_frames = 4, max_frames = 768;
     int max_tokens = 8192;             ///< merged tokens over all groups (a volume of max_tokens * 2048 pixels)

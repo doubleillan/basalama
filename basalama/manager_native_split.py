@@ -6,7 +6,7 @@ import codecs
 import hashlib
 import math
 import os
-import socket
+from socket import SocketType
 import struct
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -31,9 +31,27 @@ _MAX_NEW = 128
 _DEEPSEEK_RANK = "deepseek41-1214-radiance-decode-40x384.prof"
 
 
-def split_capabilities():
-    """The authenticated stage pipe implements plain greedy text only."""
-    return {"decode": "greedy", "stream": False, "speculative": False, "vision": False,
+def _paced_tokens(tokens, rate, cancel, count):
+    """Hold the next stage dispatch until its deadline, without buffering the stream."""
+    if not rate:
+        yield from tokens
+        return
+    start = None
+    for index, token in enumerate(tokens, 1):
+        if start is None:
+            start = time.monotonic()
+        yield token
+        if index == count:
+            return
+        while (left := start + index / rate - time.monotonic()) > 0:
+            if cancel:
+                cancel()
+            time.sleep(min(left, 0.05))
+
+
+def split_capabilities(row=None):
+    """Advertise only confirmed rear capabilities. Manager diagnostic prompts remain greedy."""
+    return {"decode": "sampled" if row and row.get("sampler") is True else "greedy", "stream": False, "speculative": False, "vision": False,
             "live_pause": False, "exact_resume": False, "live_input": False,
             "thinking_budget": False, "expert_telemetry": False}
 
@@ -315,7 +333,8 @@ class ManagerNativeSplit:
         # A v1 describe also works on workers predating hello. Do this before
         # refreshing the catalog, fingerprinting the GGUF or reading the PLE.
         row = peer.call({"op": "describe"})
-        if row == {"error": "model not ready"} and prepare_worker and self.settings.allow_prepare:
+        if prepare_worker and self.settings.allow_prepare and (
+                row == {"error": "model not ready"} or self.settings.rear_rank):
             # A ready rear may be probed without a local reservation. But never
             # ask it to load a model while this PC cannot run the front stage.
             if cancel:
@@ -347,7 +366,7 @@ class ManagerNativeSplit:
         # or the stage authentication key to the Manager.
         return {"rear_ready": True, "model": s.model, "front": [0, s.cut],
                 "rear": [s.cut, layers], "context": s.context, "executed_layers": False,
-                "capabilities": split_capabilities()}
+                "capabilities": split_capabilities(row)}
 
     def check(self):
         with ExitStack() as resources:
@@ -355,6 +374,13 @@ class ManagerNativeSplit:
             _, catalog = resources.enter_context(self.session.reserve_idle_engine(require_unloaded=False))
             _, layers, model_id, spec = self._model(catalog)
             return self._describe(peer, layers, model_id, row=row, spec=spec)
+
+    def prepare(self, plan):
+        """Verify both classic stages and retain the front without running a prompt."""
+        if plan.is_pipeline:
+            raise ValueError("Preloading requires one local front and one remote rear stage.")
+        with self._running(None, min(1024, plan.context // 2), None, plan, keep_resident=True) as result:
+            return result[0]
 
     def generate(self, prompt, count):
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > _MAX_PROMPT_CHARS:
@@ -368,7 +394,7 @@ class ManagerNativeSplit:
                     "prompt_tokens": len(tokens), "output_tokens": len(output),
                     "elapsed_s": round(time.perf_counter() - begin, 3), "text": tok.decode(output)}
 
-    def stream_chat(self, messages, count, *, think, plan, budget=None, cancel=None, keep_resident=True):
+    def stream_chat(self, messages, count, *, think, plan, budget=None, cancel=None, keep_resident=True, sampling=None):
         from .engine_session import _ThinkStreamSplitter
         if cancel:
             cancel()
@@ -381,7 +407,7 @@ class ManagerNativeSplit:
             prompt_len = len(tokens)
             t_start = time.perf_counter_ns()
             t_first = None
-            for tid in coordinator.generate(tokens, count, stop, check_cancel=cancel):
+            for tid in _paced_tokens(coordinator.generate(tokens, count, stop, check_cancel=cancel, sampling=sampling), getattr(plan, "tps_limit", None), cancel, count):
                 now_ns = time.perf_counter_ns()
                 if t_first is None:
                     t_first = now_ns
@@ -468,7 +494,7 @@ class ManagerNativeSplit:
                     return row
                 raise StageError("후단 모델 준비 실패")
 
-    def stream_pipeline(self, messages, count, *, think, plan, peer_hosts, budget=None, cancel=None):
+    def stream_pipeline(self, messages, count, *, think, plan, peer_hosts, budget=None, cancel=None, sampling=None):
         """Multi-PC / multi-segment pipeline (e.g. 1-2-3, 1-2-3-1, 1-2-1-3, 2-1) with grouped same-PC segments."""
         from .engine_session import _ThinkStreamSplitter
         if cancel:
@@ -501,7 +527,7 @@ class ManagerNativeSplit:
                 remote_peers[pc_id] = (peer, segs)
                 if status == "ready":
                     ready_rows[pc_id] = row
-                    if isinstance(getattr(peer, "sock", None), socket.socket):
+                    if isinstance(getattr(peer, "sock", None), SocketType):
                         peer.close()
                 else:
                     pending_peers[pc_id] = (peer, segs)
@@ -597,7 +623,7 @@ class ManagerNativeSplit:
             for pc_id, fut in pending_futures.items():
                 ready_rows[pc_id] = fut.result()
                 peer = remote_peers[pc_id][0]
-                if isinstance(getattr(peer, "sock", None), socket.socket):
+                if isinstance(getattr(peer, "sock", None), SocketType):
                     peer.close()
             for pc_id, (peer, segs) in remote_peers.items():
                 row = ready_rows[pc_id]
@@ -624,7 +650,7 @@ class ManagerNativeSplit:
                 generated = 0
                 t_start = time.perf_counter_ns()
                 t_first = None
-                for tid in coordinator.generate(tokens, count, stop, check_cancel=cancel):
+                for tid in _paced_tokens(coordinator.generate(tokens, count, stop, check_cancel=cancel, sampling=sampling), getattr(plan, "tps_limit", None), cancel, count):
                     now_ns = time.perf_counter_ns()
                     if t_first is None:
                         t_first = now_ns
@@ -734,7 +760,7 @@ class ManagerNativeSplit:
                         )
             # Release the idle preflight TCP connection if rear is already ready
             # so it does not time out while front loads.
-            if rear_future is None and isinstance(getattr(peer, "sock", None), socket.socket):
+            if rear_future is None and isinstance(getattr(peer, "sock", None), SocketType):
                 peer.close()
             if cancel:
                 cancel()
@@ -749,29 +775,30 @@ class ManagerNativeSplit:
                 engram = applied.get("engram_path")
                 if not engram:
                     raise ValueError("앞단에 사용할 호환 Engram 모듈을 선택하십시오.")
-            tok = _load_basalt_tokenizer(Path(applied["path"]))
             arch = model["arch"]
-            if arch == "deepseek41":
-                tokens, starts = tokenize_chat_prompt(tok, messages, think=think, arch=arch)
-                stop = native_stop_ids(tok, arch)
-                if not stop:
-                    raise ValueError("DeepSeek 토크나이저에 EOS가 없습니다.")
-            else:
-                endings = ("<turn|>", "<eos>") if arch == "gemma4" else ("<|im_end|>", "<|endoftext|>")
-                if arch == "qwen4exp" and isinstance(think, str):
+            if messages is not None:
+                tok = _load_basalt_tokenizer(Path(applied["path"]))
+                if arch == "deepseek41":
                     tokens, starts = tokenize_chat_prompt(tok, messages, think=think, arch=arch)
+                    stop = native_stop_ids(tok, arch)
+                    if not stop:
+                        raise ValueError("DeepSeek 토크나이저에 EOS가 없습니다.")
                 else:
-                    plain = []
-                    text = format_chatml_prompt(messages, think=think, arch=arch, plain_spans=plain)
-                    starts = text.rstrip().endswith("<think>")
-                    tokens = tok.encode(text, parse_special=True, plain=plain)
-                stop = set()
-                for word in endings:
-                    eos = tok.encode(word, parse_special=True)
-                    if len(eos) == 1:
-                        stop.add(eos[0])
-            if not tokens or len(tokens) + count > (budget if budget is not None else s.context + 1):
-                raise ValueError("입력과 출력 토큰이 설정된 컨텍스트를 초과합니다.")
+                    endings = ("<turn|>", "<eos>") if arch == "gemma4" else ("<|im_end|>", "<|endoftext|>")
+                    if arch == "qwen4exp" and isinstance(think, str):
+                        tokens, starts = tokenize_chat_prompt(tok, messages, think=think, arch=arch)
+                    else:
+                        plain = []
+                        text = format_chatml_prompt(messages, think=think, arch=arch, plain_spans=plain)
+                        starts = text.rstrip().endswith("<think>")
+                        tokens = tok.encode(text, parse_special=True, plain=plain)
+                    stop = set()
+                    for word in endings:
+                        eos = tok.encode(word, parse_special=True)
+                        if len(eos) == 1:
+                            stop.add(eos[0])
+                if not tokens or len(tokens) + count > (budget if budget is not None else s.context + 1):
+                    raise ValueError("입력과 출력 토큰이 설정된 컨텍스트를 초과합니다.")
             cache = config.cache_dir / "native-manager"
             selected_rank = getattr(plan, "rank_id", None)
             rank_settings = s
@@ -791,43 +818,43 @@ class ManagerNativeSplit:
                          str(engram or ""), str(rank_settings.expert_profile or ""),
                          spec.identity if spec else "")
             native = self.session.get_resident_split(front_key) if can_cache_front else None
+            candidate = None
             if native is None:
                 if can_cache_front:
                     self.session.unload_split()
-                front_stack = ExitStack()
-                try:
-                    ref_obj = None
-                    if arch == "deepseek41":
-                        manifest = front_stack.enter_context(stage_model.deepseek_manifest(model, cache, False, spec=spec))
-                    else:
-                        ref_obj = front_stack.enter_context(open_model_reference(applied, engram, cache))
-                        manifest = ref_obj.manifest_path
-                    cmd = stage_model.command(engine, manifest, s, False, count, legacy=spec is None)
-                    cmd += engine_options
-                    if cancel:
-                        cancel()
-                    native = front_stack.enter_context(
-                        _close_stage_resource(NativeStage(cmd, 1, timeout=900), "front_close")
-                    )
-                    if ref_obj is not None and hasattr(ref_obj, "release_ram_mappings"):
-                        ref_obj.release_ram_mappings()
-                    if spec:
-                        stage_model.check_shape(native, s, spec, False)
-                except BaseException:
-                    front_stack.close()
-                    raise
-                if can_cache_front:
-                    self.session.set_resident_split(
-                        front_key, native, front_stack,
-                        model_id=s.model, arch=arch, context=s.context, kv=s.kv_cache,
-                    )
+                front_stack = resources.enter_context(ExitStack())
+                ref_obj = None
+                if arch == "deepseek41":
+                    manifest = front_stack.enter_context(stage_model.deepseek_manifest(model, cache, False, spec=spec))
                 else:
-                    resources.callback(front_stack.close)
+                    ref_obj = front_stack.enter_context(open_model_reference(applied, engram, cache))
+                    manifest = ref_obj.manifest_path
+                cmd = stage_model.command(engine, manifest, s, False, count, legacy=spec is None)
+                cmd += engine_options
+                if cancel:
+                    cancel()
+                native = front_stack.enter_context(
+                    _close_stage_resource(NativeStage(cmd, 1, timeout=900), "front_close")
+                )
+                if ref_obj is not None and hasattr(ref_obj, "release_ram_mappings"):
+                    ref_obj.release_ram_mappings()
+                if spec:
+                    stage_model.check_shape(native, s, spec, False)
+                if can_cache_front:
+                    candidate = front_stack
             if rear_future is not None:
                 rear_row = rear_future.result()
                 ready = self._describe(peer, layers, model_id, row=rear_row, spec=spec)
-                if isinstance(getattr(peer, "sock", None), socket.socket):
+                if isinstance(getattr(peer, "sock", None), SocketType):
                     peer.close()
+            if candidate is not None:
+                self.session.set_resident_split(
+                    front_key, native, candidate.pop_all(),
+                    model_id=s.model, arch=arch, context=s.context, kv=s.kv_cache,
+                )
+            if messages is None:
+                yield ready, None, None, (), set(), False
+                return
             peer.timeout = 130
             try:
                 coordinator = resources.enter_context(_split_session(native, peer, model_id, layers, s.cut))

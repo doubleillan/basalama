@@ -344,6 +344,7 @@ button.compact.paused{background:#332919;border-color:#6b5327;color:var(--warn)}
 .expert-chip-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(36px,1fr));gap:4px;max-height:132px;overflow-y:auto;padding:6px;background:#0e1218;border:1px solid var(--line);border-radius:6px;user-select:none}
 .exp-chip{width:100%;height:24px;padding:0;display:flex;align-items:center;justify-content:center;border-radius:4px;font-family:ui-monospace,Consolas,monospace;font-size:11px;font-weight:650;border:1px solid transparent;cursor:pointer;line-height:1}
 .exp-chip.gpu{background:#142b21;color:#8fdcb6;border-color:#2f5a48}
+.exp-chip.peer,.expert-pill.peer{background:#282139;color:#c6a7fa;border-color:#534170}
 .exp-chip.ram{background:#162336;color:#86baf4;border-color:#2e4869}
 .exp-chip.file{background:#2d2415;color:#f2c97d;border-color:#644e25}
 .exp-chip.selected{outline:2px solid #fff;outline-offset:-1px;filter:brightness(1.35)}

@@ -168,11 +168,18 @@ public:
             ops_->reset();
             hist_.clear();
             kv_valid_ = whole_from_ = 0;
+            draw_kernel_ = has_sampling_ = false;
+            history_len_ = 0;
             drop_row0();
             return true;
         };
-        auto run = [&](int64_t pos, int32_t token, unsigned char* data, int32_t& next) {
+        auto run = [&](int64_t pos, int32_t token, unsigned char* data, int32_t& next,
+                       const model::DecodeRequest& request) {
             std::string err;
+            if (request.sampling && !prepare_draw(request, err)) {
+                basalt::log::error("basalt deepseek41 stage", "%s", err.c_str());
+                return false;
+            }
             network_row_ = data;
             // step()'s own stage_token backs each position. Its failure flows to the same diagnostic below.
             const bool ok = step(&token, 1, pos, lo != 0, lo ? &next : nullptr, nullptr, err);

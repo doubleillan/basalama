@@ -172,7 +172,7 @@ int resident_plan(Context& context) {
                 for (int b = 0; ok && b < 2; ++b)
                     ok = basalt::core::host_plan((size_t) chunk_max * (size_t) (g.hc * g.n_embd) * sizeof(float));
         }
-        if (ok && o.serve && o.prompt_cache > 0) {
+        if (ok && o.serve && o.prompt_cache > 0 && !context.expert_layers.restricted()) {
             uint64_t bytes = 0;   // a checkpoint: every stage's part
             std::vector<uint64_t> parts;
             checkpoint_parts(g, ss, stages, bytes, parts);
@@ -189,10 +189,12 @@ int resident_plan(Context& context) {
         }
         if (!ok) return fatal_start_error("out of host memory for the prompt path's and the checkpoints' buffers");
     }
-    // the GPU cache's last slots are lent to the prompt path (and the elastic KV): their experts are kept in RAM too
+    // the GPU cache's last slots are lent to the prompt path (and the elastic KV): their experts are kept in RAM too.
+    // Network stages prefill through Verifier::prefill (not the standalone Prefill chunker), so they do not lend
+    // cache slots and should not duplicate VRAM-resident experts in RAM.
     int64_t lend_from = -1;
     int64_t lend_chunk = o.prefill_chunk;
-    if (o.prefill_chunk > 0 && d_res != nullptr && xcache.slots() > 0) {
+    if (!context.expert_layers.restricted() && o.prefill_chunk > 0 && d_res != nullptr && xcache.slots() > 0) {
         int64_t chunk = o.prefill_chunk;
         const int64_t k = serve_loans::plan_lend(chunk, xcache, g, ss, o.prefill_auto, auto_ceiling,
                                                 (int) auto_lend_pct);

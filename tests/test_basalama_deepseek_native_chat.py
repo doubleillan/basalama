@@ -166,7 +166,7 @@ def test_chat_listing_displays_plans_without_exposing_them_as_loadable_models():
     assert tags["saved_presets"] == [
         {"id": "preset-1", "name": "qfnvfp4", "distributed": True,
          "chat_admission": {"status": "unsupported",
-                            "reason": "첫 구간은 이 PC, 두 번째 구간은 등록된 작업기를 지정하세요."}},
+                            "reason": "모든 구간의 모델 ID가 프리셋의 원본 모델과 일치해야 합니다."}},
         {"id": "preset-2", "name": "local", "distributed": False},
     ]
     assert active == {"models": []}

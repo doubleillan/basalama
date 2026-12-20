@@ -207,6 +207,10 @@ class Vision:
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True, owns_log: bool = False):
         """`start` false: down until the service restarts it, as an unloaded encoder is."""
         args = [cfg["vision_bin"], "--model", cfg["model"]] + (["--gpu"] if cfg.get("gpu") else [])
+        if cfg.get("pooled"):
+            args.append("--pooled")
+        if cfg.get("threads"):
+            args.extend(["--threads", str(cfg["threads"])])
         self.mode = "gpu" if cfg.get("gpu") else "cpu"
         self._owns_log = owns_log
         if isinstance(log, (str, os.PathLike)):

@@ -103,6 +103,13 @@ for line in sys.stdin:
         cmd = self.popen.call_args.args[0]
         self.assertEqual([cmd[cmd.index(flag) + 1] for flag in ("--prefill", "--pool-workers", "--spec")], ["256", "6", "5"])
 
+    def test_auto_prefill_preserves_worker_limit(self):
+        self.s.saved_settings_getter = lambda _: {"batch-auto": True, "threads": 6}
+        self.s.load("qwen4exp", engram="fixture-ple")
+        cmd = self.popen.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--prefill") + 1], "auto")
+        self.assertEqual(cmd[cmd.index("--pool-workers") + 1], "6")
+
     def test_expert_prediction_is_opt_in_and_reloads_only_supported_engine(self):
         saved = {}
         self.s.saved_settings_getter = lambda _model: saved

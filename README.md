@@ -98,6 +98,50 @@ basalama-gui.bat --no-browser --port 8100 --api-port 19543
 - **Model & Module Manager**: `http://127.0.0.1:8100/manager/` (configure `models_dir` and `modules_dir`, inspect/select `engram`/`mmproj`/`mtp`/`rank` modules, load/unload/cancel)
 - **OpenAI Loopback API**: `http://127.0.0.1:19543/v1` (`/health`, `/v1/models`, `/v1/chat/completions` with streaming SSE & mid-stream cancellation via `STOP`)
 
+### Muse Glimmer 1.5 30B
+
+The Muse adapter and tests are ported from [Basalt v0.10.0](https://github.com/jesdga95/basalt/tree/v0.10.0/src/models/museglimmer).
+Build the integrated Windows engine with the following command.
+
+```bat
+build.bat --models qwen4exp+qwen35+gemma4+deepseek41+museglimmer --arch 120 --jobs 8 --target basalt
+```
+
+Place the [official NVFP4 pack](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt)
+in its own directory under the configured models root, for example
+`models/muse-glimmer-1.5-30b-nvfp4/Muse-Glimmer-1.5-30B-NVFP4.basalt`.
+To convert local Meta safetensors instead, use the following commands with the base and assistant directories.
+Omit both `--drafter ASSISTANT` arguments for a base-only pack.
+
+```bat
+python tools/convert/convert.py --checkpoint BASE --drafter ASSISTANT --out OUTPUT.basalt
+python tools/convert/convert.py --checkpoint BASE --drafter ASSISTANT --verify OUTPUT.basalt
+```
+
+The native loader reads the complete v2 pack in place. Its internal weight section cannot be opened as a standalone GGUF.
+Existing GGUF reference models retain their own loading paths.
+
+The pack supplies the tokenizer, Jinja template and vision tower. The optional embedded DFlash 2 drafter
+defaults to its pack window (16 on the published assistant pack). Disable drafting in the model settings for plain decoding.
+The available KV types are fp16, fp8, int8 and nvfp4. Reasoning effort accepts low, medium, high and xhigh.
+For local image or video input, use base64 data URLs with the image_url or video_url content type.
+Video requires compatible shared FFmpeg libraries (avformat, avcodec, avutil and swscale) on the engine PATH. On Windows the local config key
+`ffmpeg_dir` may point to an absolute directory containing those DLLs. Only the Muse child process uses this setting.
+Muse uses the local engine. There is no Muse TCP stage adapter.
+
+Set `BASALT_MUSEGLIMMER_PACK` to the absolute pack path for the optional GPU tests. For an alternate verification build,
+set `BASALAMA_TEST_ENGINE` to the absolute path of its basalt.exe. Run
+`python -m pytest tests/test_basalama_museglimmer.py` for chat and loader coverage and
+`ctest --test-dir BUILD_DIR -R "^museglimmer" --output-on-failure` after building the native tests with BUILD_TESTING enabled.
+
+### Standalone chat
+
+Build both `basalt` and `basalt-vision` from the same revision before using image attachments. Choose a compatible image module in execution settings and apply it. Basalama records the exact paths in `.local/mmproj-bindings.json`. Registration does not certify inference. Qwen supports CPU or CUDA image encoding. The supported Gemma 4 pooled tower uses CUDA. Sequential mode releases the encoder before loading the body. Resident mode keeps both loaded.
+
+The default prompt formatter is unchanged. Choose **모델 내장 (GGUF)** to render the model's Jinja chat template. Qwen4Exp accepts automatic or fixed prefill chunks and a CPU expert worker count. CPU image threads are separate. Pause and TPS controls apply to the current local generation. A deferred settings change applies on the next request.
+
+On localhost, **illama 기록 가져오기** lists records in `ILLAMA_CHAT_DATA` or the sibling `LLM/ollama_mobile_data` folder. Select a record to copy its messages and available attachments to a fresh local chat ID. The importer never opens the source for writing. Model aliases are read from `connection-data/model-aliases.json` next to the models directory.
+
 **Exact Continue** is a separate localhost Chat action. A compatible native engine may offer it after an explicit Stop from the same browser tab, for solo text with temperature set to 0, other sampling fields unset, speculation off, and no web search, math tools or attachments. It uses the same live model state instead of submitting a new prompt. The one-shot action expires after five minutes and cannot be reused after a page reload, model switch, history edit or loss of the native checkpoint. The ordinary Continue action still submits a new prompt. Exact Continue is not exposed through the OpenAI API.
 
 During a supported generation with those same settings, localhost Chat can offer **추론에 추가** in the originating tab when the native engine reports readiness. It inserts only the typed text into the current inference (up to 4 KiB and 128 tokens), not a new chat message or added instruction. The UI distinguishes queued, applied, partially committed, rejected and unconfirmed input. Once tokens from an edit commit, the original Exact Continue checkpoint is no longer available for that response. The OpenAI API does not expose this control.
@@ -123,9 +167,17 @@ Use the same `BASALAMA_STAGE_KEY` on both processes (a random secret of 32–128
 
 Open Manager on `127.0.0.1` to check the rear's reported readiness or run a single greedy text prompt (maximum 128 new tokens). Only generation exercises both stages. The panel does not start a remote process. Frames are authenticated but not encrypted; use a trusted private LAN.
 
-Ordinary Chat can also select a compatible saved two-PC preset on the front PC. Its model, layer cut, context capacity, and rear PC must match the configured native worker. Chat can lower its context budget below the preset capacity, and streams greedy text. Flash Next uses its template's low, medium, and xhigh reasoning effort; other supported Qwen paths currently offer on/off only. This is a prompt instruction, not a reasoning token limit. Attachments and exact continuation are not supported on this route. An unavailable worker gives an error instead of falling back to local execution. The separate OpenAI-compatible API does not expose these preset IDs.
+Ordinary Chat can also select a compatible saved two-PC preset on the front PC. Its model, layer cut, context capacity, and rear PC must match the configured native worker. Chat supports streaming text and optional sampling. A compatible rear stage accepts temperature, top-k, top-p, min-p, seed, repetition, presence, frequency and DRY penalties. Older stages reject unsupported sampling requests. Qwen4Exp negotiates a prefill window across the active stages. Other adapters use one prompt row per step. Flash Next uses its template's low, medium, and xhigh reasoning effort; other supported Qwen paths currently offer on/off only. This is a prompt instruction, not a reasoning token limit. Attachments and exact continuation are not supported on this route. An unavailable worker gives an error instead of falling back to local execution. The loopback API lists eligible saved-preset/ IDs for generation. A split chat prepares its stages on demand. DeepSeek 1214 requires pinned stage_pair digests, a supported GGUF layout and cut 20 or 31. Multi-segment and remote-first plans require Qwen4Exp.
 
-The shared chat settings allow compatible front-owned Qwen4Exp Engram and expert rank assets. These selections affect only the front engine; the rear's cache placement is independent. Distributed MTP and DFlash remain disabled. A CPU reference test for speculative windows and a private Qwen rear sampling parser are not end-to-end features: MTP still needs native tentative KV and recurrent-state rollback on both stages, and sampling needs signed forwarding plus GPU verification.
+The front can select compatible Qwen4Exp Engram assets. Each PC can apply a compatible rank asset when preparing a stage. Distributed MTP and DFlash remain disabled. Manager can query measured expert activity and capture local Qwen4Exp placement order as a rank hint for a later load. Live manual moves and slot edits remain unavailable.
+
+#### Local compatibility API
+
+A loaded standalone model supports POST /v1/illama/count_tokens with model and messages. POST /v1/illama/cache accepts a drop_ids array and returns the current named RAM snapshots. Supply illama_ram_cache with an id on a chat request to retain a snapshot, optionally with limit_bytes, owner and actor. Native token, image and model compatibility checks determine actual reuse. Names label snapshots and allow eviction. The first named save enables a RAM tier with a default 1 GiB budget if the model has no explicit RAM tier. Snapshots can be evicted under pressure, and disappear on unload. The active conversation remains independent of the named RAM list.
+
+Local text requests can include presence_penalty, frequency_penalty, repeat_penalty, dry_multiplier, dry_base and dry_allowed_length. The penalty window is 64 tokens. A zero multiplier disables DRY. An older executable cannot honor DRY. Rebuild both ends of a split before enabling it.
+
+One-shot raw output capture requires a locally prepared .local/native-output-capture/arm.json containing nonce (16–128 characters), expires_at (Unix seconds) and optional max_tokens. Submit the matching nonce as illama_capture_output on one local request. The capture directory holds sensitive generated output. No capture occurs by default.
 
 Dense Gemma 4 can now carry FP8 KV through the distributed startup contract when the preset and both native configurations explicitly agree. Existing FP16 settings are unchanged; the stage rejects mismatched cache modes, and other distributed architectures stay FP16. This contract has synthetic test coverage, not a two-GPU FP8 benchmark.
 

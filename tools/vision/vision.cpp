@@ -5,7 +5,7 @@
 // places the rows at the image's pad tokens and gives them their 2-D M-RoPE positions (see --serve GENI in
 // src/program/serve/commands.cpp).
 //
-//   basalt-vision --model <model.basalt> [--gpu] [--threads N] [--max-tokens N]
+//   basalt-vision --model <model.basalt|mmproj.gguf> [--pooled] [--gpu] [--threads N] [--max-tokens N]
 //
 // The projector is read in place from the model file's `vision/mmproj` section; nothing is copied out.
 //
@@ -34,6 +34,7 @@
 #include "basalt/vision/encoder_cuda.hpp"
 #endif
 #include "basalt/core/model_file.hpp"
+#include "models/gemma4/vision.hpp"
 #include "basalt/vision/encoder_cpu.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
 #include "basalt/vision/mmproj.hpp"
@@ -57,8 +58,8 @@ bool parse_enc(const std::string& line, std::string& img, std::string& out) {
 }
 
 const char* const kUsage =
-    "usage: basalt-vision --model <model.basalt> [--gpu] [--threads N] [--max-tokens N]\n"
-    "  reads the projector in place from the model file's vision/mmproj section;\n"
+    "usage: basalt-vision --model <model.basalt|mmproj.gguf> [--pooled] [--gpu] [--threads N] [--max-tokens N]\n"
+    "  reads a packed or standalone projector (--pooled for a pooled image tower);\n"
     "  reads \"ENC <image> <output>\" lines on stdin and writes each image's embeddings to <output>,\n"
     "  and \"ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]\" lines, one record per group;\n"
     "  --gpu runs the encoder on the GPU, else on the CPU\n";
@@ -68,6 +69,7 @@ const char* const kUsage =
 int main(int argc, char** argv) {
     std::string model;
     bool gpu = false;
+    bool pooled = false;
     int threads = 0, max_tokens = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -81,6 +83,7 @@ int main(int argc, char** argv) {
         }
         if (a == "--model") model = next();
         else if (a == "--gpu") gpu = true;
+        else if (a == "--pooled") pooled = true;
         else if (a == "--threads") threads = std::atoi(next().c_str());
         else if (a == "--max-tokens") max_tokens = std::atoi(next().c_str());
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
@@ -103,14 +106,17 @@ int main(int argc, char** argv) {
     std::string err;
     Mmproj mp;
     basalt::core::ModelFile file;
-    if (!file.open(model, err) || file.range("vision/mmproj").empty()) {
+    const bool raw = model.size() >= 5 && model.substr(model.size()-5) == ".gguf";
+    if (!raw && (!file.open(model, err) || file.range("vision/mmproj").empty())) {
         if (err.empty()) err = model + " has no vision/mmproj section";
         std::printf("ERR cannot load the vision encoder: %s\n", err.c_str());
         std::fflush(stdout);
         return 1;
     }
-    if (!mp.open(file.range("vision/mmproj"), err)) { std::printf("ERR cannot load the vision encoder %s: %s\n", model.c_str(), err.c_str()); std::fflush(stdout); return 1; }
+    const auto range = raw ? basalt::core::FileRange(model) : file.range("vision/mmproj");
+    if (!mp.open(range, err, pooled ? basalt::models::gemma4::kProjector : "qwen3vl_merger")) { std::printf("ERR cannot load the vision encoder %s: %s\n", model.c_str(), err.c_str()); std::fflush(stdout); return 1; }
     Geometry geo;
+    if (pooled) geo.max_tokens = 280;
     if (max_tokens > 0) geo.max_tokens = std::max(max_tokens, geo.min_tokens);
     if (threads <= 0) threads = (int) std::max(1u, std::thread::hardware_concurrency() / 2);
     CpuEncoder cpu;
@@ -141,7 +147,7 @@ int main(int argc, char** argv) {
     };
     std::fprintf(stderr, "basalt-vision: model files loaded in %.1f s\n",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count());
-    if (gpu) {
+    if (gpu && !pooled) {
         const auto warm_t0 = std::chrono::steady_clock::now();
         const Image gray{2048, 2048, std::vector<uint8_t>((size_t) 2048 * 2048 * 3, 128)};
         const Size sz = fit_size(gray.w, gray.h, geo);
@@ -151,7 +157,7 @@ int main(int argc, char** argv) {
         const bool ok = encode(patches, sz, out);
         std::fprintf(stderr, "basalt-vision: warmed up at %d image tokens%s in %.1f s\n", sz.w / 32 * (sz.h / 32), ok ? "" : " (failed)",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - warm_t0).count());
-    } else {
+    } else if (!gpu) {
         std::fprintf(stderr, "basalt-vision: on the CPU, %d threads, no warm-up\n", threads);
     }
     const int n_embd = mp.hp().proj;
@@ -163,7 +169,7 @@ int main(int argc, char** argv) {
     while (std::getline(std::cin, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line == "QUIT") break;
-        if (line.rfind("ENCV ", 0) == 0) {
+        if (!pooled && line.rfind("ENCV ", 0) == 0) {
             const auto t0 = std::chrono::steady_clock::now();
             std::string vid_path, out_path;
             VideoOptions vo;
@@ -206,17 +212,40 @@ int main(int argc, char** argv) {
         const bool read_ok = static_cast<bool>(f);
         f.close();   // the caller removes the input once it has the reply
         Image img;
-        if (!read_ok || bytes.empty() || !decode_image(bytes.data(), bytes.size(), img, err)) {
+        std::vector<uint8_t> alpha;
+        if (!read_ok || bytes.empty() || !decode_image(bytes.data(), bytes.size(), img, err, kMaxImagePixels, pooled ? &alpha : nullptr)) {
             std::printf("ERR cannot read the image %s\n", img_path.c_str());
             std::fflush(stdout);
             continue;
         }
-        const Size sz = fit_size(img.w, img.h, geo);
         std::vector<float> planar, patches, out;
-        normalize_planar(to_canvas(img, sz), planar);
-        patchify(planar, sz, geo, patches);
-        if (!encode(patches, sz, out)) { std::printf("ERR the vision encoder failed\n"); std::fflush(stdout); continue; }
-        const int nx = sz.w / 32, ny = sz.h / 32, n = nx * ny;
+        int nx = 0, ny = 0;
+        bool encoded = false;
+        if (pooled) {
+            using namespace basalt::models::gemma4;
+            ImagePlan plan;
+            if (plan_image(img.w, img.h, mp.hp().patch, mp.hp().merge, geo.max_tokens, plan, err)) {
+                const Image in = encoder_input(img, alpha, plan);
+                nx = plan.cols;
+                ny = plan.rows;
+#ifdef BASALT_VISION_CUDA
+                if (gpu) encoded = cuda.encode_padded(in, out);
+                else
+#endif
+                    encoded = cpu.encode_padded(in, out);
+            }
+        } else {
+            const Size sz = fit_size(img.w, img.h, geo);
+            normalize_planar(to_canvas(img, sz), planar);
+            patchify(planar, sz, geo, patches);
+            nx = sz.w / 32;
+            ny = sz.h / 32;
+            encoded = encode(patches, sz, out);
+        }
+        const int n = nx * ny;
+        if (!encoded || out.size() != (size_t)n * n_embd) {
+            std::printf("ERR the vision encoder failed\n"); std::fflush(stdout); continue;
+        }
         FILE* o = std::fopen(out_path.c_str(), "wb");
         if (!o) { std::printf("ERR cannot write %s (errno %d)\n", out_path.c_str(), errno); std::fflush(stdout); continue; }
         const int32_t hdr[5] = {0x31455653, n, nx, ny, n_embd};

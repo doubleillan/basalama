@@ -118,16 +118,73 @@ class ModelCatalog:
         cached = self.heads.get(key)
         if cached and cached[0] == stamp:
             head = cached[1]
-            if head is None or head.get("schema") == HEADER_SCHEMA:
+            if head is None or (head.get("schema") == HEADER_SCHEMA and (head.get("arch") != "museglimmer" or "vision_embedded" in head)):
                 return head
         if path.suffix.lower() == ".basalt":
-            from .deepseek_pack import open_deepseek_pack
-            _, head = open_deepseek_pack(path)
+            from .deepseek_pack import open_native_pack
+            _, head = open_native_pack(path)
             head["schema"] = HEADER_SCHEMA
         else:
             head = read_gguf_header(path)
         self.heads[key] = [stamp, head]
         return head
+
+    def _read_registry(self):
+        """Resolve local manifests against relocated blobs. A folder ID takes precedence."""
+        moved = {}
+        root = self.models_dir.parent
+        try:
+            records = json.loads((root / "connection-data/model-locations.json").read_text(encoding="utf-8-sig"))
+            for row in records.get("locations", []):
+                old, new = Path(row["old"]), (root / row["new"]).absolute()
+                if old.name.startswith("sha256-") and new.resolve().is_relative_to(self.models_dir.resolve()):
+                    moved[old.name] = new
+        except (ValueError, KeyError, TypeError, AttributeError, OSError, RuntimeError):
+            pass
+        by_path = {_canon_key(Path(v["path"])): k for k, v in self.models.items()}
+        for name in ("ollama", "ollama-legacy"):
+            store = self.models_dir / ".registry" / name
+            manifests = store / "manifests"
+            if not manifests.is_dir():
+                continue
+            for manifest in sorted(manifests.glob("*/*/*/*")):
+                try:
+                    if not manifest.is_file() or manifest.stat().st_size > 4 * 1024 * 1024:
+                        continue
+                    _, ns, model, tag = manifest.relative_to(manifests).parts
+                    mid = ("" if ns == "library" else ns + "/") + model + ":" + tag
+                    assets = {}
+                    for layer in json.loads(manifest.read_text(encoding="utf-8-sig"))["layers"]:
+                        kind = layer.get("mediaType", "").removeprefix("application/vnd.ollama.image.")
+                        digest = layer.get("digest", "")
+                        if kind not in ("model", "draft", "projector") or not re.fullmatch("sha256:[a-f0-9]{64}", digest):
+                            continue
+                        blob = digest.replace(":", "-")
+                        f = store / "blobs" / blob
+                        if not f.is_file():
+                            f = moved.get(blob)
+                        if f and f.is_file():
+                            assets[kind] = f
+                    f = assets.get("model")
+                    if not f or mid in self.models:
+                        continue
+                    existing = by_path.get(_canon_key(f))
+                    if existing:
+                        self._aliases.setdefault(mid.casefold(), existing.casefold())
+                        continue
+                    head = self.header(f)
+                    if not head or head.get("arch") not in ("qwen35", "qwen35moe", "qwen4exp", "gemma4"):
+                        continue
+                    row = {k: head.get(k) for k in ("arch", "size_label", "structure", "layers", "expert_count",
+                           "embedding_length", "context_length", "ple", "stage")}
+                    row.update(id=mid, name=mid, metadata_name=head.get("name"), path=str(f),
+                               resolved_path=str(f.resolve()), is_junction=f.is_symlink(), mtp=bool(head.get("mtp")),
+                               expert_types=head.get("expert_types", []), engram_embedded=bool(head.get("engram_embedded")),
+                               registry_modules={k: str(v) for k, v in assets.items() if k != "model"})
+                    self.models[mid] = row
+                    by_path[_canon_key(f)] = mid
+                except (ValueError, OSError, TypeError, KeyError, AttributeError, RuntimeError, struct.error):
+                    self.warnings.append({"folder": name, "reason": "Unreadable local manifest: " + manifest.name})
 
     def refresh(self) -> dict[str, dict[str, Any]]:
         self.models = {}
@@ -182,8 +239,13 @@ class ModelCatalog:
                         "engram_embedded": bool(head.get("engram_embedded")),
                         "ple": head.get("ple"),
                         "stage": head.get("stage"),
-                        **({"format": head["format"], "dspark_embedded": head["dspark_embedded"]}
-                           if head.get("format") == "basalt-pack" else {}),
+                        **({
+                            "format": head["format"],
+                            "dspark_embedded": bool(head.get("dspark_embedded")),
+                            "dflash_embedded": bool(head.get("dflash_embedded")),
+                            "vision_embedded": bool(head.get("vision_embedded")),
+                            "dflash_block_size": head.get("dflash_block_size", 0),
+                        } if head.get("format") == "basalt-pack" else {}),
                     }
                 )
 
@@ -225,18 +287,31 @@ class ModelCatalog:
 
             self.models[folder.name] = candidates[0]
 
+        self._aliases = {}
+        alias_path = self.config.models_dir.parent / "connection-data" / "model-aliases.json"
+        if alias_path.is_file():
+            try:
+                aliases = json.loads(alias_path.read_text(encoding="utf-8-sig"))
+                if isinstance(aliases, dict):
+                    self._aliases = {k.casefold(): v.casefold() for k, v in aliases.items() if isinstance(v, str)}
+            except (ValueError, OSError) as exc:
+                self.warnings.append({"folder": str(alias_path), "reason": str(exc)})
+        self._read_registry()
         if json.dumps(self.heads, sort_keys=True) != before:
             self._save_cache()
         return self.models
 
+    def canonical_id(self, name: str) -> str:
+        if name in self.models:
+            return name
+        keys = {k.casefold(): k for k in self.models}
+        key = name.casefold()
+        if key in keys:
+            return keys[key]
+        target = getattr(self, "_aliases", {}).get(key, key)
+        return keys.get(target, keys.get(target.removesuffix(":latest"), name))
+
     def get(self, model_id: str) -> Optional[dict[str, Any]]:
         if not self.models:
             self.refresh()
-        if model_id in self.models:
-            return self.models[model_id]
-        # Case-insensitive fallback on folder id
-        target = model_id.casefold()
-        for k, v in self.models.items():
-            if k.casefold() == target:
-                return v
-        return None
+        return self.models.get(self.canonical_id(model_id))

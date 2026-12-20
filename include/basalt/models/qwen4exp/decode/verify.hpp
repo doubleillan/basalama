@@ -241,7 +241,8 @@ public:
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     // One network-stage token. The caller owns the mapped handoff and has already filled its input.
-    bool run_external(int32_t token, int64_t pos, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    bool run_external(int T, const int32_t* tokens, int64_t pos, PoolMultiFn pool, void* user, int32_t* out,
+                      std::string& err);
     /// Row `t` of the last window's head logits (n_vocab floats) to the host, every one exact. Valid after run().
     bool copy_logits(int t, float* host) const;
     /// Rows t0..t0+n of the last window's head: picks[t]'s log probability and the row's `top` likeliest tokens,

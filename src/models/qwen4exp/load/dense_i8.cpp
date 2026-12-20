@@ -8,16 +8,18 @@
 
 namespace basalt::models::qwen4exp {
 
-bool DenseI8::place(const basalt::core::ModelFile& mf, basalt::core::WeightTable& wt, uint8_t* block, int64_t lb, int64_t le,
-                    bool outside, int dev, void* q8_1, basalt::core::LoadPlan& reads, std::string& err) const {
-    const basalt::core::FileRange r = mf.range(section_);
+namespace {
+bool place_impl(const basalt::core::ModelFile& mf, const std::string& section,
+                const std::vector<DenseI8::Placed>& plan, basalt::core::WeightTable& wt, uint8_t* block, int dev,
+                void* q8_1, basalt::core::LoadPlan& reads, std::string& err) {
+    const basalt::core::FileRange r = mf.range(section);
     if (r.empty()) {
-        err = "dense_i8: the pack has no " + section_ + " section";
+        err = "dense_i8: the pack has no " + section + " section";
         return false;
     }
     const int file = reads.file(r.path);
-    for (const Placed& p : place_plan(lb, le, outside)) {
-        const Tensor& t = *p.t;
+    for (const DenseI8::Placed& p : plan) {
+        const DenseI8::Tensor& t = *p.t;
         const basalt::core::WeightRef* ref = wt.find(t.name);
         if (ref == nullptr) {
             err = "dense_i8: " + t.name + " is in the dense index but not in the weight table";
@@ -51,6 +53,18 @@ bool DenseI8::place(const basalt::core::ModelFile& mf, basalt::core::WeightTable
         }
     }
     return true;
+}
+}  // namespace
+
+bool DenseI8::place(const basalt::core::ModelFile& mf, basalt::core::WeightTable& wt, uint8_t* block, int64_t lb, int64_t le,
+                    bool outside, int dev, void* q8_1, basalt::core::LoadPlan& reads, std::string& err) const {
+    return place_impl(mf, section_, place_plan(lb, le, outside), wt, block, dev, q8_1, reads, err);
+}
+
+bool DenseI8::place(const basalt::core::ModelFile& mf, basalt::core::WeightTable& wt, uint8_t* block,
+                    const basalt::core::ExpertLayerRange& range, int64_t n_layers, bool outside, int dev, void* q8_1,
+                    basalt::core::LoadPlan& reads, std::string& err) const {
+    return place_impl(mf, section_, place_plan(range, n_layers, outside), wt, block, dev, q8_1, reads, err);
 }
 
 }  // namespace basalt::models::qwen4exp

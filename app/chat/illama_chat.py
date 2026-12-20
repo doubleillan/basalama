@@ -1264,6 +1264,11 @@ HTML = r"""
 
       <div class="drawer-actions">
         <button class="primary" onclick="newChat()">새 채팅</button>
+        <button onclick="legacyChats()">illama 기록 가져오기</button>
+      </div>
+      <div id="legacyChats" hidden>
+        <select aria-label="가져올 illama 채팅" style="width:100%"></select>
+        <button onclick="legacyChats(true)">선택한 채팅 복사</button>
       </div>
 
       <div id="chatList" class="chat-list"></div>
@@ -2385,6 +2390,28 @@ function getCurrentMeta() {
   return chatMetas.find(c => c.id === currentChatId) || null;
 }
 
+async function legacyChats(copy=false) {
+  if (isSending) {setStatus("생성이 끝난 후 가져오세요."); return;}
+  const box=document.getElementById('legacyChats'), select=box.querySelector('select');
+  if (!copy && !box.hidden) { box.hidden=true; return; }
+  try {
+    const res=await fetch('/api/record-import',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Record-Storage':'1'},
+      body:JSON.stringify(copy ? {id:select.value} : {})});
+    const data=await res.json();
+    if (!res.ok) throw new Error(data.error);
+    if (copy) {
+      box.hidden=true;
+      await loadChats(data.id);
+      if (data.missing) setStatus('원본에 없는 첨부 '+data.missing+'개 제외');
+      return;
+    }
+    if (!data.chats.length) throw new Error('가져올 illama 기록이 없습니다.');
+    select.replaceChildren(...data.chats.map(c=>new Option(c.updated_at.slice(0,10)+' '+c.title,c.id)));
+    box.hidden=false;
+  } catch(e) { setStatus(e.message); }
+}
+
 async function loadChats(preferredId) {
   setStatus("chats");
 
@@ -2873,6 +2900,12 @@ function renderRunSettings(view) {
   actions.append(note, resetBtn, applyBtn);
   head.append(title, actions);
   const parts = [head];
+  if (view.unsupported_saved?.length) {
+    const warning=document.createElement('div');
+    warning.className='hint';
+    warning.textContent='이 모델에서 적용되지 않는 기존 설정 · '+view.unsupported_saved.join(', ');
+    parts.push(warning);
+  }
 
   const onOff = (key, value, dflt) => {
     const c = choice(key, ["on", "off"], value === false ? "off" : value === true ? "on" : "", dflt);
@@ -2888,10 +2921,15 @@ function renderRunSettings(view) {
   const coreSec = makeSection("엔진 메모리 · 배치");
   coreSec.grid.append(row(view.kv_v === false ? "KV 캐시" : "KV 캐시 (K)", choice("kv-cache", view.kv_types || [], s["kv-cache"] || "int8")));
   if (view.kv_v !== false) coreSec.grid.append(row("KV 캐시 (V)", choice("kv-cache-v", view.kv_types || [], own["kv-cache-v"] || "", "K와 같음")));
-  coreSec.grid.append(numberControl('batch','배치 크기 (-b)',1,view.dspark?512:4096));
-  coreSec.grid.append(numberControl('ubatch','마이크로배치 (-ub)',1,4096));
-  coreSec.grid.append(row('자동 배치',onOff('batch-auto',own['batch-auto'],'모델 기본값')));
-  {
+  if(view.controls?.chat_template) {
+    const tpl=choice('chat-template',['native','gguf'],own['chat-template']||'native');
+    tpl.options[0].textContent='기본 (Basalt)'; tpl.options[1].textContent='모델 내장 (GGUF)';
+    coreSec.grid.append(row('채팅 템플릿',tpl));
+  }
+  if(view.controls?.batch!==false) coreSec.grid.append(numberControl('batch',view.controls?.batch_auto?'프리필 청크 (자동 시 무시)':'배치 크기 (-b)',1,view.dspark?512:4096));
+  if(view.controls?.ubatch!==false) coreSec.grid.append(numberControl('ubatch','마이크로배치 (-ub)',1,4096));
+  if(view.controls?.batch_auto!==false) coreSec.grid.append(row('자동 배치',onOff('batch-auto',own['batch-auto'],'모델 기본값')));
+  if(view.controls?.prefill_mode!==false) {
     const curPm = own['prefill-mode'] || (own['prefill-async'] === false ? 'sync-chunk' : own['prefill-async'] === true ? 'async-chunk' : '');
     const pm = choice('prefill-mode', ['async-chunk', 'sync-chunk', 'layer-rotate'], curPm, '기본값 (비동기 청크 파이프라이닝)');
     const pmLabels = {
@@ -2914,7 +2952,7 @@ function renderRunSettings(view) {
     for (const o of mt.options) if (mtLabels[o.value]) o.textContent = mtLabels[o.value];
     coreSec.grid.append(row('가중치 관리 방식', mt));
   }
-  coreSec.grid.append(numberControl('threads','CPU 스레드',1,view.dspark?1024:256));
+  if(view.controls?.threads!==false) coreSec.grid.append(numberControl('threads','CPU 스레드',1,view.dspark?1024:256));
   if (view.expert_prediction)
     coreSec.grid.append(row("전문가 예측 (RAM 캐시 · 실험)", onOff("expert-prediction", own["expert-prediction"], "기본값 (끄기)")));
   if (view.preset_settings?.locked_engine) {
@@ -2924,10 +2962,10 @@ function renderRunSettings(view) {
 
   if (view.draft || view.dspark) {
     const specSec = makeSection("추측 디코딩 (Speculative 가속)");
-    if (view.draft && !view.native) specSec.grid.append(row(view.mtp ? "추측 (MTP·초안 모델 + lookup)" : "추측 (lookup)", onOff("draft", own.draft, "기본값 (켜기)")));
+    if (view.draft && !view.native) specSec.grid.append(row(view.dflash_embedded ? "내장 DFlash 2" : view.mtp ? "추측 (MTP·초안 모델 + lookup)" : "추측 (lookup)", onOff("draft", own.draft, "기본값 (켜기)")));
     if (view.dspark) specSec.grid.append(row("DSpark (lookup과 자동 선택)", onOff("dspark", own.dspark, "기본값 (끄기)")));
     if (view.draft || view.dspark) {
-      const draft = document.createElement("input"); draft.type = "number"; draft.dataset.k = "draft-max"; Object.assign(draft, {min: view.dspark ? 2 : 1, max: view.draft_max || 16, step: 1});
+      const draft = document.createElement("input"); draft.type = "number"; draft.dataset.k = "draft-max"; Object.assign(draft, {min: view.dspark || view.dflash_embedded ? 2 : 1, max: view.draft_max || 16, step: 1});
       draft.placeholder = "기본값"; draft.value = own["draft-max"] ?? "";
       specSec.grid.append(row("추측 토큰 수", draft));
     }
@@ -2937,12 +2975,29 @@ function renderRunSettings(view) {
   if (!view.preset_settings?.distributed || view.preset_settings?.unified_modules) {
     const modSec = makeSection("보조 모듈 · 비전 · 전문가 랭크", true);
     for (const [kind,label] of [['mtp','MTP 모듈'],['mmproj','이미지 모듈'],['engram','Engram 모듈'],['rank','전문가 랭크']]) {
+      if(kind==='mmproj' && view.modules?.mmproj_supported===false)continue;
       if(!Array.isArray(view.modules?.[kind]))continue;
       const list=view.modules[kind],control=choice(kind+'-module',list.map(x=>x.id),own[kind+'-module']??view.modules['default_'+kind]??'none');
       control.prepend(new Option('없음','none'));for(const opt of control.options){const m=list.find(x=>x.id===opt.value);if(m)opt.textContent=m.label;}
+      if(kind==='mmproj' && view.modules.mmproj_registration_supported) {
+        for(const opt of control.options) {
+          const m=list.find(x=>x.id===opt.value);
+          if(m && m.compatibility!=='compatible') {
+            opt.disabled=true;
+            opt.textContent+=' · '+m.reason;
+          }
+        }
+      }
       control.value=own[kind+'-module']??view.modules['default_'+kind]??'none';modSec.grid.append(row(label,control));
     }
     if(view.modules?.mmproj_devices?.length)modSec.grid.append(row('이미지 인코딩',choice('mmproj-device',view.modules.mmproj_devices,own['mmproj-device']??view.modules.default_mmproj_device??'cuda')));
+    if(view.modules?.mmproj_registration_supported && view.modules.mmproj_devices?.includes("cpu")) {
+      modSec.grid.append(numberControl('mmproj-threads','이미지 CPU 스레드',1,256));
+      const device=modSec.grid.querySelector('[data-k="mmproj-device"]');
+      const threads=modSec.grid.querySelector('[data-k="mmproj-threads"]');
+      const sync=()=>{threads.disabled=device.value!=='cpu';};
+      device.addEventListener('change',sync); sync();
+    }
     if(view.modules?.mmproj_load_modes?.length){const c=choice('mmproj-load-mode',view.modules.mmproj_load_modes,own['mmproj-load-mode']??view.modules.default_mmproj_load_mode??'sequential');for(const o of c.options)o.textContent=o.value==='resident'?'이미지 인코더·본체 함께 적재':'이미지 처리·언로드 후 본체 적재';modSec.grid.append(row('이미지 적재 방식',c));}
     if (modSec.grid.children.length) parts.push(modSec.sec);
   } else if (view.modules) {
@@ -3049,6 +3104,11 @@ function renderRunSettings(view) {
       const ctxWasDirty = chatCtxDirty;
       let result = {reload: false, reload_pending: false, module_error: null};
       if (formDirty) {
+        if(!view.preset_settings?.distributed) {
+          for(const key of ['batch','threads','batch-auto','mmproj-threads'])
+            if(key in own && !(key in settings))settings[key]=null;
+          if(settings['mmproj-device']==='cuda')settings['mmproj-threads']=null;
+        }
         result = await runSettingsRequest({model:route,settings,defer_reload:true});
       }
       if(result.reload) {
@@ -3063,7 +3123,7 @@ function renderRunSettings(view) {
       }
       if (ctxWasDirty) {
         chatCtxDirty = false;
-        if (!result.reload && !route.startsWith("saved-preset/")) await applyChatContext();
+        if (!result.reload && !result.reload_pending && !route.startsWith("saved-preset/")) await applyChatContext();
       }
       formDirty = false;
       if(modelSelect.value!==route)return;
@@ -4197,6 +4257,55 @@ def chat_record_root(chat_id):
     return root if chat_id in index["chats"] else EXTERNAL_CHAT_OWNERS.get(chat_id)
 
 
+def import_illama_record(ident=None):
+    # Never open the source with ensure_store, save_chat or the writable external store.
+    root = Path(os.environ.get("ILLAMA_CHAT_DATA") or SCRIPT_DIR.parents[2] / "LLM" / "ollama_mobile_data").resolve()
+    if root == DATA_DIR.resolve():
+        raise ValueError("이미 현재 저장 폴더를 사용하고 있습니다.")
+    index = _normalize_index(_read_json(root / "chats_index.json"))["chats"]
+    if ident is None:
+        rows = [{"id": k, "title": v["title"], "updated_at": str(v["updated_at"])} for k, v in index.items()]
+        return {"chats": sorted(rows, key=lambda row: row["updated_at"], reverse=True)}
+    if not isinstance(ident, str) or ident not in index:
+        raise ValueError("원본 채팅을 찾지 못했습니다.")
+    source = (root / "chats" / Path(index[ident]["file"]).name).resolve()
+    if source.parent != root / "chats":
+        raise ValueError("잘못된 원본 경로입니다.")
+    chat = _read_json(source)
+    if not isinstance(chat, dict) or chat.get("id") != ident or not isinstance(chat.get("messages"), list):
+        raise ValueError("원본 채팅 형식이 올바르지 않습니다.")
+    new_id = uuid.uuid4().hex
+    chat["id"] = new_id
+    folder = Path(_safe_chat_filename(ident)).stem
+    dest = ATTACHMENTS_DIR / new_id
+    missing = 0
+    if any(path.resolve().is_relative_to(root) for path in (CHATS_DIR, CHAT_INDEX_PATH, dest)):
+        raise ValueError("원본과 가져오기 폴더가 겹칩니다.")
+    ensure_store()
+    dest.mkdir()
+    for msg in chat["messages"]:
+        for item in msg.get("attachments") or []:
+            att = sanitize_attachment(item)
+            if not att:
+                continue
+            name = att["stored_name"]
+            src = (root / "attachments" / folder / name).resolve()
+            if src.parent != root / "attachments" / folder or not src.is_file():
+                missing += 1
+                continue
+            if not (dest / name).exists():
+                with src.open("rb") as inp, (dest / name).open("xb") as out:
+                    shutil.copyfileobj(inp, out)
+    # The copy always belongs to Basalama even if a separate record folder is connected.
+    local = _read_index_unlocked()
+    filename = _safe_chat_filename(new_id)
+    with (CHATS_DIR / filename).open("x", encoding="utf-8") as out:
+        json.dump(chat, out, ensure_ascii=False)
+    local["chats"][new_id] = _chat_metadata(chat, filename)
+    _atomic_write_json(CHAT_INDEX_PATH, local)
+    return {"id": new_id, "missing": missing}
+
+
 def list_chats():
     with STORE_LOCK:
         index = ensure_store()
@@ -5008,7 +5117,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def record_storage_request(self):
-        if self.path != "/api/record-storage":
+        if self.path not in ("/api/record-storage", "/api/record-import"):
             return False
         hosts = {f"localhost:{self.server.server_port}", f"127.0.0.1:{self.server.server_port}"}
         origin = self.headers.get("Origin")
@@ -5019,6 +5128,11 @@ class Handler(BaseHTTPRequestHandler):
             return True
         try:
             with STORE_LOCK:
+                if self.path == "/api/record-import":
+                    if self.command != "POST" or not 0 < int(self.headers.get("Content-Length", 0)) <= 4096:
+                        raise ValueError("잘못된 가져오기 요청입니다.")
+                    json_response(self, import_illama_record(get_request_json(self).get("id")), private=True)
+                    return True
                 if self.command == "POST":
                     if not 0 < int(self.headers.get("Content-Length", 0)) <= 16000:
                         raise ValueError("요청 길이가 올바르지 않습니다.")
@@ -5037,7 +5151,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self):
-        if self.path == "/api/record-storage" and self.record_storage_request():
+        if self.record_storage_request():
             return
         parsed=urllib.parse.urlsplit(self.path)
         if parsed.path.startswith('/math-web/'):
@@ -5242,7 +5356,7 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError) as exc:
                 json_response(self, {"error": str(exc)}, 400, private=True)
             return
-        if self.path == "/api/record-storage" and self.record_storage_request():
+        if self.record_storage_request():
             return
         if self.local_runtime_request():
             return
@@ -5355,7 +5469,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path in ("/chat_input", "/chat_tps", "/chat_pause"):
             try:
-                if self.path == "/chat_input" and globals().get("UNIFIED_CONTROLLER") is not None:
+                if self.path == "/chat_input":
                     json_response(self, {"error": "이 Basalama 경로는 구형 안내문 삽입을 사용하지 않습니다."}, 501)
                     return
                 data = get_request_json(self)
@@ -5363,10 +5477,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not job or job.id != data.get('generation_id'):
                     raise GenerationConflict('이 생성은 종료되었습니다.')
                 if self.path in ("/chat_tps", "/chat_pause"):
-                    from unified_inference import controller, deepseek
-                    import live_input
+                    from unified_inference import controller
                     if self.path == "/chat_tps":
-                        control = {'limit':live_input.rate(data.get('limit'))}
+                        control = {'limit':data.get('limit')}
                     else:
                         if type(data.get('paused')) is not bool: raise GenerationConflict('paused must be boolean')
                         control = {'paused':data['paused']}
@@ -5375,7 +5488,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise GenerationConflict('조절할 수 있는 로컬 생성이 없습니다.')
                     with job.control_lock:
                         try:
-                            live_input.submit(controller(), deepseek(model), job.id, None, **control)
+                            controller().session.control_chat(job.id, **control)
                         except Exception as exc:
                             raise GenerationConflict(str(exc)) from exc
                         with job.condition:
@@ -5384,15 +5497,6 @@ class Handler(BaseHTTPRequestHandler):
                         job.publish({'type':'decode_control', **control})
                     json_response(self, control)
                     return
-                def deliver(model, ident, text, force_id=None):
-                    from unified_inference import controller, deepseek
-                    import live_input
-                    try:
-                        live_input.submit(controller(), deepseek(model), ident, text, force_id)
-                    except Exception as exc:
-                        raise GenerationConflict(str(exc)) from exc
-                state = job.send_input(data.get('id'), data.get('text'), deliver)
-                json_response(self, {'state':state})
             except (ValueError, RuntimeError, OSError) as exc:
                 json_response(self, {'error':str(exc)}, 409)
             return
@@ -5402,6 +5506,9 @@ class Handler(BaseHTTPRequestHandler):
                 data = get_request_json(self)
                 job = CHAT_GENERATIONS.cancel(str(data.get('chat_id') or ''), str(data.get('generation_id') or ''),
                                               str(data.get('request_id') or ''), exact_owner=exact_browser_owner(self))
+                native = globals().get("UNIFIED_CONTROLLER")
+                if job and job.active and job.decode_paused and native and hasattr(native.session, "cancel_chat"):
+                    native.session.cancel_chat(job.id)
                 json_response(self, {'generation': job.view() if job else {'state': 'cancel_requested', 'active': False}})
             except ValueError as exc:
                 json_response(self, {'error': str(exc)}, 404)

@@ -44,6 +44,11 @@ inline constexpr VramReserveDefault kInkling2Reserve = {
     "the card's spare the spill and the sessions are sized against, beside the plan's own graphs",
     "1 GiB on Gemma 4 and Inkling-2-Mini"};
 
+inline constexpr VramReserveDefault kMuseglimmerReserve = {
+    "museglimmer", 1024, 1024,
+    "the card's spare: the graphs and scratch allocated after the plan, and the vision encoder's load",
+    "1 GiB on Muse Glimmer"};
+
 inline constexpr VramReserveDefault kGlm5nextReserve = {
     "glm5next", 0, 0,
     "nothing beyond the floor: the pass's footprint and its scratch are counted by the model's own floor", ""};
@@ -59,7 +64,7 @@ inline constexpr VramReserveDefault kQwen35Reserve = {
 
 /// Every entry, in the order the docs row lists them.
 inline constexpr const VramReserveDefault* kVramReserveDefaults[] = {
-    &kQwen4expReserve, &kGemma4Reserve, &kInkling2Reserve, &kHy4flashReserve,
+    &kQwen4expReserve, &kGemma4Reserve, &kInkling2Reserve, &kMuseglimmerReserve, &kHy4flashReserve,
     &kGlm5nextReserve, &kDeepseek41Reserve, &kErnie55Reserve, &kQwen35Reserve};
 
 }  // namespace basalt::models

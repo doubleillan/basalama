@@ -452,8 +452,9 @@ int Runtime::init_protocol() {
             // Announce before queueing so a control sent behind CGEN remains
             // attached even if the request thread has not entered parse yet.
             const bool continuation = l.rfind("CCONT ", 0) == 0;
-            if (continuation || l.rfind("CGEN ", 0) == 0) {
-                const auto req = live_line(std::string_view(l).substr(continuation ? 6 : 5));
+            const bool controlled_image = l.rfind("CGENI ", 0) == 0;
+            if (continuation || controlled_image || l.rfind("CGEN ", 0) == 0) {
+                const auto req = live_line(std::string_view(l).substr(continuation || controlled_image ? 6 : 5));
                 if (!req || !live_control.announce(req->id)) l = "ERR_LIVE invalid or stale generation id";
             }
             if (l == "TRACE") {   // a flight-recorder dump on request: the recorder's ticket is taken here (its

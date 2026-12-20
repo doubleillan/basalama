@@ -37,6 +37,9 @@ Flow Request::parse() {
     req_penalty_freq = 0.0f;
     req_penalty_present = 0.0f;
     req_penalty_last_n = 0;
+    req_sp.dry_multiplier = 0.0f;
+    req_sp.dry_base = 1.75f;
+    req_sp.dry_allowed_length = 2;
     // the horde/koboldcpp filters (tfs/typical/top_a/xtc) and the temperature stage (dynatemp + smoothing):
     // every one off by default; dynatemp is off while dyna_low == dyna_high
     req_tfs = 0.0f;
@@ -108,6 +111,10 @@ Flow Request::parse() {
             else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
             else if (key == "min_p") req_min_p = fv;
             else if (key == "penalty_last_n") req_penalty_last_n = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "dry_multiplier") req_sp.dry_multiplier = fv;
+            else if (key == "dry_base") req_sp.dry_base = fv;
+            else if (key == "dry_allowed_length") req_sp.dry_allowed_length =
+                fv >= 0 && fv <= 64 && fv == (int) fv ? (int) fv : -1;
             else if (key == "penalty_repeat") req_penalty_repeat = fv;
             else if (key == "penalty_freq") req_penalty_freq = fv;
             else if (key == "penalty_present") req_penalty_present = fv;
@@ -143,6 +150,11 @@ Flow Request::parse() {
     else if (!(req_min_p >= 0.0f && req_min_p <= 1.0f)) bad = "min_p: 0 <= min_p <= 1";
     else if (req_penalty_last_n < 0 || req_penalty_last_n > runtime_.kPenaltyWindowCap)
         bad = "penalty_last_n: 0 to the engine's penalty window (4096)";
+    else if (!(req_sp.dry_multiplier >= 0 && req_sp.dry_multiplier <= 5 &&
+               req_sp.dry_base >= 1 && req_sp.dry_base <= 5 && req_sp.dry_allowed_length >= 0))
+        bad = "invalid DRY parameters";
+    else if (req_sp.dry_multiplier > 0 && !req_penalty_last_n)
+        bad = "DRY needs a positive penalty_last_n";
     else if (!std::isfinite(req_penalty_repeat) || req_penalty_repeat <= 0.0f) bad = "penalty_repeat: a number > 0";
     else if (!std::isfinite(req_penalty_freq) || !std::isfinite(req_penalty_present))
         bad = "penalty_freq, penalty_present: numbers";

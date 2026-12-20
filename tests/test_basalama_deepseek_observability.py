@@ -26,7 +26,9 @@ class ManagerExpertActivityTests(TestCase):
         self.session.expert_activity.return_value = self.snap
         self.session.status.return_value = {}
         self.split = Mock(settings=SimpleNamespace(model="DeepSeek 1214"))
-        self.controller = Mock(session=self.session)
+        self.controller = Mock(session=self.session, native_worker=None)
+        self.controller.cluster.list_nodes.return_value = []
+        self.controller.cluster.node_expert_report.return_value = None
         chat = SimpleNamespace(Handler=object, json_response=self.respond)
         self.handler = make_unified_handler(chat, self.controller, self.split)
         self.token = self.invoke("state", "GET")[0]["native_split"]["token"]
@@ -52,7 +54,7 @@ class ManagerExpertActivityTests(TestCase):
         self.assertTrue(h._handle_manager())
         return h.result
 
-    def test_sample_is_local_even_when_all_is_requested(self):
+    def test_all_scope_is_local_with_no_remote_samples(self):
         data, status = self.invoke("residency/expert-activity", pc="all")
         self.assertEqual(status, 200)
         self.assertEqual(data["scope"], "local")

@@ -100,16 +100,18 @@ class NativeRequestMetricsTests(TestCase):
             h.send_response.assert_not_called()
         self.assertEqual(self.stdin.getvalue(), "")
 
-    def test_qwen_off_uses_actual_prompt_and_gemma_off_is_rejected(self):
+    def test_qwen_and_gemma_off_use_actual_prompts(self):
         self.offer()
         h = self.call(enable_thinking=False)
         self.assertEqual(len(h._send_json.call_args.args), 1)
         self.assertTrue(self.session._tokenizer.encode.call_args.args[0].endswith("<think>\n\n</think>\n\n"))
         self.assertIs(local_thinking_wire({"reasoning_effort": "default"}), None)
         self.session.state.arch = "gemma4"
+        self.offer()
         h = self.call(enable_thinking=False)
-        self.assertEqual(h._send_json.call_args.args[1], 400)
-        self.assertEqual(len(self.stdin.getvalue().splitlines()), 1)
+        self.assertEqual(len(h._send_json.call_args.args), 1)
+        self.assertTrue(self.session._tokenizer.encode.call_args.args[0].endswith("<|channel>thought\n<channel|>"))
+        self.assertEqual(len(self.stdin.getvalue().splitlines()), 2)
 
     def test_external_provider_numeric_when_explicitly_declared_not_inferred(self):
         provider = ProviderManager("unused.json")
@@ -128,7 +130,7 @@ class NativeRequestMetricsTests(TestCase):
         registry = unified.UnifiedThinkingRegistry(local, Mock(), Mock())
         app = SimpleNamespace(catalog=SimpleNamespace(get=models.get))
         with patch.object(unified, "controller", return_value=app):
-            for model, expected in (("qwen", ["default", "on", "off"]), ("gemma", ["default"]), ("unknown", ["default"])):
+            for model, expected in (("qwen", ["default", "on", "off"]), ("gemma", ["default", "on", "off"]), ("unknown", ["default"])):
                 info = registry._discover("illama/" + model)
                 self.assertEqual([c["id"] for c in info["choices"]], expected)
                 self.assertNotIn("numeric_range", info)

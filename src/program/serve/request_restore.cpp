@@ -446,6 +446,8 @@ Flow Request::restore() {
     if (restore_t0.time_since_epoch().count() == 0) restore_t0 = Clock::now();
     if (incoming) {
         if (const Flow flow = restore_image(); flow != Flow::proceed) return flow;
+        if (incoming && !incoming->cache_name.empty())
+            std::printf("NCACHE_HIT %s %lld\n", incoming->cache_name.c_str(), (long long) in_tokens);
     }
     if (incoming && incoming_lent) {
         // another conversation that shares this prompt's start: the request takes copies of the checkpoints up to

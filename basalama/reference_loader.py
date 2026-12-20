@@ -999,6 +999,15 @@ def open_model_reference(
         with open_qwen4exp_reference(model_info["path"], engram_path, cache_dir, draft_path=draft_path,
                                      rear_stage_cut=rear_stage_cut, **draft_options) as ref:
             yield ref
+    elif arch == "museglimmer":
+        if model_info.get("format") != "basalt-pack" or engram_path or model_info.get("mmproj_path"):
+            raise ValueError("Muse Glimmer requires a full native pack without external modules.")
+        from .deepseek_pack import open_native_pack
+        path = Path(model_info["path"]).resolve(strict=True)
+        _, info = open_native_pack(path)
+        if info["arch"] != arch:
+            raise ValueError("Expected a Muse Glimmer pack.")
+        yield ReferenceSession(path, path, path, 0, 0, 0, "native-muse", dflash2_mounted=info["dflash_embedded"])
     elif arch == "deepseek41":
         if model_info.get("format") != "basalt-pack":
             raise ValueError("DeepSeek 단독 실행에는 전체 .basalt 팩이 필요합니다. GGUF 레이어 조각은 분산 실행 전용입니다.")

@@ -319,7 +319,8 @@ public:
         return true;
     }
 
-    bool step_stage(int64_t pos, int32_t token, std::span<float> handoff, int32_t& picked, std::string& err) override {
+    bool step_stage(int64_t pos, int32_t token, std::span<float> handoff, int32_t& picked,
+                    const model::DecodeRequest& request, std::string& err) override {
         const auto& layout = m_.stage_layout();
         picked = -1;
         if (!layout.split() || stage_poisoned_ || pos != stage_next_ || pos >= m_.context() ||
@@ -343,7 +344,7 @@ public:
                 core::window_sync::host_sync(stream_) != cudaSuccess)
                 return poison("reading the front's residual failed");
         } else {
-            const int32_t* p = draw(model::DecodeRequest{}, 0, 1, err, stream_);
+            const int32_t* p = draw(request, 0, 1, err, stream_);
             if (!p || core::window_sync::host_sync(stream_) != cudaSuccess || p[0] < 0 || p[0] >= g_.n_vocab)
                 return poison("the rear's token pick failed");
             picked = p[0];
@@ -1254,6 +1255,11 @@ private:
         if (!r.sampling) sp.temperature = 0.f;
         sp.counter += (uint64_t) t0;
         sp.logit_bias = bias_on_ ? d_bias_ : nullptr;
+        if (!sp.greedy && sp.temperature > 0.0f && bk::sampler_list_len(sp.top_k, g_.n_vocab) > bk::kSamplerNarrowMax &&
+            !bk::sampler_wide_reserve(g_.n_vocab, st)) {
+            err = "out of device memory for the sampler";
+            return nullptr;
+        }
         history_len_ = r.history != nullptr ? r.history_len : 0;
         if (history_len_ > 0) {
             const size_t n = (size_t) kRows * history_len_;
@@ -1267,7 +1273,11 @@ private:
                 }
                 d_hist_len_ = n;
             }
-            cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
+            if (cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_,
+                                (size_t) rows * history_len_ * sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                err = "uploading the sampling history failed";
+                return nullptr;
+            }
         }
         sampling_ = sp;
         bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);

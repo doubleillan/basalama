@@ -10,9 +10,11 @@ import re
 QWEN_PROMPT_ARCHES = frozenset(("qwen4exp", "qwen35", "qwen35moe"))
 GEMMA4_ARCH = "gemma4"
 DEEPSEEK_ARCH = "deepseek41"
+MUSEGLIMMER_ARCH = "museglimmer"
 PROMPT_TOGGLE_ARCHES = QWEN_PROMPT_ARCHES | {GEMMA4_ARCH, DEEPSEEK_ARCH}
 DEEPSEEK_EFFORTS = {"low": 50, "medium": 75, "high": 75, "xhigh": 100, "max": 100}
 DEEPSEEK_EFFORT_RANGE = {"min": 1, "max": 100, "initial": 75}
+MUSEGLIMMER_EFFORTS = ("low", "medium", "high", "xhigh")
 FLASH_EFFORTS = ("low", "medium", "xhigh")
 _FLASH_ALIASES = {"high": "xhigh", "max": "xhigh"}
 _HELP = "이 Basalama 실행 경로는 수치·단계 사고 강도와 사고 토큰 예산을 지원하지 않습니다."
@@ -64,7 +66,9 @@ def local_thinking_wire(body: dict, *, arch: str | None = None,
             name = value.strip().lower()
             if name in ("default", "auto"):
                 continue
-            if name in ("off", "none", "disabled"):
+            if arch == MUSEGLIMMER_ARCH and name in ("none", "minimal"):
+                efforts.add("low")
+            elif name in ("off", "none", "disabled"):
                 choices.add(False)
             elif name in ("on", "enabled"):
                 choices.add(True)
@@ -72,6 +76,8 @@ def local_thinking_wire(body: dict, *, arch: str | None = None,
                 efforts.add(_FLASH_ALIASES.get(name, name))
             elif arch == DEEPSEEK_ARCH and name in DEEPSEEK_EFFORTS:
                 efforts.add(DEEPSEEK_EFFORTS[name])
+            elif arch == MUSEGLIMMER_ARCH and (name in MUSEGLIMMER_EFFORTS or name == "max"):
+                efforts.add("xhigh" if name == "max" else name)
             elif arch == DEEPSEEK_ARCH and re.fullmatch(r"0*(?:[1-9][0-9]?|100)", name):
                 # Avoid int() on unbounded client strings.
                 efforts.add(int(name.lstrip("0")))

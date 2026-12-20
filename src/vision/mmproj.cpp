@@ -202,14 +202,17 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
     hp_.ffn = int_param("clip.vision.feed_forward_length", 0);
     hp_.layers = int_param("clip.vision.block_count", 0);
     hp_.heads = int_param("clip.vision.attention.head_count", 0);
+    // Earlier standalone pooled projectors omitted both fields. Their processor
+    // uses 3x3 pooling and a RoPE base of 100. Explicit file values win.
+    const bool pooled = proj_type == "gemma4v";
     hp_.merge = int_param("clip.vision.spatial_merge_size",
-                          kv.count("clip.vision.projector.scale_factor") ? int_param("clip.vision.projector.scale_factor", 2, false) : 2,
+                          kv.count("clip.vision.projector.scale_factor") ? int_param("clip.vision.projector.scale_factor", 2, false) : (pooled ? 3 : 2),
                           false);
     hp_.min_pixels = int_param("clip.vision.image_min_pixels", 0, false);
     projector_ = projector;
     hp_.proj = int_param("clip.vision.projection_dim", 0);
     hp_.eps = (float) num("clip.vision.attention.layer_norm_epsilon", 1e-6, false);
-    hp_.rope_theta = (float) num("clip.vision.rope.freq_base", 0, false);
+    hp_.rope_theta = (float) num("clip.vision.rope.freq_base", pooled ? 100 : 0, false);
     if (!err.empty()) {
         release();
         return false;

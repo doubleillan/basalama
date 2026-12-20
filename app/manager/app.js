@@ -85,6 +85,9 @@ async function nativeSplitRequest(mode,body){
   if(result.rear_ready!==true||(mode==='generate'&&result.executed_layers!==true))throw Error('실제 분산 실행 응답을 확인하지 못했습니다.');
   const range=`앞단 ${result.front[0]}–${result.front[1]-1} · 후단 ${result.rear[0]}–${result.rear[1]-1}`;
   status.textContent=mode==='check'?`후단 준비 확인 · ${range}`:`실제 분산 생성 완료 · ${range} · 출력 ${result.output_tokens} 토큰 (${result.elapsed_s}초)`;
+  if(result.capabilities?.decode==='sampled'){
+   status.textContent+=mode==='generate'?' · Greedy 진단':' · 샘플링 지원';
+  }
   if(result.capabilities?.decode==='greedy'){
    status.textContent+=' · Greedy';
    const unavailable=[['live_pause','엔진 일시정지'],['exact_resume','같은 상태 이어가기'],
@@ -237,16 +240,16 @@ function renderMonitor(pcs,forceResidency=false,pcExec=null,fromNodes=false){
     if(!(m.gpus||[]).length)box.append(el('small','','GPU 정보 없음 (nvidia-smi)'));
    }
    // Per-PC execution settings (merged from chat UI)
-   if(state?.capabilities?.pc_exec_settings!==false){
+   if(!pc.id&&state?.capabilities?.pc_exec_settings&&lastPcExec?.supported){
    const execDet=el('details','pc-exec-details');
    execDet.open=pcExecOpenSet.has(pcKey);
    execDet.addEventListener('toggle',()=>{if(execDet.open)pcExecOpenSet.add(pcKey);else pcExecOpenSet.delete(pcKey);});
-   const sum=el('summary','pc-exec-summary','PC 실행 설정');
+   const sum=el('summary','pc-exec-summary','이 PC에서 '+lastPcExec.model+' 실행 설정');
    execDet.append(sum);
    const grid=el('div','pc-exec-grid');
    const curVals=pcSettingsMap[pcKey]||{};
    const inputs=new Map();
-   for(const [k,label,min,max,step] of PC_EXEC_FIELDS){
+   for(const [k,label,min,max,step] of PC_EXEC_FIELDS.filter(([key])=>lastPcExec.fields.includes(key))){
     const lbl=el('label','pc-exec-field');
     lbl.append(el('span','',label));
     const inp=document.createElement('input');
@@ -264,7 +267,7 @@ function renderMonitor(pcs,forceResidency=false,pcExec=null,fromNodes=false){
     for(const [k,inp] of inputs.entries())if(inp.value.trim()!=='')values[k]=Number(inp.value);
     saveBtn.disabled=true;
     try{
-     const r=await api('/api/pc-exec-settings',{pc:pcKey,values});
+     const r=await api('/api/pc-exec-settings',{pc:pcKey,model:lastPcExec.model,values});
      lastPcExec=lastPcExec||{};
      lastPcExec.pc_settings=lastPcExec.pc_settings||{};
      if(r.values&&Object.keys(r.values).length)lastPcExec.pc_settings[pcKey]=r.values;
@@ -343,7 +346,12 @@ function parseGpuIndex(device){
  if(/^Metal$/i.test(s))return 0;
  return -1;
 }
+function placementDevice(device){
+ const name=String(device||'');
+ return /^[0-9a-f]+:[0-9a-f]+:[0-9a-f]+\.[0-7]$/i.test(name)?name:parseGpuIndex(device);
+}
 function gpuBucketLabel(idx,pc){
+ if(typeof idx==='string')return 'GPU '+idx;
  if(idx<0)return 'CPU / 공통';
  const g=pc?.memory?.gpus?.[idx];
  const name=shortGpuName(g?.name);
@@ -564,14 +572,15 @@ function placementGroupKey(row){
 }
 function expertLayerData(parts){
  const ids=key=>[...new Set(parts.flatMap(x=>x[key]||[]))].sort((a,b)=>a-b);
- const gpuIds=ids('gpu_experts'),ramIds=ids('ram_experts'),fileIds=ids('file_experts');
- const total=new Set([...gpuIds,...ramIds,...fileIds]).size;
+ const gpuIds=ids('gpu_experts'),peerIds=ids('peer_experts'),ramIds=ids('ram_experts'),fileIds=ids('file_experts');
+ const total=new Set([...gpuIds,...peerIds,...ramIds,...fileIds]).size;
  const bytes=placementSum(parts,'gpu_bytes').total+placementSum(parts,'ram').total+placementSum(parts,'file_bytes').total;
- return {gpuIds,ramIds,fileIds,perExpertBytes:total?bytes/total:0,
+ return {gpuIds,peerIds,ramIds,fileIds,perExpertBytes:total?bytes/total:0,
   recentFreq:parts.find(x=>Array.isArray(x.recent_freq))?.recent_freq||[]};
 }
 function expertTier(data,id){
  if(data.gpuIds.includes(id))return 'gpu';
+ if(data.peerIds.includes(id))return 'peer';
  if(data.ramIds.includes(id))return 'ram';
  if(data.fileIds.includes(id))return 'file';
  return null;
@@ -621,7 +630,7 @@ function openExpertModal(ctx){
   sampleStatus.hidden=!text;
  }
 
- if(!original&&targetCtx){
+ if(!original&&targetCtx&&!targetCtx.readOnly){
   const limitsRow=el('div','expert-policy-row');
   limitsRow.append(el('span','hint','레이어 슬롯 상한'));
   const inputs={};
@@ -654,7 +663,7 @@ function openExpertModal(ctx){
      autoDefaults={gpu:Number(result.defaults.gpu??autoDefaults.gpu),ram:Number(result.defaults.ram??autoDefaults.ram),file:Number(result.defaults.file??autoDefaults.file)};
      syncDefaultHint();
     }
-    if(!result.supported){
+    if(!result.supported||result.writable===false){
      for(const [tier,input] of Object.entries(inputs))input.value=String(autoDefaults[tier]);
      showLimitStatus('이 엔진의 레이어 슬롯 상한은 업데이트 후 사용할 수 있습니다.');return;
     }
@@ -744,7 +753,7 @@ function openExpertModal(ctx){
   const procs=pc.residency.processes||[];
   const proc=procs.find(p=>p.pid===targetCtx.pid);
   const parts=(proc?.placement?.rows||[]).filter(row=>row.layer===layer&&
-   parseGpuIndex(row.device)===gIdx&&placementGroupKey(row)===groupKey);
+   placementDevice(row.device)===gIdx&&placementGroupKey(row)===groupKey);
   if(!parts.some(row=>['gpu_experts','ram_experts','file_experts'].some(key=>Array.isArray(row[key])))){
    showSampleStatus('이 엔진의 레이어 배치 보고 대기 중…');
    return;
@@ -786,7 +795,7 @@ function openExpertModal(ctx){
   if(sig===placementSig)return;
   placementSig=sig;
   tierById.clear();
-  for(const [tier,ids] of [['file',data.fileIds],['ram',data.ramIds],['gpu',data.gpuIds]]){
+  for(const [tier,ids] of [['file',data.fileIds],['ram',data.ramIds],['peer',data.peerIds],['gpu',data.gpuIds]]){
    for(const id of ids)tierById.set(id,tier);
   }
   for(const id of selSet)if(!tierById.has(id))selSet.delete(id);
@@ -807,7 +816,7 @@ function openExpertModal(ctx){
   syncSelectionUi();
  }
  function orderedIds(){
-  const tierRank={gpu:0,ram:1,file:2};
+  const tierRank={gpu:0,peer:1,ram:2,file:3};
   let rankPos=null;
   if(residencyModalSort==='rank'){
    const order=rankOrder||[];
@@ -845,7 +854,7 @@ function openExpertModal(ctx){
    const chip=el('button',`exp-chip ${tier}${selSet.has(id)?' selected':''}`,lbl);
    chip.type='button';
    chip.dataset.idx=String(idx);
-   chip.title=`전문가 ${lbl} (#${id})${freq?` · 최근 ${freq}회 호출`:''} · 현재: ${tier==='gpu'?'VRAM':tier==='ram'?'RAM':'SSD/파일'}`;
+   chip.title=`전문가 ${lbl} (#${id})${freq?` · 최근 ${freq}회 호출`:''} · 현재: ${tier==='gpu'?'VRAM':tier==='peer'?'Peer GPU':tier==='ram'?'RAM':'SSD/파일'}`;
    chip.addEventListener('mousedown',e=>{
     if(e.button!==0)return;
     e.preventDefault();
@@ -898,7 +907,7 @@ function openExpertModal(ctx){
  const footer=el('div','expert-dialog-footer');
  footer.append(sortBar);
  body.append(footer);
- if(!original&&targetCtx){
+ if(!original&&targetCtx&&!targetCtx.readOnly){
   const moveStatus=el('p','hint');
   moveStatus.setAttribute('role','status');
   moveStatus.hidden=true;
@@ -1160,11 +1169,15 @@ function placementTable(rows,original=false,procKey='',recon=null,targetCtx=null
   // Group this item's rows by GPU index: GPU 0 (RTX 5090), GPU 1 (RX 9070 XT), or CPU / 공통 (-1)
   const gpuBuckets=new Map();
   for(const row of items){
-   const gIdx=parseGpuIndex(row.device);
+   const gIdx=placementDevice(row.device);
    if(!gpuBuckets.has(gIdx))gpuBuckets.set(gIdx,[]);
    gpuBuckets.get(gIdx).push(row);
   }
-  const sortedGpuKeys=[...gpuBuckets.keys()].sort((a,b)=>(a<0?9999:a)-(b<0?9999:b));
+  const sortedGpuKeys=[...gpuBuckets.keys()].sort((a,b)=>{
+   if(a===-1)return 1;
+   if(b===-1)return -1;
+   return String(a).localeCompare(String(b),undefined,{numeric:true});
+  });
   const totalLayers=new Set(items.filter(r=>r.layer>=0).map(r=>r.layer)).size;
   const expandable=totalLayers>1||sortedGpuKeys.length>1;
   const foldKey=`${procKey}:${original?'orig':'live'}:layers:${groupKey}`;
@@ -1187,12 +1200,15 @@ function placementTable(rows,original=false,procKey='',recon=null,targetCtx=null
   const titleLine=el('div','placement-item-title');
   if(expandable)titleLine.append(el('span','item-caret',isOpen?'▾':'▸'));
   titleLine.append(el('strong','',placementTitle(items)));
+  if(sortedGpuKeys.length===1&&typeof sortedGpuKeys[0]==='string'){
+   titleLine.append(el('span','hint',gpuBucketLabel(sortedGpuKeys[0],pc)));
+  }
   if(!original&&items[0].kind==='kv'){
    const format=el('span','kv-inline-format',`(${kvStorageLabel(items[0])})`);
    format.title='엔진이 보고한 형식을 우선하며, 없으면 실제 실행 명령에서 확인한 형식을 표시합니다.';
    titleLine.append(format);
   }
-  if(!original&&targetCtx){
+  if(!original&&targetCtx&&!targetCtx.readOnly){
    const comp=componentKindForRow(items[0]);
    if(comp)titleLine.append(componentMoveControls(comp,comp==='non_expert'?-1:null,items,targetCtx));
    else if(items[0].kind==='layers'&&items[0].part==='experts'){
@@ -1253,24 +1269,25 @@ function placementTable(rows,original=false,procKey='',recon=null,targetCtx=null
       headLine.append(el('span','layer-name',`레이어 ${layer}`));
       if(hasExperts){
        const data=expertLayerData(parts);
-       const {gpuIds,ramIds,fileIds}=data;
-       if(!original&&targetCtx){
+       const {gpuIds,peerIds,ramIds,fileIds}=data;
+       if(!original&&targetCtx&&!targetCtx.readOnly){
         const layerSlider=expertLayerSliderControl(layer,data,targetCtx);
         if(layerSlider)headLine.append(layerSlider);
        }
        const summaryPills=el('span','layer-exp-summary');
        if(gpuIds.length)summaryPills.append(el('span','expert-pill gpu',`VRAM ${gpuIds.length}`));
+       if(peerIds.length)summaryPills.append(el('span','expert-pill peer',`Peer GPU ${peerIds.length}`));
        if(ramIds.length)summaryPills.append(el('span','expert-pill ram',`RAM ${ramIds.length}`));
        if(fileIds.length)summaryPills.append(el('span','expert-pill file',`파일 ${fileIds.length}`));
        headLine.append(summaryPills);
-       line.title='클릭하여 이 레이어의 전문가 목록 및 저장 위치 변경 팝업 열기';
+       line.title='레이어별 전문가 배치 보기';
        line.onclick=()=>{
         openExpertModal({
          pcName:pc?(pc.name+(pc.id?'':' (이 PC)')):'',
          gpuLabel:gLabel,layer,targetCtx,original,layerKey,groupKey,gIdx,pcStats,data,sampledAt:targetCtx?.sampledAt
         });
        };
-      }else if(!original&&targetCtx&&componentKindForRow(parts[0])==='non_expert'){
+      }else if(!original&&targetCtx&&!targetCtx.readOnly&&componentKindForRow(parts[0])==='non_expert'){
        headLine.append(componentMoveControls('non_expert',layer,parts,targetCtx));
       }
       if(!hasExperts){
@@ -1317,7 +1334,7 @@ function renderPlacement(group,p,procKey='',pcKey='',pc=null,pcStats=null){
  const value=p.placement;if(!value)return false;
  const allRows=placementKvRows(value.rows||[],p.components);
  const rows=allRows.filter(placementSelected),files=(value.backing_files||[]).filter(placementSelected);
- if(rows.length)group.append(placementTable(rows,false,procKey,value.reconciliation||null,{pc:pcKey,pid:p.pid,sampledAt:value.sampled_at},pc,pcStats));
+ if(rows.length)group.append(placementTable(rows,false,procKey,value.reconciliation||null,{pc:pcKey,pid:p.pid,sampledAt:value.sampled_at,readOnly:value.read_only===true},pc,pcStats));
  else group.append(el('p','hint','현재 엔진의 레이어별 배치 보고 대기'));
  if(files.length){const original=el('details','placement-original');bindFoldState(original,`${procKey}:original`);original.append(el('summary','',`SSD에 보존된 원본 파일 · ${files.length}개`));original.append(placementTable(files,true,procKey,null,{pc:pcKey,pid:p.pid},pc,pcStats));group.append(original);}
  return true;
@@ -1715,9 +1732,9 @@ async function pollExpertActivity(force=false){
   }else{
    const pcs=residencyPcs||[];
    // A placement snapshot may supplement this PC only, never a false all-PC tally.
-   const target=pcs.find(p=>(p.id||'local')==='local');
+   const target=pcs.find(p=>(p.id||'local')===requested);
    const fb=expertLiveFallbackLayers(target);
-   ingestExpertActivity({live:false,scope:'local',source:fb.isDense?'dense':res?.source||'fallback',layers:fb.layers});
+   ingestExpertActivity({live:false,scope:requested,source:fb.isDense?'dense':res?.source||'fallback',layers:fb.layers});
   }
  }catch(_e){
   // Keep last frame cleanly without interrupting the user.
@@ -1737,11 +1754,14 @@ function ingestExpertActivity(payload){
   expertLive.lookupsPerSec=0;
   expertLive.prevFreq.clear();
   expertLive.heat.clear();
+  expertLive.rankOrders.clear();
+  expertLive.rankLoadedPc=null;
   expertLive.hoveredCell=null;
   if(expertLive.tooltip)expertLive.tooltip.hidden=true;
  }
  const dt=expertLive.lastSampleMs>0?Math.max(0.1,(now-expertLive.lastSampleMs)/1000):0;
  Object.assign(expertLive,{isLive:live,source,scope,sessionId,model,lastSampleMs:now});
+ if(live&&expertLive.sortMode==='rank'&&!expertLive.rankLoadedPc)ensureExpertLiveRanks();
  const layers=Array.isArray(payload.layers)?payload.layers:[];
  expertLive.layers=layers;
 
@@ -1799,11 +1819,13 @@ function orderedLayerExperts(l,modeOverride){
 
 async function ensureExpertLiveRanks(force=false){
  const pcKey=expertLive.pcId||'local';
+ const model=expertLive.model;
  if(!force&&expertLive.rankLoadedPc===pcKey&&expertLive.rankOrders.size>0)return;
  if(expertLive.rankLoading)return;
  expertLive.rankLoading=true;
  try{
-  const res=await api('/api/residency/rank-order',{pc:pcKey,layer:-1});
+  const res=await api('/api/residency/rank-order',{pc:pcKey,model,layer:-1});
+  if(pcKey!==(expertLive.pcId||'local')||model!==expertLive.model)return;
   const orders=res?.orders||{};
   const next=new Map();
   for(const [k,arr] of Object.entries(orders)){
@@ -1837,6 +1859,7 @@ async function ensureExpertLiveRanks(force=false){
   }
  }finally{
   expertLive.rankLoading=false;
+  if(expertLive.sortMode==='rank'&&(pcKey!==(expertLive.pcId||'local')||model!==expertLive.model))ensureExpertLiveRanks();
  }
 }
 
@@ -2794,7 +2817,7 @@ if($('save-placement-form'))$('save-placement-form').onsubmit=async e=>{
  try{
   const r=await api('/api/residency/save-preset',{name});
   dlg.close();
-  notice('현재 모델 설정을 '+r.preset.name+' 프리셋에 저장했습니다.');
+  notice(r.preset.name+' 프리셋을 저장했습니다.'+(r.rank?' 현재 전문가 배치를 재적재 순위에 반영했습니다.':''));
   await loadProfile().catch(()=>{});
  }catch(err){notice(err.message,true);}finally{btn.disabled=false;}
 };

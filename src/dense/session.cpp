@@ -290,7 +290,8 @@ public:
         auto reset = [&] {
             return settle(0).ok() && cudaStreamSynchronize(st_.stream) == cudaSuccess;
         };
-        auto step = [&](int64_t pos, int32_t tok, unsigned char* row, int32_t& picked) {
+        auto step = [&](int64_t pos, int32_t tok, unsigned char* row, int32_t& picked,
+                        const model::DecodeRequest& request) {
             const int32_t p = (int32_t)pos, xyz[] = {p, p, p};
             std::string err;
             if (!settle(pos).ok()) return false;
@@ -299,7 +300,13 @@ public:
             if (!m_.lb) {
                 if (cudaMemcpyAsync(row, m_.ws.x, bytes, cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess) return false;
             } else {
-                sampling_.greedy = true;
+                if (request.sampling) {
+                    if (!prepare_draw(request, err)) return false;
+                } else {
+                    sampling_ = {};
+                    sampling_.greedy = true;
+                    history_len_ = 0;
+                }
                 draw(1);
                 if (cudaMemcpyAsync(h_picks_, st_.picks, sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess) return false;
             }

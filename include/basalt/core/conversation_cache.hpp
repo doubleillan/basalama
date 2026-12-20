@@ -16,6 +16,7 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <string>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -378,6 +379,8 @@ inline bool conversation_checkpoints_merge(ConversationCheckpointSplit&& split, 
 }
 
 struct SavedConversation {
+    // A local control-plane label. Never used as evidence that tokens or model state match.
+    std::string cache_name;
     // Runtime compatibility only; NOT a model/weights identity or disk schema.
     std::array<int64_t, 18> geometry{};
     // The session's layer carve the image was captured from ([0, n_layers) on one GPU); restore requires the same.
@@ -467,6 +470,27 @@ public:
     ConversationCache(size_t budget, size_t slots, bool value_eviction = false)
         : budget_(budget), slots_(slots), value_eviction_(value_eviction) {}
     bool enabled() const { return budget_ != 0 && slots_ != 0; }
+    // The private solo API opts in on the first named park. Preserve a configured host ceiling.
+    void enable_named(size_t budget) {
+        if (!budget_) budget_ = budget;
+    }
+    const auto& parked() const { return entries_; }
+    bool name_exact(const std::string& name, const std::vector<int32_t>& ids,
+                    const std::vector<ConversationImageKey>& imgs, bool cvec, size_t limit) {
+        for (size_t i = entries_.size(); i-- > 0;) {
+            auto& e = entries_[i];
+            if (e.from_slot || e.cvec != cvec || e.live.ids != ids || e.live.imgs != imgs || e.bytes() > limit) continue;
+            e.cache_name = name;
+            for (size_t j = entries_.size(); j-- > 0;)
+                if (j != i && entries_[j].cache_name == name) (void) take(j);
+            return true;
+        }
+        return false;
+    }
+    void drop_named(const std::string& name) {
+        for (size_t i = entries_.size(); i-- > 0;)
+            if (entries_[i].cache_name == name) (void) take(i);
+    }
     size_t bytes() const { return bytes_ + reuse_.bytes(); }
     std::shared_ptr<std::atomic<size_t>> prefault_counter() {
         if (!prefault_reserved_) prefault_reserved_ = std::make_shared<std::atomic<size_t>>(0);

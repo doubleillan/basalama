@@ -555,7 +555,9 @@ int sessions(Context& context) {
             return mtp_head.finish(e);
         });
     }
-    if (!multi_gpu) {   // a layer split's head is on its last stage
+    const bool owns_last_layer =
+        !context.expert_layers.restricted() || context.expert_layers.contains(g.n_layers - 1, g.n_layers);
+    if (!multi_gpu && owns_last_layer) {   // a layer split's head is on its last stage; network stages load it only if owning the last layer
         const auto head_t0 = std::chrono::steady_clock::now();
         if (!native_head.load(o.native_shards, *context.model_file, g.n_embd, n_vocab, *context.reads, err)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());

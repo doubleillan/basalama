@@ -158,10 +158,12 @@ public:
         note_free_vram();
         start_guard();
         // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches
-        if (o.vision_in_engine && sessions_[0]->reads_patches()) std::printf("%s\n", basalt::vision::video_line().c_str());
+        if (o.vision_in_engine && (sessions_[0]->reads_patches() || sessions_[0]->reads_video())) std::printf("%s\n", basalt::vision::video_line().c_str());
         std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
                     sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1" : " media_cache=1");
         if (sessions_[0]->expert_activity_width() > 0) std::puts("INFO expert_activity=1");
+        std::puts("INFO named_cache=1");
+        std::puts("INFO dry=1");
         std::puts("INFO live_control=1");
         std::puts("INFO exact_stop_continue=1");
         std::puts("INFO literal_live_input=1");
@@ -2453,8 +2455,28 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         vo.group_tokens = geo.max_tokens;
         basalt::vision::Video v;
         const auto te = Clock::now();
-        if (!session().reads_patches()) fail = "this model reads no video";
+        if (!session().reads_patches() && !session().reads_video()) fail = "this model reads no video";
         else if (!basalt::vision::parse_encv(cmd, vpath, opath, vo, fail)) {
+        } else if (!session().reads_patches()) {   // the model's own processor
+            std::FILE* fo = basalt::platform::open_file_utf8(opath, "wb");
+            const int we = errno;
+            if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
+            int groups = 0;
+            basalt::model::ImageGrid grid;
+            std::vector<double> times;
+            const auto put = [&](const std::vector<float>& rows, int n) {
+                if (write_record(fo, rows, n, {0, 0})) return true;
+                fail = "short write to " + opath;
+                return false;
+            };
+            if (fo) {
+                const basalt::model::Result er = session().encode_video(vpath, vo.fps, vo.max_frames, put, groups, grid, times);
+                if (!er.ok() && fail.empty()) fail = er.message;
+                std::fclose(fo);
+            }
+            if (fail.empty())
+                replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) +
+                                  " " + std::to_string(ms_since(te)) + " " + basalt::vision::times_text(times));
         } else if (!basalt::vision::read_video(vpath, vo, v, fail)) {
         } else {
             std::vector<float> patches, rows;

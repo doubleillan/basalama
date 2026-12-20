@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import codecs
 import math
+import sys
 import os
 import queue
 import re
@@ -22,14 +23,16 @@ from typing import Any, Iterator, Optional
 from serve.api.grammar import engine_key, grammar_spec
 
 from .catalog import ModelCatalog
+from .named_cache import NamedCache, cache_options, specification
+from .chat_vision import encode_request, expand_rows, has_images, vision_config
 from .config import BasalamaConfig
-from .expert_activity import ExpertActivity
+from .expert_activity import ExpertActivity, stage_activity
 from .gguf_meta import read_gguf_header
 from .modules import apply as apply_modules
 from .modules import basalt_expert_profile
 from .modules import view as view_modules
 from .native_spec_metrics import DraftPositions
-from .native_thinking import DEEPSEEK_ARCH, local_thinking_wire
+from .native_thinking import DEEPSEEK_ARCH, MUSEGLIMMER_ARCH, local_thinking_wire
 from .reference_loader import open_model_reference
 from .runner import _build_env, default_expert_profile
 
@@ -100,7 +103,15 @@ def _load_basalt_tokenizer(gguf_path: Path):
         sys.path.insert(0, tools_dir)
     import tokenizer as basalt_tok  # type: ignore
 
-    return basalt_tok.Tokenizer.from_gguf(str(gguf_path))
+    metadata = basalt_tok._gguf_metadata(str(gguf_path))
+    tok = basalt_tok.Tokenizer.from_metadata(metadata)
+    tok.gguf_template = metadata.get("tokenizer.chat_template")
+    tok.template_tokens = {}
+    for key in ("bos", "eos"):
+        idx = metadata.get(f"tokenizer.ggml.{key}_token_id")
+        if isinstance(idx, int) and 0 <= idx < len(metadata["tokenizer.ggml.tokens"]):
+            tok.template_tokens[key + "_token"] = metadata["tokenizer.ggml.tokens"][idx]
+    return tok
 
 
 def deepseek_text_messages(messages, *, think=None, continue_final=None):
@@ -162,13 +173,15 @@ def native_stop_ids(tokenizer, arch: str) -> set[int]:
     if arch == DEEPSEEK_ARCH:
         from serve.models.deepseek41 import EOS
         endings = (EOS,)
+    elif arch == MUSEGLIMMER_ARCH:
+        endings = ("<|eot|>", "<|end_of_text|>")
     else:
         endings = ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<turn|>", "<eos>")
     return {tokenizer.special_tokens[s] if s in tokenizer.special_tokens else tokenizer.ids[s]
             for s in endings if s in tokenizer.special_tokens or s in tokenizer.ids}
 
 
-def tokenize_chat_prompt(tokenizer, messages, *, think=None, continue_final=None, arch=""):
+def tokenize_chat_prompt(tokenizer, messages, *, think=None, continue_final=None, arch="", media=None):
     """Return native prompt IDs and whether the generation starts inside reasoning."""
     if arch == DEEPSEEK_ARCH:
         from serve.models.deepseek41_encoding import ASSISTANT_SP_TOKEN, thinking_start_token
@@ -180,6 +193,55 @@ def tokenize_chat_prompt(tokenizer, messages, *, think=None, continue_final=None
                      and bool(messages) and messages[-1].get("role") in ("user", "system", "developer")))
         args = {"plain": plain} if plain else {}
         return tokenizer.encode(prompt, parse_special=True, **args), in_think
+
+    if arch == MUSEGLIMMER_ARCH:
+        from serve.frontend import mark_think_literals, unmark_think_literals
+        from serve.models.museglimmer import MuseGlimmer
+        dialect = MuseGlimmer()
+        tags = dialect.literal_tags(tuple(tokenizer.special_tokens))
+        rows, _, _ = mark_think_literals(messages, None, tags)
+        opts = {}
+        if think is False:
+            opts["reasoning_effort"] = "low"
+        elif isinstance(think, str):
+            opts["reasoning_effort"] = dialect.effort_level(think)
+        for m in rows:
+            if m.get("thinking") and not m.get("reasoning_content"):
+                m["reasoning_content"] = m["thinking"]
+        prompt = tokenizer.muse_template.render(rows, add_generation_prompt=continue_final is None, **opts)
+        if continue_final:
+            tail = rows[-1].get(continue_final)
+            if not tail or tail not in prompt:
+                raise ValueError("Muse Glimmer 이어쓰기 위치를 확인할 수 없습니다.")
+            prompt = prompt[:prompt.rindex(tail) + len(tail)]
+        for marker, expansion in media or ():
+            if prompt.count(marker) != 1:
+                raise ValueError("Muse Glimmer 템플릿에서 미디어 위치가 일치하지 않습니다.")
+            prompt = prompt.replace(marker, expansion)
+        prompt, plain = unmark_think_literals(prompt, tags)
+        return tokenizer.encode(prompt, parse_special=True, plain=plain), continue_final == "reasoning_content"
+
+    template = getattr(tokenizer, "__dict__", {}).get("selected_template")
+    if template is not None:
+        rows = []
+        for m in messages:
+            content = m.get("content", "")
+            if isinstance(content, list):
+                content = "\n".join(p["text"] for p in content if p.get("type") in ("text", "input_text"))
+            rows.append({**m, "content": content, "reasoning_content": m.get("reasoning_content") or m.get("thinking", "")})
+        options = dict(tokenizer.template_tokens)
+        if think is not None:
+            options["enable_thinking"] = bool(think)
+            if isinstance(think, str):
+                options["reasoning_effort"] = think
+        prompt = template.render(rows, add_generation_prompt=continue_final is None, **options)
+        if continue_final:
+            tail = rows[-1].get(continue_final) or rows[-1]["content"]
+            if not tail or tail not in prompt:
+                raise ValueError("GGUF 템플릿에서 이어쓰기 위치를 확인할 수 없습니다.")
+            prompt = prompt[:prompt.rindex(tail) + len(tail)]
+        return tokenizer.encode(prompt, parse_special=True), (prompt.rstrip().endswith("<think>") or
+                                                             continue_final == "reasoning_content")
 
     from .native_thinking import FLASH_EFFORTS
     if arch == "qwen4exp" and isinstance(think, str) and think in FLASH_EFFORTS:
@@ -223,6 +285,29 @@ def format_chatml_prompt(
             start = sum(map(len, parts)) + len(prefix)
             plain_spans.append((start, start + len(content)))
         parts.append(prefix + content + suffix)
+
+    if arch == MUSEGLIMMER_ARCH:
+        parts = ["<|begin_of_text|>"]
+        effort = think if isinstance(think, str) and think in ("low", "medium", "high", "xhigh") else None
+        for msg in messages:
+            role = str(msg.get("role") or "user")
+            raw_content = msg.get("content", "")
+            if isinstance(raw_content, list):
+                content = "\n".join(str(p.get("text") or "") for p in raw_content if isinstance(p, dict) and p.get("type") in ("text", "input_text"))
+            else:
+                content = str(raw_content or "")
+            if role == "assistant":
+                reasoning = str(msg.get("reasoning_content") or msg.get("thinking") or "").strip()
+                if reasoning:
+                    turn("<|start|>assistant to=self<|message|>", reasoning, "<|eom|>")
+                turn("<|start|>assistant to=user<|message|>", content, "<|eot|>")
+            else:
+                turn(f"<|start|>{role}<|message|>", content, "<|eot|>")
+        if add_generation_prompt:
+            if effort:
+                parts.append(f"<|start|>developer<|message|>Reasoning: {effort}<|eot|>")
+            parts.append("<|start|>assistant")
+        return "".join(parts)
 
     if arch == "gemma4":
         parts = ["<bos>"]
@@ -333,6 +418,7 @@ def resolve_basalt_kv(arch: str, kv_k: str, kv_v: Optional[str] = None) -> str:
     allowed_by_arch = {
         DEEPSEEK_ARCH: {"fp16", "fp8"},
         "gemma4": {"fp16", "fp8"},
+        MUSEGLIMMER_ARCH: {"fp16", "fp8", "int8", "nvfp4"},
         "qwen35": {"fp16", "int8", "nvfp4", "k8v5"},
         "qwen35moe": {"fp16", "int8", "nvfp4", "k8v5"},
         "qwen4exp": {"fp16", "int8", "q4_0", "nvfp4", "k8v4", "k8v5"},
@@ -426,6 +512,24 @@ class _ThinkStreamSplitter:
         return 0
 
 
+class _MuseStreamSplitter:
+    """Keep the recipient even when protocol tokens arrive in separate chunks."""
+    def __init__(self, state="header"):
+        from serve.models.museglimmer import GlimmerParser
+        self.parser = GlimmerParser()
+        self.parser.state = state
+
+    @staticmethod
+    def _pieces(events):
+        return tuple("".join(e.text for e in events if e.kind == kind) for kind in ("reasoning", "content"))
+
+    def feed(self, text):
+        return self._pieces(self.parser.feed(text))
+
+    def flush(self):
+        return self._pieces(self.parser.finish())
+
+
 @dataclass(frozen=True)
 class _DecodeTextCheckpoint:
     """The bytes/tag parser state at a native token boundary, before either flushes."""
@@ -434,14 +538,21 @@ class _DecodeTextCheckpoint:
     in_think: bool
     saw_think_close: bool
     pending_tag: str
+    muse_state: str = ""
 
     @classmethod
     def capture(cls, decoder: codecs.IncrementalDecoder, splitter: _ThinkStreamSplitter) -> "_DecodeTextCheckpoint":
+        if isinstance(splitter, _MuseStreamSplitter):
+            return cls(decoder.getstate(), False, False, splitter.parser.buf, splitter.parser.state)
         return cls(decoder.getstate(), splitter.in_think, splitter.saw_think_close, splitter.buf)
 
     def restore(self) -> tuple[codecs.IncrementalDecoder, _ThinkStreamSplitter]:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         decoder.setstate(self.utf8_state)
+        if self.muse_state:
+            muse = _MuseStreamSplitter(self.muse_state)
+            muse.parser.buf = self.pending_tag
+            return decoder, muse
         splitter = _ThinkStreamSplitter(self.in_think)
         splitter.saw_think_close = self.saw_think_close
         splitter.buf = self.pending_tag
@@ -482,6 +593,7 @@ class BasalamaEngineSession:
         self.catalog = catalog
         self._lock = threading.RLock()
         self._gen_lock = threading.RLock()
+        self._named_cache = None
         self._progress: dict[str, Any] = {}
         self.last_request_error = ""
         self._stack: Optional[ExitStack] = None
@@ -500,7 +612,11 @@ class BasalamaEngineSession:
         # Live runtime controls (zero overhead when paused=False and live_tps_limit=None)
         self._pause_event = threading.Event()
         self._pause_event.set()  # set = running, cleared = paused
-        self._control_lock = threading.Lock()
+        self._control_lock = threading.RLock()
+        self._chat_owner = None
+        self.pending_settings = set()
+        self._vision = None
+        self._vision_config = None
         self._native_live_control = False
         self._native_exact_continue = False
         self._native_literal_input = False
@@ -520,20 +636,56 @@ class BasalamaEngineSession:
         self.saved_settings_getter = None
         self._split_resident: Optional[dict[str, Any]] = None
 
+    def cache_status(self, body):
+        if not isinstance(body, dict) or body.get("action") not in (None, "placements"):
+            raise ValueError("Only cache listing and drop_ids are supported")
+        if not self._gen_lock.acquire(blocking=False):
+            raise RuntimeError("Inference is in progress")
+        try:
+            if not self.state or not self._proc or self._proc.poll() is not None:
+                return {"session": None, "entries": []}
+            if body.get("model") not in (None, self.state.model_id):
+                raise ValueError("Loaded model changed")
+            if self._named_cache is None:
+                raise ValueError("Native engine lacks named RAM cache support")
+            return dict(self._named_cache.status(self, body.get("drop_ids", [])), model=self.state.model_id)
+        finally:
+            self._gen_lock.release()
+
+    def expert_rank_source(self, pid=None):
+        """Resolve the profile actually passed to the resident process, never pending settings."""
+        with self._lock:
+            proc = self._proc
+            segments = ()
+            if proc is None or proc.poll() is not None:
+                native = (self._split_resident or {}).get("native")
+                if native is None or getattr(native, "broken", False):
+                    return None, ()
+                proc = native.process
+                segments = tuple(tuple(pair) for pair in native.segments)
+            if proc.poll() is not None or (pid is not None and proc.pid != pid):
+                return None, ()
+            args = getattr(proc, "args", ())
+            if isinstance(args, (list, tuple)) and "--expert-profile" in args:
+                index = args.index("--expert-profile") + 1
+                if index < len(args):
+                    return Path(args[index]), segments
+            return None, segments
+
     def expert_activity(self) -> dict[str, Any]:
         st = self.status()
         activity = self._expert_activity
         if self.state is not None and self._proc is not None and self._proc.poll() is None and activity is not None:
             payload = activity.view()
             if self._expert_activity is activity and self.state is not None and self.state.model_id == st.get("model"):
-                return {**payload, "model": st["model"]}
+                return {**payload, "model": st["model"], "pid": getattr(self._proc, "pid", None), "segments": []}
         with self._lock:
             entry = self._split_resident
         if entry is not None:
             native = entry.get("native")
-            if (native is not None and not getattr(native, "broken", False)
-                    and native.process.poll() is None and getattr(native, "expert_activity_supported", False)):
-                return {**native.expert_activity.view(), "model": entry["model_id"]}
+            payload = stage_activity(native, entry["model_id"])
+            if payload:
+                return {**payload, "segments": list(native.segments)}
         return {"supported": False, "live": False, "source": "unavailable", "layers": []}
 
     @staticmethod
@@ -647,6 +799,31 @@ class BasalamaEngineSession:
             "processes": procs,
         }
 
+    def cancel_chat(self, generation):
+        with self._control_lock:
+            if generation and generation == self._chat_owner and self._native_live_control:
+                self.cancel_active()
+
+    def control_chat(self, generation, *, paused=None, limit=None):
+        with self._control_lock:
+            if (not generation or self._chat_owner != generation or self._control_id is None
+                    or not self._native_live_control or not self._proc or self._proc.poll() is not None):
+                raise ValueError("제어할 수 있는 현재 단독 생성이 없습니다.")
+            if paused is not None:
+                if type(paused) is not bool:
+                    raise ValueError("paused must be boolean")
+                result = self.set_paused(paused)
+                if not result.get("accepted"):
+                    raise ValueError(result.get("error", "일시정지 제어 실패"))
+                return
+            if type(limit) is not int or not 0 <= limit <= 1000:
+                raise ValueError("TPS 제한은 0~1000의 정수여야 합니다.")
+            if not self._proc.stdin:
+                raise ValueError("엔진 제어 연결이 없습니다.")
+            self._proc.stdin.write(f"CONTROL {self._control_id} RATE {limit}\n")
+            self._proc.stdin.flush()
+            self._request_tps_limit = self._rate_limit(limit)
+
     def set_paused(self, paused: bool) -> dict[str, Any]:
         with self._control_lock:
             proc = self._proc
@@ -755,6 +932,7 @@ class BasalamaEngineSession:
     def _clear_live_job(self) -> None:
         with self._control_lock:
             self._control_id = None
+            self._chat_owner = None
             self._native_pause_wanted = self._native_paused = False
             self._native_inference_phase = "idle"
             self._request_tps_limit = None
@@ -985,7 +1163,9 @@ class BasalamaEngineSession:
             opts = {"engram-module": engram_sel, "mmproj-module": mmproj_sel, "rank-module": rank_sel}
             applied = None
             if spec_mode is None:
-                if model["arch"] == DEEPSEEK_ARCH and model.get("dspark_embedded"):
+                if model["arch"] == MUSEGLIMMER_ARCH:
+                    eff_spec = "dflash" if model.get("dflash_embedded") and saved_all.get("draft") is not False else "off"
+                elif model["arch"] == DEEPSEEK_ARCH and model.get("dspark_embedded"):
                     eff_spec = "dspark" if saved_all.get("dspark") is True else "off"
                 elif model["arch"] == "qwen4exp" and saved_all.get("draft") is True and has_draft_selection:
                     # This picker holds both MTP and DFlash2. Use the validated file's
@@ -1009,8 +1189,11 @@ class BasalamaEngineSession:
             if eff_spec not in ("off", "lookup", "mtp", "dflash", "dspark"):
                 raise ValueError(f"지원하지 않는 추측 디코딩 모드: {eff_spec}")
             native_deepseek = model["arch"] == DEEPSEEK_ARCH
+            native_muse = model["arch"] == MUSEGLIMMER_ARCH
             if native_deepseek and model.get("format") != "basalt-pack":
                 raise ValueError("DeepSeek 단독 실행에는 전체 .basalt 팩이 필요합니다. GGUF 레이어 조각은 분산 실행 전용입니다.")
+            if native_muse and model.get("format") != "basalt-pack":
+                raise ValueError("Muse Glimmer 실행에는 .basalt 팩이 필요합니다.")
             if eff_spec == "dspark" and not (native_deepseek and model.get("dspark_embedded") is True):
                 raise ValueError("DSpark에는 드래프터가 내장된 DeepSeek .basalt 팩이 필요합니다.")
             if native_deepseek and eff_spec == "mtp":
@@ -1019,16 +1202,25 @@ class BasalamaEngineSession:
                 raise ValueError("DSpark 내장 팩은 lookup 단독을 지원하지 않습니다. DSpark와 lookup을 함께 켜거나 둘 다 끄세요.")
 
             draft_max_raw = saved_all.get("draft-max")
-            draft_max = 4 if draft_max_raw in (None, "") else int(draft_max_raw)
+            if native_muse and (eff_spec not in ("off", "dflash") or has_draft_selection):
+                raise ValueError("Muse Glimmer는 내장 DFlash 2 또는 일반 디코딩만 지원합니다.")
+            default_window = (model.get("dflash_block_size") or 16) if native_muse else 4
+            draft_max = default_window if draft_max_raw in (None, "") else int(draft_max_raw)
             if eff_spec == "dspark" and (has_draft_selection or not 2 <= draft_max <= 8):
                 raise ValueError("내장 DSpark는 외부 초안 모듈 없이 2~8개의 검증 단계를 지원합니다.")
             if eff_spec == "dflash":
-                if model["arch"] != "qwen4exp":
-                    raise ValueError("외부 DFlash2 모듈은 현재 Qwen4Exp 단독 실행만 지원합니다.")
-                if not has_draft_selection:
-                    raise ValueError("DFlash2를 사용하려면 호환되는 외부 DFlash2 모듈을 선택하세요.")
-                if draft_max < 2:
-                    raise ValueError("DFlash2를 사용하려면 draft-max가 2 이상이어야 합니다.")
+                if native_muse:
+                    if model.get("dflash_embedded") is not True:
+                        raise ValueError("이 Muse Glimmer 팩에는 내장 DFlash2 드래프터가 없습니다.")
+                    if not 2 <= draft_max <= default_window:
+                        raise ValueError(f"Muse Glimmer 내장 DFlash 2는 2~{default_window}개의 검증 단계를 지원합니다.")
+                else:
+                    if model["arch"] != "qwen4exp":
+                        raise ValueError("외부 DFlash2 모듈은 현재 Qwen4Exp 단독 실행만 지원합니다.")
+                    if not has_draft_selection:
+                        raise ValueError("DFlash2를 사용하려면 호환되는 외부 DFlash2 모듈을 선택하세요.")
+                    if draft_max < 2:
+                        raise ValueError("DFlash2를 사용하려면 draft-max가 2 이상이어야 합니다.")
             if eff_spec == "mtp" and has_draft_selection:
                 if model["arch"] != "qwen4exp":
                     raise ValueError("외부 MTP 모듈은 현재 Qwen Flash Next 단독 실행만 지원합니다.")
@@ -1053,13 +1245,18 @@ class BasalamaEngineSession:
             # One decode row and no draft; the native exact/live path explicitly requires spec=1.
             spec_n = draft_max if eff_spec in ("mtp", "dflash", "lookup", "dspark") else 1
             dspark_lookup = eff_spec == "dspark" and saved_all.get("draft") is not False
-            prefill_b = int(saved_all.get("batch") or 512) if model["arch"] == "qwen4exp" else None
+            prefill_b = None
+            if model["arch"] == "qwen4exp":
+                prefill_b = "auto" if saved_all.get("batch-auto") else int(saved_all.get("batch") or 512)
             pool_workers = int(saved_all["threads"]) if prefill_b is not None and saved_all.get("threads") else None
             adaptive_expert_warm = model["arch"] == "qwen4exp" and saved_all.get("expert-prediction") is True
+            vision = vision_config(model["arch"], applied.get("mmproj_path"), engine_exe, saved_all)
+            cache_args = cache_options(saved_all)
+            use_template = saved_all.get("chat-template") == "gguf"
             signature = (
                 model["id"], applied["path"], str(engine_exe.resolve()), engram_path, eff_ctx, eff_kv,
                 eff_spec, spec_n, prefill_b, pool_workers, adaptive_expert_warm, str(profile or ""), dspark_lookup,
-                str(applied.get("mmproj_path") or ""), str(applied.get("mtp_path") or ""),
+                str(applied.get("mmproj_path") or ""), str(applied.get("mtp_path") or ""), vision, use_template, tuple(cache_args),
             )
 
             # Reuse if already loaded with identical config
@@ -1069,6 +1266,7 @@ class BasalamaEngineSession:
                 and self._proc.poll() is None
                 and self.state.execution_signature == signature
             ):
+                self._settings_applied(model["id"], saved_all)
                 return self.status()
 
             self.unload()
@@ -1080,18 +1278,30 @@ class BasalamaEngineSession:
             proc = reader = None
             try:
                 t0 = time.monotonic()
-                if native_deepseek:
+                if native_deepseek or native_muse:
                     from .deepseek_pack import load_pack_tokenizer
                     tok = load_pack_tokenizer(Path(applied["path"]))
                 else:
                     tok = _load_basalt_tokenizer(Path(applied["path"]))
-                self._stage("가중치 변환 및 참조 데이터 준비")
+                if use_template and not native_muse:
+                    from serve.frontend import ChatTemplate
+                    if native_deepseek or not getattr(tok, "gguf_template", None):
+                        raise ValueError("이 모델에는 사용할 GGUF 채팅 템플릿이 없습니다.")
+                    tok.selected_template = ChatTemplate(tok.gguf_template)
+                if vision and vision["resident"]:
+                    from .chat_vision import Vision
+                    self._vision = Vision(vision)
+                    stack.callback(self._vision.close)
+                self._stage("Muse Glimmer .basalt 팩 준비" if native_muse else "가중치 변환 및 참조 데이터 준비")
                 ref = stack.enter_context(open_model_reference(applied, engram_path or None, self.config.cache_dir))
+                manifest_path = ref.manifest_path.resolve()
+                if native_muse and eff_spec == "dflash" and not ref.dflash2_mounted:
+                    raise ValueError("Muse Glimmer 내장 DFlash 2를 확인할 수 없습니다.")
 
                 cmd = [
                     str(engine_exe.resolve()),
                     "--model",
-                    str(ref.manifest_path.resolve()),
+                    str(manifest_path),
                     "--spec",
                     str(spec_n),
                     "--max-context",
@@ -1102,13 +1312,15 @@ class BasalamaEngineSession:
                     eff_kv,
                     "--serve",
                     "--grammar",
-                    "on",
+                    "on", *cache_args,
                 ]
+                if native_muse and model.get("vision_embedded"):
+                    cmd.append("--vision")
                 if native_deepseek:
                     if eff_spec == "dspark" and not ref.dspark_mounted:
                         raise RuntimeError("DeepSeek 팩에서 내장 DSpark를 확인하지 못했습니다.")
                     cmd.extend(["--suffix-draft", "3" if eff_spec == "lookup" or dspark_lookup else "0"])
-                if eff_spec == "dflash":
+                if eff_spec == "dflash" and not native_muse:
                     if not ref.dflash2_mounted:
                         raise RuntimeError("선택한 DFlash2 모듈이 엔진 참조에 마운트되지 않았습니다.")
                     cmd.extend(["--drafter", "dflash2"])
@@ -1124,7 +1336,11 @@ class BasalamaEngineSession:
                 if adaptive_expert_warm:
                     cmd.extend(["--exp", "expert-prediction=1"])
                 if applied.get("mmproj_path"):
-                    cmd.append("--vision-external")
+                    pad = "<|image|>" if model["arch"] == "gemma4" else "<|image_pad|>"
+                    pad_ids = tok.encode(pad, parse_special=True)
+                    if len(pad_ids) != 1:
+                        raise ValueError("모델에 이미지 패딩 토큰이 없습니다.")
+                    cmd.extend(["--vision-external", "--image-pad-id", str(pad_ids[0])])
                 if profile and profile.is_file():
                     cmd.extend(["--expert-profile", str(profile.resolve())])
                     if model["arch"] == "qwen4exp":
@@ -1140,6 +1356,11 @@ class BasalamaEngineSession:
                 cuda_env = _stage_process_env(cmd)
                 if cuda_env and cuda_env.get("PATH"):
                     proc_env["PATH"] = cuda_env["PATH"]
+                if native_muse and model.get("vision_embedded"):
+                    from .config import load_local_config
+                    ffmpeg_dir = load_local_config().get("ffmpeg_dir")
+                    if isinstance(ffmpeg_dir, str) and Path(ffmpeg_dir).is_absolute() and Path(ffmpeg_dir).is_dir():
+                        proc_env["PATH"] = proc_env.get("PATH", "") + os.pathsep + ffmpeg_dir
                 proc = subprocess.Popen(
                     cmd,
                     stdin=subprocess.PIPE,
@@ -1156,6 +1377,8 @@ class BasalamaEngineSession:
                 expert_capability = threading.Event()
                 live_control_capability = threading.Event()
                 exact_continue_capability = threading.Event()
+                cache_capability = threading.Event()
+                dry_capability = threading.Event()
                 literal_input_capability = threading.Event()
 
                 def _drain() -> None:
@@ -1164,6 +1387,15 @@ class BasalamaEngineSession:
                     try:
                         for line in proc.stdout:
                             clean = line.rstrip("\r\n")
+                            if clean.startswith("INFO cards="):
+                                expert_activity.feed_cards(clean.removeprefix("INFO cards="))
+                                continue
+                            if clean == "INFO named_cache=1":
+                                cache_capability.set()
+                                continue
+                            if clean == "INFO dry=1":
+                                dry_capability.set()
+                                continue
                             if clean == "INFO live_control=1":
                                 live_control_capability.set()
                                 continue
@@ -1198,7 +1430,7 @@ class BasalamaEngineSession:
                                     self._stage(f"엔진 가중치 로드 {pct}%" if pct < 100 else "엔진 초기화")
                             if loading and "streaming from read-only GGUF" in clean:
                                 self._stage("SSD 전문가 가중치를 GPU 캐시에 적재")
-                            if clean.startswith(("READY", "T ", "DONE", "ERR", "EXACT_STOP ", "EXACT_REUSED ")):
+                            if clean.startswith(("READY", "ENC ", "NCACHE ", "NCACHE_HIT ", "T ", "DONE", "ERR", "EXACT_STOP ", "EXACT_REUSED ")):
                                 loading = False
                                 msg_q.put(clean)
                     finally:
@@ -1216,6 +1448,8 @@ class BasalamaEngineSession:
                     cause = next((x for x in reversed(log_tail) if ": error:" in x), "")
                     detail = cause or "\n".join(log_tail[-4:])[-1100:]
                     hint = ""
+                    if native_muse and ("unknown argument" in cause or "museglimmer" in cause and "build" in cause):
+                        hint = "Muse Glimmer와 --spec, --kv를 지원하는 basalama 엔진으로 다시 빌드하세요."
                     if "KV pool" in cause and model["arch"] == "gemma4":
                         hint = "컨텍스트를 낮추세요." if eff_kv == "fp8" else "컨텍스트를 낮추거나 K/V 모두 FP8로 선택하세요."
                     elif "RAM ran out" in cause:
@@ -1225,7 +1459,8 @@ class BasalamaEngineSession:
                     assert proc.stdin is not None
                     proc.stdin.write("EXPERT_ACTIVITY\n")
                     proc.stdin.flush()
-                ref.release_ram_mappings()
+                if ref is not None:
+                    ref.release_ram_mappings()
 
                 load_s = time.monotonic() - t0
                 eos_ids = native_stop_ids(tok, model["arch"])
@@ -1237,10 +1472,15 @@ class BasalamaEngineSession:
                 self._expert_activity = expert_activity if expert_capability.is_set() else None
                 with self._control_lock:
                     self._native_live_control = live_control_capability.is_set()
+                    self._named_cache = NamedCache() if cache_capability.is_set() else None
+                    self._native_dry = dry_capability.is_set()
                     self._native_exact_continue = self._native_live_control and exact_continue_capability.is_set()
                     self._native_literal_input = self._native_live_control and literal_input_capability.is_set()
                     if self._native_live_control:
                         self._pause_event.set()
+                self._vision_config = vision
+                self._load_options = dict(context=eff_ctx, kv=eff_kv, mmproj=mmproj, mtp=mtp,
+                                          engram=engram, rank=rank, spec_mode=spec_mode)
                 self._tokenizer = tok
                 self._eos_ids = eos_ids
                 self.state = LoadedState(
@@ -1258,6 +1498,7 @@ class BasalamaEngineSession:
                 self.spec_mode = eff_spec
                 self.active_modules = {k: v["label"] for k, v in applied.get("applied_modules", {}).items()}
                 self.phase = "ready"
+                self._settings_applied(model["id"], saved_all)
                 return self.status()
             except Exception as exc:
                 self.phase = "error"
@@ -1295,11 +1536,32 @@ class BasalamaEngineSession:
                     except OSError:
                         pass
 
+    def _settings_applied(self, model_id, saved):
+        # A save during a long load belongs to the next turn. Failed loads
+        # must never clear a pending change on a still-resident model.
+        self.pending_settings.discard(model_id)
+        if callable(self.saved_settings_getter) and self.saved_settings_getter(model_id) != saved:
+            self.pending_settings.add(model_id)
+
+    def settings_changed(self, model_id, defer):
+        self.pending_settings.add(model_id)
+        if defer or not self._gen_lock.acquire(blocking=False):
+            return False
+        try:
+            if self.phase != "ready" or not self.state or self.state.model_id != model_id:
+                return False
+            before = self._proc
+            self.load(model_id)
+            return self._proc is not before
+        finally:
+            self._gen_lock.release()
+
     def unload(self) -> dict[str, Any]:
         if self.phase == "generating":
             self._pause_event.set()
             self.cancel_active()
         with self._gen_lock, self._lock:
+            self._vision = self._vision_config = None
             proc, stack = self._proc, self._stack
             self._proc = self._stack = self._messages = self._tokenizer = self.state = None
             self.phase = "idle"
@@ -1401,6 +1663,14 @@ class BasalamaEngineSession:
         top_k: Optional[int] = None,
         min_p: Optional[float] = None,
         repeat_penalty: Optional[float] = None,
+        presence_penalty: Optional[float] = None,
+        frequency_penalty: Optional[float] = None,
+        dry_multiplier: Optional[float] = None,
+        dry_base: Optional[float] = None,
+        dry_allowed_length: Optional[int] = None,
+        illama_capture_output: Optional[str] = None,
+        illama_ram_cache: Optional[dict] = None,
+        tool_prompt: Optional[tuple[str, bool] | tuple[str, bool, Any]] = None,
         seed: Optional[int] = None,
         stop: Optional[list[str]] = None,
         think: Optional[Any] = None,
@@ -1408,6 +1678,8 @@ class BasalamaEngineSession:
         grammar: Optional[dict[str, Any]] = None,
         tps_limit: Optional[float] = None,
         cancel_event: Optional[threading.Event] = None,
+        live_id: Optional[str] = None,
+        image_context: Optional[int] = None,
         _capture_exact: bool = False,
         _exact_continue: Optional[str] = None,
         _literal_live_input: bool = False,
@@ -1419,51 +1691,104 @@ class BasalamaEngineSession:
         replay. Only the in-process local app invokes these private parameters;
         the OpenAI-compatible API cannot use them.
         """
-        with self._gen_lock:
+        cache_spec = specification(illama_ram_cache) if illama_ram_cache is not None else None
+        penalties = {"penalty_repeat": (repeat_penalty, 0.0, 100.0),
+                     "penalty_present": (presence_penalty, -2.0, 2.0),
+                     "penalty_freq": (frequency_penalty, -2.0, 2.0),
+                     "dry_multiplier": (dry_multiplier, 0.0, 5.0),
+                     "dry_base": (dry_base, 1.0, 5.0),
+                     "dry_allowed_length": (dry_allowed_length, 0, 64)}
+        for key, (value, lo, hi) in penalties.items():
+            if value is not None and (type(value) not in (float, int) or not lo <= value <= hi
+                                      or (key == "dry_allowed_length" and type(value) is not int)
+                                      or (key == "penalty_repeat" and value == 0)):
+                raise ValueError(f"Invalid sampling option {key}")
+        sampling_values = (top_p, top_k, min_p, seed, *(v for v, _, _ in penalties.values()))
+        with self._gen_lock, ExitStack() as request_files:
             prior = None
+            embeddings = None
+            media = None
             if _exact_continue is not None:
                 # Never autoload, tokenize user text or fall back to a new request.
                 prior = self._exact_match_locked(model_id, _exact_continue)
                 if prior is None:
                     raise ValueError("Exact continuation no longer matches the resident model or request.")
-                if (messages or stop or continue_final is not None or grammar is not None or think is not None
-                        or temperature != 0 or any(v is not None for v in (top_p, top_k, min_p, repeat_penalty, seed))
+                if (messages or tool_prompt or cache_spec or stop or continue_final is not None or grammar is not None or think is not None
+                        or temperature != 0 or any(v is not None for v in sampling_values)
                         or self.spec_mode != "off"):
                     raise ValueError("Exact continuation cannot change the prompt, sampling or decode mode.")
             elif model_id:
-                if not self.state or self.state.model_id != model_id or not self._proc or self._proc.poll() is not None:
+                if isinstance(self.catalog, ModelCatalog):
+                    model_id = self.catalog.canonical_id(model_id)
+                if image_context and has_images(messages) and (self.catalog.get(model_id) or {}).get("arch") == MUSEGLIMMER_ARCH:
+                    self.load(model_id, context=image_context)
+                elif image_context and has_images(messages):
+                    messages, embeddings, counts, start, pad = encode_request(
+                        self, messages, request_files, cold=(model_id, image_context))
+                elif (model_id in self.pending_settings or not self.state or self.state.model_id != model_id
+                      or not self._proc or self._proc.poll() is not None):
                     self.load(model_id)
             if not self.state or not self._proc or self._proc.poll() is not None or not self._tokenizer or not self._messages:
                 raise RuntimeError("모델이 로드되지 않았습니다.")
 
+            if not embeddings and has_images(messages):
+                if _capture_exact or _literal_live_input:
+                    raise ValueError("이미지 입력은 정확한 이어쓰기와 함께 사용할 수 없습니다.")
+                if self.state.arch == MUSEGLIMMER_ARCH:
+                    from .chat_vision import encode_muse_media
+                    messages, embeddings, media = encode_muse_media(self, messages, request_files)
+                else:
+                    messages, embeddings, counts, start, pad = encode_request(self, messages, request_files)
             self.last_request_error = ""
             self.phase = "generating"
+            capture = None
+            captured_done = False
             submitted = terminal = False
             try:
                 if prior:
                     prompt_ids = prior.token_ids
                     utf8_dec, splitter = prior.text.restore()
                 else:
-                    prompt_ids, starts_in_think = tokenize_chat_prompt(
-                        self._tokenizer, messages, think=False if grammar else think,
-                        continue_final=continue_final, arch=self.state.arch,
-                    )
+                    if tool_prompt is not None:
+                        if embeddings or (grammar and grammar.get("kind") != "tools") or continue_final or _capture_exact:
+                            raise ValueError("Tool calls require a new text request")
+                        prompt, starts_in_think, *spans = tool_prompt
+                        args = {"plain": spans[0]} if spans and spans[0] else {}
+                        prompt_ids = self._tokenizer.encode(prompt, parse_special=True, **args)
+                    else:
+                        prompt_ids, starts_in_think = tokenize_chat_prompt(
+                            self._tokenizer, messages, think=False if grammar else think,
+                            continue_final=continue_final, arch=self.state.arch, media=media,
+                        )
+                    if embeddings:
+                        if media is None:
+                            prompt_ids = expand_rows(self._tokenizer, prompt_ids, counts, start, pad)
+                        if len(prompt_ids) + 1 >= self.state.context:
+                            raise ValueError("이미지 포함 입력이 컨텍스트를 초과합니다.")
                     utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
-                    splitter = _ThinkStreamSplitter(starts_in_think=starts_in_think)
+                    if self.state.arch == MUSEGLIMMER_ARCH:
+                        splitter = _MuseStreamSplitter("reasoning" if starts_in_think else "content" if continue_final else "header")
+                    else:
+                        splitter = _ThinkStreamSplitter(starts_in_think=starts_in_think)
                 if not prompt_ids:
                     raise ValueError("프롬프트 토큰이 비어 있습니다.")
 
+                receipt = None
+                if cache_spec:
+                    if self._named_cache is None:
+                        raise ValueError("Named RAM cache requires an updated native engine")
+                    receipt = self._named_cache.begin(self, cache_spec)
                 capture_exact = bool(prior or (
                     _capture_exact and self._native_exact_continue and self.spec_mode == "off"
                     and (temperature is None or temperature == 0)
                     and not stop and not grammar and continue_final is None
-                    and all(v is None for v in (top_p, top_k, min_p, repeat_penalty, seed))
+                    and all(v is None for v in sampling_values)
                 ))
                 literal_live_input = (
-                    not prior and _literal_live_input and self._native_literal_input and self.spec_mode == "off"
+                    not prior and not tool_prompt and _literal_live_input and self._native_literal_input and self.spec_mode == "off"
                     and (temperature is None or temperature == 0)
                     and not stop and not grammar and continue_final is None
-                    and all(v is None for v in (top_p, top_k, min_p, repeat_penalty, seed))
+                    and all(v is None for v in sampling_values)
                 )
                 # Build GEN command
                 opts: list[str] = []
@@ -1475,8 +1800,13 @@ class BasalamaEngineSession:
                     opts.append(f"top_k={int(top_k)}")
                 if min_p is not None:
                     opts.append(f"min_p={float(min_p)}")
-                if repeat_penalty is not None:
-                    opts.append(f"repeat_penalty={float(repeat_penalty)}")
+                if dry_multiplier and not getattr(self, "_native_dry", False):
+                    raise ValueError("DRY requires an updated native engine.")
+                if dry_multiplier or repeat_penalty not in (None, 1) or presence_penalty or frequency_penalty:
+                    opts.append("penalty_last_n=64")
+                    for key, (value, _, _) in penalties.items():
+                        if value is not None and (dry_multiplier or not key.startswith("dry_")):
+                            opts.append(f"{key}={value}")
                 if seed is not None:
                     opts.append(f"seed={int(seed)}")
                 if capture_exact:
@@ -1490,6 +1820,8 @@ class BasalamaEngineSession:
                 n_new = max(1, min(int(max_tokens or 1024), room))
                 ids_csv = ",".join(str(x) for x in prompt_ids)
                 opt_str = (" " + " ".join(opts)) if opts else ""
+                if embeddings:
+                    ids_csv = f"{embeddings} {ids_csv}"
                 command_args = f"{n_new}{opt_str}{engine_key(grammar)} {ids_csv}\n"
                 with self._control_lock:
                     native_control = self._native_live_control
@@ -1500,17 +1832,22 @@ class BasalamaEngineSession:
                     if native_control:
                         self._next_control_id += 1
                         self._control_id = self._next_control_id
+                        self._chat_owner = live_id
                         job = self._control_id
                         self._native_inference_phase = "pre_decode"
-                        command = f"CGEN {job} "
+                        command = f"CGENI {job} " if embeddings else f"CGEN {job} "
                         if prior:
                             command = f"CCONT {job} "
                             command_args = f"{prior.native_id} {n_new} {ids_csv}\n"
                     else:
-                        command = "GEN "
+                        command = "GENI " if embeddings else "GEN "
                     assert self._proc.stdin is not None
                     effective_tps = self.live_tps_limit if self.live_tps_limit is not None else self._request_tps_limit
                     initial_rate = f"CONTROL {self._control_id} RATE {effective_tps}\n" if native_control and effective_tps else ""
+                    if illama_capture_output is not None:
+                        from .native_output_capture import begin
+                        from .config import LOCAL_DIR
+                        capture = begin(LOCAL_DIR, {"illama_capture_output": illama_capture_output})
                     submitted = True
                     self._exact_record = None
                     self._proc.stdin.write(command + command_args + initial_rate)
@@ -1542,6 +1879,11 @@ class BasalamaEngineSession:
                             raise RuntimeError("Basalt 엔진 프로세스가 예기치 않게 종료되었습니다.")
                         continue
 
+                    if msg.startswith("NCACHE_HIT "):
+                        _, hit_key, hit_tokens = msg.split()
+                        if receipt is not None and receipt["id"] == hit_key:
+                            receipt["restored_tokens"] = int(hit_tokens)
+                        continue
                     if msg.startswith("T "):
                         if not exact_ack:
                             raise RuntimeError("Native engine emitted tokens without validating the exact KV prefix.")
@@ -1549,6 +1891,8 @@ class BasalamaEngineSession:
                         if not m:
                             continue
                         tid = int(m.group(1))
+                        if capture is not None:
+                            capture.token(tid, self._tokenizer)
                         if tid in self._eos_ids:
                             exact_invalid = True
                             if not stop_sent:
@@ -1571,7 +1915,7 @@ class BasalamaEngineSession:
 
                         piece = utf8_dec.decode(self._tokenizer.token_bytes(tid), final=False)
                         if piece:
-                            r_delta, c_delta = ("", piece) if grammar else splitter.feed(piece)
+                            r_delta, c_delta = ("", piece) if grammar or tool_prompt else splitter.feed(piece)
                             acc_text += c_delta
                             if stop_seqs and any(s in acc_text for s in stop_seqs):
                                 if not stop_sent:
@@ -1603,7 +1947,9 @@ class BasalamaEngineSession:
                         draft_positions.feed(msg)
 
                     elif msg.startswith("DONE"):
-                        terminal = True
+                        terminal = captured_done = True
+                        if capture is not None:
+                            capture.event({"event": "engine_done", "summary": msg})
                         self._clear_live_job()
                         if not exact_ack:
                             raise RuntimeError("Native engine ended without validating the exact KV prefix.")
@@ -1622,7 +1968,7 @@ class BasalamaEngineSession:
                         else:
                             tail_str = utf8_dec.decode(b"", final=True)
                             if tail_str:
-                                r_d, c_d = ("", tail_str) if grammar else splitter.feed(tail_str)
+                                r_d, c_d = ("", tail_str) if grammar or tool_prompt else splitter.feed(tail_str)
                                 if r_d or c_d:
                                     yield {"reasoning": r_d, "content": c_d}
                             r_f, c_f = splitter.flush()
@@ -1646,7 +1992,10 @@ class BasalamaEngineSession:
                         }
                         _apply_done_timings(parts, timings)
                         draft_positions.update(timings)
+                        if receipt is not None and finish_reason != "cancelled":
+                            self._named_cache.finish(self, cache_spec, receipt)
                         yield {
+                            **({"illama_ram_cache": receipt} if receipt is not None else {}),
                             "done": True,
                             "finish_reason": finish_reason,
                             "usage": {
@@ -1668,6 +2017,9 @@ class BasalamaEngineSession:
                 if submitted and not terminal:
                     self._finish_abandoned_stream()
                 self._clear_live_job()
+                if capture is not None:
+                    error = sys.exc_info()[0]
+                    capture.finish(captured_done, error.__name__ if error else None)
                 if self.state and self._proc and self._proc.poll() is None:
                     self.phase = "ready"
                 else:

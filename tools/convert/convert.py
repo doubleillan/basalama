@@ -2112,6 +2112,15 @@ def main():
         ap.error("--dfly takes --into and --undo-dir, or --nvfp4")
     if a.dense_q6k and not a.nvfp4:
         ap.error("--dense-q6k needs --nvfp4")
+    if a.verify and a.checkpoint and checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
+        if a.gguf or a.out or a.sections_from or a.dspark or a.dflash2:
+            ap.error("Muse --verify takes --checkpoint and optionally --drafter")
+        import verify_museglimmer
+        try:
+            ok = verify_museglimmer.verify(a.verify, a.checkpoint, a.drafter)
+        except S.ConvertError as e:
+            die(str(e))
+        sys.exit(0 if ok else 1)
     if a.verify:
         if not a.gguf or a.out or a.sections_from or a.checkpoint or a.dspark or a.dflash2:
             ap.error("--verify takes --gguf and nothing else")
@@ -2179,6 +2188,12 @@ def main():
                 ap.error("--head goes with a qwen35 checkpoint")
             import checkpoint_gemma4 as G
             G.build(a, Job, fingerprint, die)
+            return
+        if checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
+            if a.head or a.dflash2 or a.trunk:
+                ap.error("Muse --checkpoint takes --out, --drafter, --name, --workers and --force")
+            import checkpoint_museglimmer as MG
+            MG.build(a, Job, fingerprint, die)
             return
         if checkpoint_model_type(Path(a.checkpoint)) == "inkling2_loop":
             if a.drafter or a.head:

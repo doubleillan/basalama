@@ -49,9 +49,14 @@ int weights(Context& context) {
             }
         }
     }
-    // CUDA0's int8 projections: those of its layers (a layer split: those before the first stage's) and any outside a layer
+    // CUDA0's int8 projections: those of its layers (a layer split: those before the first stage's;
+    // a network stage: only its owned layers) and any outside a layer
     const DenseI8& dense_i8 = *context.dense_i8;
+    const bool net_stage = !multi_gpu && context.expert_layers.restricted();
+    const bool owns_last = !net_stage || context.expert_layers.contains(g.n_layers - 1, g.n_layers);
     const int64_t i8_hi = multi_gpu ? (*context.split_at)[0] : g.n_layers;
+    const uint64_t dense_i8_bytes =
+        net_stage ? dense_i8.bytes(context.expert_layers, g.n_layers, true) : dense_i8.bytes(0, i8_hi, true);
     uint64_t dense_bytes = 0, mtp_bytes = 0, head_bytes = 0;
     std::set<std::string> index_names;
     for_each_index_name(pack_files.index, [&](const std::string& n) { index_names.insert(n); });
@@ -88,11 +93,16 @@ int weights(Context& context) {
     if (planned) {
         // a layer split loads each stage's layers (the dense bytes partition) and the drafter's own copy of the head
         const bool draft_head = multi_gpu && !o.mtp.empty() && o.spec >= 2;
-        cuda0_fixed_bytes = pool_bytes + dense_bytes + head_bytes + (draft_head ? head_bytes : 0) + mtp_bytes + df_bytes +
-                            dm_bytes +
-                            dense_i8.bytes(0, i8_hi, true) +
+        cuda0_fixed_bytes = pool_bytes + dense_bytes + (owns_last ? head_bytes : 0) + (draft_head ? head_bytes : 0) +
+                            mtp_bytes + df_bytes + dm_bytes + dense_i8_bytes +
                             basalt::core::Verifier::hc8_plan_bytes(
                                 [&](const std::string& n) {
+                                    if (net_stage) {
+                                        if (n.rfind("blk.", 0) == 0)
+                                            return context.expert_layers.contains(std::atoll(n.c_str() + 4), g.n_layers) &&
+                                                   (basalt::core::hc_fp8_loaded() || index_names.count(n) > 0);
+                                        return owns_last && (basalt::core::hc_fp8_loaded() || index_names.count(n) > 0);
+                                    }
                                     return basalt::core::hc_fp8_loaded() ? n.rfind("blk.", 0) != 0 || std::atoll(n.c_str() + 4) < i8_hi
                                                            : index_names.count(n) > 0;
                                 }, g);
@@ -171,7 +181,7 @@ int weights(Context& context) {
     // the projections' int8 form (meta.dense_i8): per tensor int8 codes [out][in] and FP32 row scales [out], CUDA0's
     // layers' read into one block of VRAM
     if (!dense_i8.empty()) {
-        const uint64_t bytes = dense_i8.bytes(0, i8_hi, true);
+        const uint64_t bytes = dense_i8_bytes;
         void* block = nullptr;
         if (bytes > 0 && cudaMalloc(&block, bytes) != cudaSuccess) {
             basalt::log::error("basalt generate", "dense_i8: no room for %.0f MiB of int8 projections", (double) bytes / 1048576.0);
@@ -185,7 +195,12 @@ int weights(Context& context) {
         }
         int dev = 0;
         cudaGetDevice(&dev);
-        if (!dense_i8.place(*context.model_file, wt, (uint8_t*) block, 0, i8_hi, true, dev, i8_q8_1, *context.reads, err)) {
+        const bool placed = net_stage
+                                ? dense_i8.place(*context.model_file, wt, (uint8_t*) block, context.expert_layers,
+                                                 g.n_layers, true, dev, i8_q8_1, *context.reads, err)
+                                : dense_i8.place(*context.model_file, wt, (uint8_t*) block, 0, i8_hi, true, dev,
+                                                 i8_q8_1, *context.reads, err);
+        if (!placed) {
             basalt::log::error("basalt generate", "%s", err.c_str());
             return 1;
         }

@@ -67,7 +67,10 @@ class BasalamaManagerPresetTest(TestCase):
                 self.assertEqual(self.post("presets/save", {"model": "sample", "name": "bad", "rows": [row]})[0], 400)
         self.assertEqual(self.store.list_presets(), [])
         self.session.load.assert_not_called()
-        for endpoint in ("pc-exec-settings", "residency/lru-policy", "residency/move-experts", "residency/move-component"):
+        status, settings = self.post("pc-exec-settings")
+        self.assertEqual(status, 200)
+        self.assertFalse(settings["supported"])
+        for endpoint in ("residency/lru-policy", "residency/move-experts", "residency/move-component"):
             with self.subTest(endpoint=endpoint):
                 status, data = self.post(endpoint)
                 self.assertEqual(status, 501)

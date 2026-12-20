@@ -1,5 +1,6 @@
 // src/program/serve/commands.cpp - scheduling and protocol command dispatch.
 #include "state.hpp"
+#include <sstream>
 #include "basalt/core/expert_map.hpp"
 #include "sleep_order.hpp"
 #include "trace_reply.hpp"
@@ -236,6 +237,40 @@ Flow Runtime::dispatch() {
         if (!got && next_idle_line(-1) < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }
     finish_park_prefault(true);
+    if (line.rfind("NCACHE ", 0) == 0) {
+        std::istringstream in(line.substr(7));
+        std::string op, key, extra;
+        in >> op;
+        auto valid = [](const std::string& s) {
+            return !s.empty() && s.size() <= 128 &&
+                s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == std::string::npos;
+        };
+        bool ok = conversations && !batch_on() && !disk.enabled();
+        if (ok && op == "SAVE") {
+            uint64_t budget = 0;
+            ok = (in >> key >> budget) && valid(key) && budget && budget <= (1ull << 63) - 1 &&
+                 !(in >> extra) && live_ok && !live.empty();
+            if (ok) {
+                const BusyScope guard("named RAM checkpoint");
+                conversations->enable_named((size_t) budget);
+                ok = park_current(0, -1) && conversations->name_exact(key, live, live_imgs, cvec_cached, (size_t) budget);
+            }
+        } else if (ok && op == "LIST") {
+            std::vector<std::string> drops;
+            while (in >> key) {
+                if (!valid(key) || drops.size() >= 256) { ok = false; break; }
+                drops.push_back(key);
+            }
+            if (ok) for (const auto& name : drops) conversations->drop_named(name);
+        } else ok = false;
+        std::printf("NCACHE %d", ok ? 1 : 0);
+        if (conversations) for (const auto& entry : conversations->parked())
+            if (!entry.cache_name.empty())
+                std::printf(" %s:%zu:%zu", entry.cache_name.c_str(), entry.bytes(), entry.live.ids.size());
+        std::printf("\n");
+        std::fflush(stdout);
+        return Flow::next;
+    }
     const bool continuation = line.rfind("CCONT ", 0) == 0;
     if (!continuation) {
         exact_stop.clear();
@@ -388,8 +423,9 @@ Flow Runtime::dispatch() {
             if (id) runtime.live_control.finish(id);
         }
     } live_scope{*this};
-    if (continuation || line.rfind("CGEN ", 0) == 0) {
-        const auto job = live_line(std::string_view(line).substr(continuation ? 6 : 5));
+    const bool controlled_image = line.rfind("CGENI ", 0) == 0;
+    if (continuation || controlled_image || line.rfind("CGEN ", 0) == 0) {
+        const auto job = live_line(std::string_view(line).substr(continuation || controlled_image ? 6 : 5));
         if (job) live_scope.id = job->id;
         if (!job || batch_on() || !live_control.begin(job->id)) {
             std::puts("ERR live generation requires a fresh id and no concurrent batch requests");
@@ -397,7 +433,7 @@ Flow Runtime::dispatch() {
             return Flow::next;
         }
         if (!continuation) {
-            line = std::string("GEN ") + std::string(job->body);
+            line = std::string(controlled_image ? "GENI " : "GEN ") + std::string(job->body);
         } else {
             // CCONT <new id> <stopped id> <max_new> <original+emitted ids>.
             // Refuse *before* any model/request changes, not after prefill.

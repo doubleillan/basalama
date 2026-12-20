@@ -13,10 +13,11 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .catalog import ModelCatalog
+from .chat_vision import PROJECTORS, vision_config
 from .cluster import ClusterCoordinator
 from .config import LOCAL_CONFIG_PATH, LOCAL_DIR, BasalamaConfig, resolve_config, save_local_config
 from .engine_session import BasalamaEngineSession, resolve_basalt_kv
-from .modules import validate_selection, view as view_modules
+from .modules import register_projector, validate_selection, view as view_modules
 from .monitor import collect_telemetry
 from .presets import PresetStore
 
@@ -25,10 +26,20 @@ BASALT_KV_TYPES = ["fp16", "int8", "q5_1", "q4_0", "nvfp4", "fp8"]
 BASALT_KV_TYPES_BY_ARCH = {
     "deepseek41": ["fp16", "fp8"],
     "gemma4": ["fp16", "fp8"],
+    "museglimmer": ["fp16", "fp8", "int8", "nvfp4"],
     "qwen35": ["fp16", "int8", "q5_1", "nvfp4"],
     "qwen35moe": ["fp16", "int8", "q5_1", "nvfp4"],
     "qwen4exp": ["fp16", "int8", "q5_1", "q4_0", "nvfp4"],
 }
+
+
+def unsupported_controls(arch):
+    keys = {"prefill-mode", "prefill-async", "ubatch"}
+    if arch != "qwen4exp":
+        keys.update(("batch", "batch-auto", "threads"))
+    if arch not in PROJECTORS:
+        keys.update(("mmproj-device", "mmproj-load-mode", "mmproj-threads"))
+    return keys
 
 
 class BasalamaController:
@@ -43,6 +54,7 @@ class BasalamaController:
         self._engine_arg = engine_arg
         self.config: BasalamaConfig = resolve_config(models_dir_arg, modules_dir_arg, engine_arg)
         self.catalog: ModelCatalog = ModelCatalog(self.config)
+        self.catalog.projector_registry = MODEL_SETTINGS_PATH.with_name("mmproj-bindings.json")
         self.session: BasalamaEngineSession = BasalamaEngineSession(self.config, self.catalog)
         self.session.saved_settings_getter = self.get_saved_model_settings
         self.presets: PresetStore = PresetStore()
@@ -110,6 +122,7 @@ class BasalamaController:
 
         self.config = resolve_config(self._models_arg, self._modules_arg, self._engine_arg)
         self.catalog = ModelCatalog(self.config)
+        self.catalog.projector_registry = MODEL_SETTINGS_PATH.with_name("mmproj-bindings.json")
         self.catalog.refresh()
         self.session.reload_config(self.config, self.catalog)
         return self.paths_info()
@@ -141,10 +154,15 @@ class BasalamaController:
         own = dict(self._model_settings.get(model["id"], {}))
         default_engram_id = self.session.pick_default_engram(model) or ("embedded" if model.get("engram_embedded") else "none")
         default_engram_label = next((r["label"] for r in mv["engram"] if r["id"] == default_engram_id), "없음")
-        native_pack = model.get("arch") == "deepseek41" and model.get("format") == "basalt-pack"
+        muse = model.get("arch") == "museglimmer"
+        native_pack = model.get("arch") in ("deepseek41", "museglimmer") and model.get("format") == "basalt-pack"
         embedded_dspark = native_pack and model.get("dspark_embedded") is True
         plain_lookup = not embedded_dspark and (model.get("arch") != "deepseek41" or native_pack)
 
+        vision = model["arch"] in PROJECTORS
+        chunked = model["arch"] == "qwen4exp"
+        unsupported = unsupported_controls(model["arch"])
+        projector = next((row for row in mv["mmproj"] if row["id"] == own.get("mmproj-module")), None)
         # Annotate modules dict with exact fields expected by illama's chat settings dialog
         rank_rows = [{"id": "auto", "label": "자동 / 기존 설정", "compatibility": "compatible", "reason": ""}] + list(mv["rank"])
         modules_view = {
@@ -152,7 +170,7 @@ class BasalamaController:
             "rank": rank_rows,
             "supported": True,
             "mtp_supported": not native_pack,
-            "mmproj_supported": not native_pack,
+            "mmproj_supported": vision,
             "engram_supported": not native_pack,
             "note": "",
             "default_rank": "auto",
@@ -161,13 +179,13 @@ class BasalamaController:
             "default_mmproj": "none",
             "default_engram": default_engram_id,
             "current_mtp": "내장 MTP" if model.get("mtp") else "없음",
-            "current_mmproj": "없음",
-            "current_engram": "내장 Engram" if native_pack else default_engram_label,
-            "mmproj_registration_supported": False,
-            "mmproj_devices": ["cpu", "cuda"],
+            "current_mmproj": projector["label"] if projector else "없음",
+            "current_engram": "내장 Engram" if native_pack and not muse else default_engram_label,
+            "mmproj_registration_supported": vision,
+            "mmproj_devices": (["cuda"] if model["arch"] == "gemma4" else ["cpu", "cuda"]) if vision else [],
             "default_mmproj_device": "cuda",
-            "mmproj_threads_shared": True,
-            "mmproj_load_modes": ["sequential", "resident"],
+            "mmproj_threads_shared": False,
+            "mmproj_load_modes": ["sequential", "resident"] if vision else [],
             "default_mmproj_load_mode": "sequential",
         }
 
@@ -175,16 +193,12 @@ class BasalamaController:
         eff_kv_v = str(own.get("kv-cache-v") or "")
         eff_ctx = int(own.get("context") or 16384)
         eff_batch = int(own.get("batch") or 512)
-        eff_ubatch = int(own.get("ubatch") or eff_batch)
         eff_settings = {
             "context": eff_ctx,
             "kv-cache": eff_kv,
             "kv-cache-v": eff_kv_v,
-            "batch": eff_batch,
-            "ubatch": eff_ubatch,
+            **({"batch": eff_batch} if chunked else {}),
             "parallel-slots": 1,
-            "prefill-async": True,
-            "prefill-mode": "async-chunk",
             "cache-storage": str(own.get("cache-storage") or "ram"),
             "engram-module": own.get("engram-module", default_engram_id),
             "mmproj-module": own.get("mmproj-module", "none"),
@@ -203,12 +217,13 @@ class BasalamaController:
                 "kv_cache_v": True,
                 "draft": True,
                 "draft_max": True,
-                "batch": True,
-                "ubatch": True,
-                "batch_auto": True,
-                "prefill_async": True,
-                "prefill_mode": True,
-                "threads": True,
+                "batch": chunked,
+                "ubatch": False,
+                "batch_auto": chunked,
+                "prefill_async": False,
+                "prefill_mode": False,
+                "threads": chunked,
+                "chat_template": model.get("format") != "basalt-pack" and model["arch"] != "deepseek41",
                 "ram_margin": True,
                 "cache_storage": True,
             },
@@ -216,16 +231,18 @@ class BasalamaController:
             "model": model["id"],
             "info": model,
             "saved": own,
+            "unsupported_saved": sorted(unsupported.intersection(own)),
             "settings": eff_settings,
             "modules": modules_view,
             "native": False,
             "preset": False,
             "effective_threads": own.get("threads"),
-            "draft": plain_lookup,
+            "draft": bool(model.get("dflash_embedded")) if muse else plain_lookup,
+            "dflash_embedded": bool(model.get("dflash_embedded")),
             "mtp": bool(model.get("mtp")),
             "dspark": embedded_dspark,
-            "draft_max": 8 if embedded_dspark else 16,
-            "kv_v": str(model.get("arch") or "") not in ("deepseek41", "gemma4"),
+            "draft_max": 8 if embedded_dspark else (model.get("dflash_block_size") or 16),
+            "kv_v": str(model.get("arch") or "") not in ("deepseek41", "gemma4", "museglimmer"),
             "expert_prediction": model.get("arch") == "qwen4exp",
             "context_length": model.get("context_length"),
             "kv_types": arch_kv_types,
@@ -257,7 +274,7 @@ class BasalamaController:
             if key in settings and settings[key] not in (None, "", "none", "auto"):
                 clean_mods[key] = str(settings[key])
 
-        validate_selection(self.catalog, model, clean_mods, allow_unchecked=False)
+        selected = validate_selection(self.catalog, model, clean_mods, allow_unchecked=False)
 
         # Persist all execution settings (kv-cache, context, batch, threads, modules, etc.)
         merged = dict(self._model_settings.get(model["id"], {}))
@@ -266,6 +283,13 @@ class BasalamaController:
                 merged.pop(k, None)
             else:
                 merged[k] = v
+        if model.get("arch") == "museglimmer":
+            block = model.get("dflash_block_size") or 0
+            if merged.get("draft") is True and not block:
+                raise ValueError("이 Muse 팩에는 내장 DFlash 2가 없습니다.")
+            maximum = merged.get("draft-max", block)
+            if block and (type(maximum) is not int or not 2 <= maximum <= block):
+                raise ValueError(f"Muse DFlash 2 검증 단계는 2~{block} 사이 정수여야 합니다.")
         if model.get("dspark_embedded") and merged.get("dspark") is True:
             maximum = merged.get("draft-max", 4)
             if type(maximum) is not int or not 2 <= maximum <= 8:
@@ -276,20 +300,51 @@ class BasalamaController:
                 str(merged.get("kv-cache") or "fp16"),
                 str(merged.get("kv-cache-v") or "") or None,
             )
-        self._model_settings[model["id"]] = merged
-        self._save_model_settings()
+        mid = model["id"]
+        previous = self._model_settings.get(mid, {})
+        for key in unsupported_controls(model["arch"]):
+            if key in merged and merged[key] != previous.get(key):
+                raise ValueError(f"이 모델의 Basalt 단독 실행에서 지원하지 않는 설정입니다: {key}")
+        for key, maximum in (("batch", 4096), ("threads", 256)):
+            if key in merged and (type(merged[key]) is not int or not 1 <= merged[key] <= maximum):
+                raise ValueError(f"{key}: 1~{maximum} 정수가 필요합니다.")
+        from .named_cache import cache_options
+        cache_options(merged)
+        if type(merged.get("batch-auto", False)) is not bool:
+            raise ValueError("자동 배치 설정은 켜기 또는 끄기여야 합니다.")
+        if merged.get("chat-template", "native") not in ("native", "gguf") or (
+                merged.get("chat-template") == "gguf" and model["arch"] == "deepseek41"):
+            raise ValueError("지원하지 않는 채팅 템플릿입니다.")
+        if model["arch"] in PROJECTORS:
+            vision_config(model["arch"], merged.get("mmproj-module") or "none",
+                          self.config.default_engine_exe or Path("basalt"), merged)
+        registration = {}
+        if "mmproj" in selected:
+            binding = register_projector(self.catalog, model, selected["mmproj"])
+            registration["module_registration"] = {"kind": "mmproj", **binding}
+        if previous == merged:
+            return {**self.local_model_view(mid), **registration, "reload": False,
+                    "reload_pending": mid in self.session.pending_settings}
+        self._model_settings[mid] = merged
+        try:
+            self._save_model_settings()
+        except OSError:
+            self._model_settings[mid] = previous
+            raise
 
         self.session.module_selections[model["id"]] = {
             k: str(merged[k]) for k in ("engram-module", "mmproj-module", "mtp-module", "rank-module")
             if merged.get(k) not in (None, "", "none", "auto")
         }
 
-        # If this model is currently loaded and not deferred, reload with the updated settings
         st = self.session.status()
-        if st.get("loaded") and st.get("model") == model["id"] and not payload.get("defer_reload"):
-            self.session.load(model["id"])
-
-        return self.local_model_view(model["id"])
+        reload = False
+        if st.get("model") == mid and (st.get("loaded") or st.get("phase") == "loading"):
+            reload = self.session.settings_changed(mid, payload.get("defer_reload"))
+        result = self.local_model_view(mid)
+        result.update(reload=reload, reload_pending=mid in self.session.pending_settings)
+        result.update(registration)
+        return result
 
     def close(self) -> None:
         self.session.unload()

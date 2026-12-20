@@ -40,7 +40,7 @@ def test_rank_reaches_only_front_engine(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("where,value,experts", [
-    (1, "rank:" + "a"*24, 2),
+    (1, ["rank:" + "a"*24], 2),
     (0, "C:/outside.bin", 2),
     (0, ["rank:" + "a"*24], 2),
     (0, False, 2),
@@ -67,3 +67,15 @@ def test_invalid_rank_rejected_before_contacting_worker(tmp_path, monkeypatch, l
             list(preset_chat.stream(f.app, f.payload))
         connect.assert_not_called()
         f.launch.assert_not_called()
+
+
+def test_classic_rear_rank_is_sent_to_worker_preparation():
+    with fake_app() as f:
+        asset = "rank:" + "a" * 24
+        f.preset["layout_rows"][1]["expert_rank"] = asset
+        plan = preset_chat.resolve(f.app, ROUTE)
+        assert plan.rank_id is None
+        assert plan.remote_ranks == (("peer", asset),)
+        manager = preset_chat.runtime(f.app, plan)
+        assert manager.settings.rear_rank == asset
+        assert manager._prepare_request()["expert_rank"] == asset

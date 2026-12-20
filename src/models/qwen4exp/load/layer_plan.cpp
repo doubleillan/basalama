@@ -91,11 +91,28 @@ int layer_plan(Context& context) {
             if (l < lb || l >= le) out.insert(n);
         });
     };
+    const bool net_stage = !multi_gpu && context.expert_layers.restricted();
+    const bool owns_last = !net_stage || context.expert_layers.contains(g.n_layers - 1, g.n_layers);
     if (stage_trim) {
         add_foreign(0, split_at[0], skip);
         basalt::core::NativeDense::set_layer_range(0, (int) split_at[0]);
         basalt::log::info("basalt generate", "layer split: CUDA0 loads the dense weights of layers 0-%lld only",
                      (long long) split_at[0] - 1);
+    } else if (net_stage) {
+        for_each_index_name(pack_files.index, [&](const std::string& n) {
+            if (n.rfind("blk.", 0) != 0 || n.find("ple") != std::string::npos) return;
+            const int64_t l = std::atoll(n.c_str() + 4);
+            if (!context.expert_layers.contains(l, g.n_layers)) skip.insert(n);
+        });
+        const int64_t lo0 = context.expert_layers.segments.empty()
+                                ? context.expert_layers.begin
+                                : context.expert_layers.segments.front().first;
+        const int64_t hi0 = context.expert_layers.segments.empty()
+                                ? context.expert_layers.upper(g.n_layers)
+                                : context.expert_layers.segments.back().second;
+        basalt::core::NativeDense::set_layer_range((int) lo0, (int) hi0);
+        basalt::log::info("basalt generate", "network stage: CUDA0 loads the dense weights of layers %s only",
+                          context.expert_layers.describe(g.n_layers).c_str());
     }
     // One GPU: the hyper-connection down/up matrices are held only as 8-bit copies - the arena leaves their bf16 form
     // out and they are staged, copied and dropped right after the load.  A split keeps their bf16 form on every card, and
@@ -106,7 +123,12 @@ int layer_plan(Context& context) {
             const bool blk = n.rfind("blk.", 0) == 0 &&
                              (n.ends_with(".hc_attn_down.weight") || n.ends_with(".hc_attn_up.weight") ||
                               n.ends_with(".hc_ffn_down.weight") || n.ends_with(".hc_ffn_up.weight"));
-            if (blk || n == "output_hc_down.weight" || n == "output_hc_up.weight") hc8_names.insert(n);
+            if (blk) {
+                const int64_t l = std::atoll(n.c_str() + 4);
+                if (!net_stage || context.expert_layers.contains(l, g.n_layers)) hc8_names.insert(n);
+            } else if (owns_last && (n == "output_hc_down.weight" || n == "output_hc_up.weight")) {
+                hc8_names.insert(n);
+            }
         });
         for (const std::string& n : hc8_names) skip.insert(n);
     }
