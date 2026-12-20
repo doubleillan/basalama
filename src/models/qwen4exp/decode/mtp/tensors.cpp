@@ -60,14 +60,27 @@ bool MtpDrafter::plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint6
         }
         dense = kept;
     }
-    out = dense + (uint64_t) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+    const auto q8l = basalt::kernels::native_expert_layout(GGML_Q8_0, GGML_Q8_0, g.n_embd, g.n_ff);
+    const uint64_t q8_bytes = (uint64_t) g.n_expert * (uint64_t) q8l.bytes;
+    const uint64_t q2_bytes = (uint64_t) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+    const bool is_q8 = q8l.bytes > 0 && files.experts.size() == q8_bytes &&
+                       basalt::kernels::native_expert_supported(GGML_Q8_0, GGML_Q8_0, g.n_embd, g.n_ff);
+    out = dense + (is_q8 ? q8_bytes : q2_bytes);
     return true;
 }
 
 ModelGeometry MtpDrafter::draft_geometry(const MtpFiles& files, const ModelGeometry& g) {
     ModelGeometry d = g;
-    const uint64_t blob = basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
-    if (blob > 0 && files.experts.size() >= blob) d.n_expert = (int64_t) (files.experts.size() / blob);
+    const auto q8l = basalt::kernels::native_expert_layout(GGML_Q8_0, GGML_Q8_0, g.n_embd, g.n_ff);
+    const uint64_t q8_blob = (uint64_t) q8l.bytes;
+    const uint64_t q2_blob = basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+    if (q8_blob > 0 && files.experts.size() >= q8_blob &&
+        (files.experts.size() == (uint64_t) g.n_expert * q8_blob ||
+         (files.experts.size() % q8_blob == 0 && (q2_blob == 0 || files.experts.size() % q2_blob != 0)))) {
+        d.n_expert = (int64_t) (files.experts.size() / q8_blob);
+        return d;
+    }
+    if (q2_blob > 0 && files.experts.size() >= q2_blob) d.n_expert = (int64_t) (files.experts.size() / q2_blob);
     return d;
 }
 

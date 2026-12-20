@@ -498,11 +498,30 @@ def _qfn_mtp_experts(plan: _QfnMtpPlan):
             yield S.mtp_blob(gate_up, down)
 
 
+def _gguf_nextn_mtp_is_q8(plan: _GgufNextnMtpPlan) -> bool:
+    return plan.gate_exps[2] == 8 and plan.up_exps[2] == 8 and plan.down_exps[2] == 8
+
+
 def _gguf_nextn_mtp_experts(plan: _GgufNextnMtpPlan):
-    """Quantize GGUF Q8_0/BF16 routed experts to Basalt native Q2_0 blobs, cached on disk."""
+    """Stream native Q8_0 expert blobs directly when source is Q8_0, else quantize to Q2_0."""
+    h, ff, ne = plan.h, plan.ff, plan.ne
+    g_off, g_total, g_tid = plan.gate_exps
+    u_off, u_total, u_tid = plan.up_exps
+    d_off, d_total, d_tid = plan.down_exps
+    g_step, u_step, d_step = g_total // ne, u_total // ne, d_total // ne
+
+    if _gguf_nextn_mtp_is_q8(plan):
+        with plan.path.open("rb") as source:
+            for idx in range(ne):
+                yield (
+                    _read_draft_range(source, g_off + idx * g_step, g_step)
+                    + _read_draft_range(source, u_off + idx * u_step, u_step)
+                    + _read_draft_range(source, d_off + idx * d_step, d_step)
+                )
+        return
+
     import model_sections as S
 
-    h, ff, ne = plan.h, plan.ff, plan.ne
     blob_bytes = 3 * (h * ff * 18 // 64)
     total_bytes = ne * blob_bytes
     cache_dir = Path(tempfile.gettempdir()) / "basalama-mtp-q2-cache"
@@ -517,11 +536,6 @@ def _gguf_nextn_mtp_experts(plan: _GgufNextnMtpPlan):
                 yield chunk
             else:
                 return
-
-    g_off, g_total, g_tid = plan.gate_exps
-    u_off, u_total, u_tid = plan.up_exps
-    d_off, d_total, d_tid = plan.down_exps
-    g_step, u_step, d_step = g_total // ne, u_total // ne, d_total // ne
 
     def _quant_one(item):
         g_raw, u_raw, d_raw = item
@@ -566,7 +580,10 @@ def add_qfn_mtp(writer, plan: _QfnMtpPlan | _GgufNextnMtpPlan, dense: bytes) -> 
     writer.add_bytes("mtp/dense.index", plan.dense_index)
     if isinstance(plan, _GgufNextnMtpPlan):
         expert_size = writer.add_chunks("mtp/experts", _gguf_nextn_mtp_experts(plan))
-        expected_size = plan.ne * 3 * (plan.h * plan.ff * 18 // 64)
+        if _gguf_nextn_mtp_is_q8(plan):
+            expected_size = plan.ne * 3 * (plan.h * plan.ff // 32 * 34)
+        else:
+            expected_size = plan.ne * 3 * (plan.h * plan.ff * 18 // 64)
         if expert_size != expected_size:
             raise ValueError("GGUF MTP native expert section size mismatch.")
     else:

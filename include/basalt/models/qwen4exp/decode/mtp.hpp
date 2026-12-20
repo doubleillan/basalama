@@ -24,6 +24,7 @@
 #include "basalt/core/draft_cum.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
@@ -500,6 +501,9 @@ private:
     float* head_logits_ = nullptr;
     float* dummy_inj_ = nullptr;
     int64_t cap_ = 0, attn_scratch_floats_ = 0;
+    bool q8_experts_ = false;
+    basalt::kernels::NativeExpertLayout q8_layout_{};
+    uint64_t expert_bytes_ = 0;
 };
 
 }  // namespace basalt::core
