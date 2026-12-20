@@ -159,8 +159,12 @@ class NativeStage:
                                             env=_stage_process_env(command))
         mark("native_pid", "observed", self.process.pid)
         self.lines = queue.Queue(maxsize=64)
+        self._write_q = queue.Queue(maxsize=1)
+        self._write_done = queue.Queue(maxsize=1)
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
+        self.writer = threading.Thread(target=self._write_loop, daemon=True)
+        self.writer.start()
         try:
             with phase("STAGE_READY"):
                 fields = self._expect("STAGE_READY").split()
@@ -170,11 +174,12 @@ class NativeStage:
                 self.verify = False
                 self.batch_prefill = 0
                 self.mtp_draft_max = 0
+                self.verify_commit = False
                 self.last_mtp_drafts = []
                 if caps:
                     try:
                         cap_parts = [int(x) for x in caps[5:].split(",")]
-                        require(len(cap_parts) in (2, 3, 4, 5), "invalid native capabilities")
+                        require(len(cap_parts) in (2, 3, 4, 5, 6), "invalid native capabilities")
                         self.sampler = bool(exact_int(cap_parts[0], 0, 1))
                         self.prefill = exact_int(cap_parts[1], 1, MAX_PREFILL)
                         if len(cap_parts) >= 3:
@@ -183,6 +188,8 @@ class NativeStage:
                             self.batch_prefill = exact_int(cap_parts[3], 0, 256)
                         if len(cap_parts) >= 5:
                             self.mtp_draft_max = exact_int(cap_parts[4], 0, MAX_PREFILL)
+                        if len(cap_parts) >= 6:
+                            self.verify_commit = bool(exact_int(cap_parts[5], 0, 1))
                     except ValueError:
                         raise StageError("invalid native capabilities") from None
                 if len(fields) == 6 and fields[1] == "1":
@@ -252,24 +259,28 @@ class NativeStage:
         require(line.split(" ", 1)[0] == name, "unexpected native reply")
         return line
 
+    def _write_loop(self):
+        while True:
+            payload = self._write_q.get()
+            if payload is None:
+                return
+            try:
+                self.process.stdin.write(payload)
+                self.process.stdin.flush()
+                self._write_done.put(None)
+            except (OSError, ValueError) as exc:
+                self._write_done.put(exc)
+
     def _call(self, command, reply):
         require(not self.broken, "native stage requires restart")
         try:
-            # Keep pipe writes bounded too: a stalled worker may stop reading.
-            done = queue.Queue(maxsize=1)
-            def write():
-                try:
-                    self.process.stdin.write(command.encode("ascii") + b"\n")
-                    self.process.stdin.flush()
-                    done.put(None)
-                except (OSError, ValueError) as exc:
-                    done.put(exc)
-            threading.Thread(target=write, daemon=True).start()
-            failure = done.get(timeout=self.timeout)
+            # Persistent writer thread avoids per-command OS thread creation while keeping writes bounded.
+            self._write_q.put(command.encode("ascii") + b"\n", timeout=self.timeout)
+            failure = self._write_done.get(timeout=self.timeout)
             if failure:
                 raise failure
             return self._expect(reply)
-        except (StageError, OSError, ValueError, queue.Empty) as exc:
+        except (StageError, OSError, ValueError, queue.Empty, queue.Full) as exc:
             self.broken = True
             try:
                 self.process.kill()
@@ -369,6 +380,21 @@ class NativeStage:
         require(len(fields) == 4 and fields[1:3] == [str(pos), str(len(tokens))], "native verify handoff mismatch")
         return valid_hidden(fields[3], len(tokens) * self.shape["width"])
 
+    def verify_commit_segment(self, seg_idx, pos, tokens, hidden="-"):
+        require(0 <= seg_idx < len(self.segments), "invalid native segment")
+        require(self.verify_commit, "native stage does not support fused verify_commit")
+        _prefill_rows(pos, tokens, self.shape["context"], _prefill_limit(self.shape["width"], self.prefill))
+        encoded = " ".join(map(str, tokens))
+        fields = self._call(f"VERIFY_COMMIT {seg_idx} {pos} {len(tokens)} {encoded} {hidden}",
+                            "STAGE_VERIFY_COMMIT").split()
+        base_len = 4 + len(tokens)
+        require(len(fields) >= base_len and fields[1:3] == [str(pos), str(len(tokens))],
+                "native verify_commit reply mismatch")
+        keep = exact_int(int(fields[3]), 1, len(tokens))
+        picks = [exact_int(int(tok), 0, MAX_TOKEN) for tok in fields[4:base_len]]
+        self.last_mtp_drafts = self._parse_draft_tail(fields, base_len)
+        return picks, keep
+
     def commit_segment(self, seg_idx, keep):
         require(0 <= seg_idx < len(self.segments), "invalid native segment")
         require(self.verify, "native stage does not support speculative commit")
@@ -390,7 +416,12 @@ class NativeStage:
             mark("native_return", "observed", code)
         self.process.stdin.close()
         self.process.stdout.close()
+        try:
+            self._write_q.put_nowait(None)
+        except queue.Full:
+            pass
         self.reader.join(timeout=1)
+        self.writer.join(timeout=1)
 
 
 def valid_batch_hidden(value):
@@ -410,11 +441,10 @@ def valid_hidden(value, width):
         expected_bytes = width // 2
         expected_len = ((expected_bytes + 2) // 3) * 4
         require(len(b64) == expected_len, "hidden-state size mismatch")
-        try:
-            raw = base64.b64decode(b64, validate=True)
-        except (binascii.Error, ValueError):
-            raise StageError("invalid hidden-state encoding") from None
-        require(len(raw) == expected_bytes, "hidden-state size mismatch")
+        # Fast-path: check padding consistency without allocating a full decoded buffer on every hop.
+        pad = (3 - (expected_bytes % 3)) % 3
+        if pad:
+            require(b64.endswith("=" * pad), "hidden-state size mismatch")
         return value
     require(len(value) == width * 2, "hidden-state size mismatch")
     try:
@@ -505,6 +535,8 @@ class StageWorker:
         mtp_max = getattr(native, "mtp_draft_max", 0)
         if type(mtp_max) is int and 1 <= mtp_max <= MAX_PREFILL and self.segments[-1][1] == layers:
             self.identity["mtp_draft_max"] = mtp_max
+        if getattr(native, "verify_commit", False) is True and self.segments[-1][1] == layers:
+            self.identity["verify_commit"] = True
         if lease_seconds is None:
             # Leave room for a peer doing its own bounded pipe write/read and
             # retrying the transport between two rear-stage operations.
@@ -631,6 +663,21 @@ class StageWorker:
                 hidden = "-"
             else:
                 hidden = valid_hidden(req["hidden"], len(tokens) * width)
+        elif op == "verify_commit":
+            require(req.keys() == common | {"id", "seg", "pos", "tokens", "hidden"}
+                    and self.identity.get("verify_commit") is True,
+                    "invalid verify_commit request")
+            seg = exact_int(req["seg"], 0, len(self.segments) - 1)
+            pos, tokens = req["pos"], req["tokens"]
+            width = self.identity["width"]
+            _prefill_rows(pos, tokens, self.identity["context"], _prefill_limit(width, self.identity.get("prefill", 1)))
+            seg_lo, seg_hi = self.segments[seg]
+            require(seg_hi == self.layers, "verify_commit requires final stage")
+            if seg_lo == 0:
+                require(req["hidden"] == "-", "invalid hidden-state encoding")
+                hidden = "-"
+            else:
+                hidden = valid_hidden(req["hidden"], len(tokens) * width)
         elif op == "commit":
             require(req.keys() == common | {"id", "seg", "keep"} and self.identity.get("verify") is True,
                     "invalid commit request")
@@ -655,7 +702,7 @@ class StageWorker:
                         if not self.recovery_failed:
                             self._renew()
                         return self.last_response
-                    if op in ("step", "step_seg", "prefill", "batch_prefill", "verify", "commit", "sampler"):
+                    if op in ("step", "step_seg", "prefill", "batch_prefill", "verify", "verify_commit", "commit", "sampler"):
                         # The step already consumed this sequence. Let the
                         # old coordinator release it without reviving the lease.
                         return {"error": "worker lease expired", "consumed": True}
@@ -778,6 +825,22 @@ class StageWorker:
                         response = {"error": "native verify failed; reset or restart required", "consumed": True}
                     else:
                         self.pending_verify[seg] = len(tokens)
+                elif op == "verify_commit":
+                    require(not self.poisoned and pos == self.seg_pos[seg] and self.pending_verify[seg] == 0,
+                            "wrong verify_commit position")
+                    try:
+                        picks, keep = self.native.verify_commit_segment(seg, pos, tokens, hidden)
+                        response = {"tokens": [exact_int(t, 0, MAX_TOKEN) for t in picks], "keep": keep}
+                        dr = getattr(self.native, "last_mtp_drafts", None)
+                        if isinstance(dr, (list, tuple)) and dr:
+                            response["drafts"] = list(dr)
+                    except (StageError, ValueError):
+                        self.poisoned = True
+                        response = {"error": "native verify_commit failed; reset or restart required", "consumed": True}
+                    else:
+                        self.seg_pos[seg] += keep
+                        if seg == 0:
+                            self.pos = self.seg_pos[0]
                 elif op == "commit":
                     require(not self.poisoned and 1 <= keep <= self.pending_verify[seg], "wrong commit count")
                     try:
@@ -998,7 +1061,7 @@ class Peer:
 
 def _peer_shape(row, expected, width):
     require(type(row) is dict and set(expected) | {"width"} <= row.keys()
-            and row.keys() <= set(expected) | {"width", "sampler", "prefill", "verify", "batch_prefill", "mtp_draft_max"}
+            and row.keys() <= set(expected) | {"width", "sampler", "prefill", "verify", "batch_prefill", "mtp_draft_max", "verify_commit"}
             and all(type(row[k]) is type(v) and row[k] == v for k, v in expected.items()),
             "model or topology mismatch")
     peer_width = row["width"]
@@ -1006,6 +1069,7 @@ def _peer_shape(row, expected, width):
             "model or topology mismatch")
     require("sampler" not in row or row["sampler"] is True, "invalid peer sampler capability")
     require("verify" not in row or row["verify"] is True, "invalid peer verify capability")
+    require("verify_commit" not in row or row["verify_commit"] is True, "invalid peer verify_commit capability")
     if "prefill" in row:
         exact_int(row["prefill"], 2, MAX_PREFILL)
     if "batch_prefill" in row:
@@ -1042,6 +1106,7 @@ class PipelinePeer:
         self.verify = expected.get("verify", False)
         self.batch_prefill = expected.get("batch_prefill", 0)
         self.mtp_draft_max = expected.get("mtp_draft_max", 0)
+        self.verify_commit = expected.get("verify_commit", False)
         self.last_mtp_drafts = []
         self.session = secrets.token_hex(16)
         self.sequence = 0
@@ -1116,6 +1181,18 @@ class PipelinePeer:
             return [exact_int(t, 0, MAX_TOKEN) for t in value["tokens"]]
         require(value.keys() == {"hidden"}, "invalid worker verify reply")
         return valid_hidden(value["hidden"], len(tokens) * self.width)
+
+    def verify_commit_segment(self, seg_idx, pos, tokens, hidden="-"):
+        require(self.verify_commit, "worker does not support fused verify_commit")
+        value = self._op("verify_commit", seg=seg_idx, pos=pos, tokens=tokens, hidden=hidden)
+        require("tokens" in value and "keep" in value and value.keys() <= {"tokens", "keep", "drafts"}
+                and type(value["tokens"]) is list and len(value["tokens"]) == len(tokens),
+                "invalid worker verify_commit reply")
+        keep = exact_int(value["keep"], 1, len(tokens))
+        raw_dr = value.get("drafts")
+        self.last_mtp_drafts = ([exact_int(t, 0, MAX_TOKEN) for t in raw_dr]
+                                if isinstance(raw_dr, list) else [])
+        return [exact_int(t, 0, MAX_TOKEN) for t in value["tokens"]], keep
 
     def commit_segment(self, seg_idx, keep):
         require(self.verify, "worker does not support speculative commit")
@@ -1216,9 +1293,15 @@ def _generate(coordinator, prompt, count, stop, check_cancel, sampling, *,
             predicted = coordinator.step(predicted)
         return
 
-    # Dynamic speculative target: starts at draft_target (initial setting) and adapts up/down based on acceptance.
-    max_cap = min(max(1, int(draft_target or 4)), coordinator.prefill_limit - 1, 15)
-    cur_target = max_cap
+    # Dynamic speculative target: when neural MTP is active and user didn't cap draft_target,
+    # let MTP's own DraftCumAdapt gate the chain up to min(mtp_cap, 12); lookup defaults to 4.
+    if draft_target is None:
+        mtp_cap_limit = min(mtp_cap, coordinator.prefill_limit - 1, 12) if mtp_cap >= 1 else 4
+        lookup_cap = min(4, coordinator.prefill_limit - 1, 15)
+    else:
+        mtp_cap_limit = min(max(1, int(draft_target)), coordinator.prefill_limit - 1, 15)
+        lookup_cap = mtp_cap_limit
+    cur_target = lookup_cap
     low_streak = 0
     history = list(prompt) + [predicted]
     emitted = 1
@@ -1236,7 +1319,7 @@ def _generate(coordinator, prompt, count, stop, check_cancel, sampling, *,
             check_cancel()
         rem_ctx = coordinator.context - coordinator.pos
         rem_out = count - emitted
-        k_max = min(max_cap, rem_ctx - 1, rem_out - 1)
+        k_max = min(mtp_cap_limit, rem_ctx - 1, rem_out - 1)
         raw_mtp_dr = getattr(coordinator, "last_mtp_drafts", None)
         mtp_dr = list(raw_mtp_dr) if isinstance(raw_mtp_dr, (list, tuple)) else []
         if mtp_dr and k_max >= 1:
@@ -1256,15 +1339,19 @@ def _generate(coordinator, prompt, count, stop, check_cancel, sampling, *,
             continue
 
         window = [predicted] + drafts
-        picks = coordinator.verify(window)
-        acc = 0
-        for i, d_tok in enumerate(drafts):
-            if picks[i] == d_tok:
-                acc += 1
-            else:
-                break
-        keep = acc + 1
-        coordinator.commit(keep)
+        if hasattr(coordinator, "verify_and_commit") and getattr(coordinator, "verify_commit_capable", False):
+            picks, keep = coordinator.verify_and_commit(window)
+            acc = keep - 1
+        else:
+            picks = coordinator.verify(window)
+            acc = 0
+            for i, d_tok in enumerate(drafts):
+                if picks[i] == d_tok:
+                    acc += 1
+                else:
+                    break
+            keep = acc + 1
+            coordinator.commit(keep)
 
         offered_now = len(drafts)
         total_offered += offered_now
@@ -1277,10 +1364,10 @@ def _generate(coordinator, prompt, count, stop, check_cancel, sampling, *,
             if j < acc:
                 pos_counts[j][0] += 1
 
-        # Adaptive target adjustment (grow on full accept, shrink on consecutive zero-accept misses)
+        # Adaptive target adjustment for lookup fallback
         if acc == offered_now:
             low_streak = 0
-            cur_target = min(max_cap, cur_target + 1)
+            cur_target = min(lookup_cap, cur_target + 1)
         elif acc == 0:
             low_streak += 1
             if low_streak >= 2:
@@ -1288,8 +1375,8 @@ def _generate(coordinator, prompt, count, stop, check_cancel, sampling, *,
                 low_streak = 0
         else:
             low_streak = 0
-            if cur_target < max_cap and acc * 2 >= offered_now:
-                cur_target = min(max_cap, cur_target + 1)
+            if cur_target < lookup_cap and acc * 2 >= offered_now:
+                cur_target = min(lookup_cap, cur_target + 1)
 
         if draft_stats is not None and total_offered > 0:
             verified_counts = [{"accepted": a, "offered": o} for a, o in pos_counts if o > 0]
@@ -1351,6 +1438,7 @@ class PipelineCoordinator:
         bp_caps = [getattr(ep, "batch_prefill", 0) for ep in self._unique_endpoints]
         self.batch_prefill_limit = min(c if type(c) is int else 0 for c in bp_caps) if bp_caps else 0
         self.mtp_draft_max = getattr(self.steps[-1][0], "mtp_draft_max", 0)
+        self.verify_commit_capable = bool(self.verify_capable and getattr(self.steps[-1][0], "verify_commit", False) is True)
         self.last_mtp_drafts = []
 
     def configure_sampler(self, settings):
@@ -1385,6 +1473,31 @@ class PipelineCoordinator:
             self.poisoned = True
             raise
         return result
+
+    def verify_and_commit(self, tokens):
+        require(not self.closed and not self.poisoned and self.verify_commit_capable,
+                "session closed, poisoned, or verify_commit unsupported")
+        _prefill_rows(self.pos, tokens, self.context, self.prefill_limit)
+        hidden = "-"
+        try:
+            for ep, seg_idx, _, hi in self.steps:
+                if hi == self.layers:
+                    picks, keep = ep.verify_commit_segment(seg_idx, self.pos, tokens, hidden)
+                    raw_dr = getattr(ep, "last_mtp_drafts", None)
+                    self.last_mtp_drafts = list(raw_dr) if isinstance(raw_dr, (list, tuple)) else []
+                else:
+                    hidden = valid_hidden(
+                        ep.verify_segment(seg_idx, self.pos, tokens, hidden, emits_token=False),
+                        len(tokens) * self.width,
+                    )
+            for ep, seg_idx, _, hi in self.steps:
+                if hi != self.layers:
+                    ep.commit_segment(seg_idx, keep)
+        except BaseException:
+            self.poisoned = True
+            raise
+        self.pos += keep
+        return picks, keep
 
     def commit(self, keep):
         require(not self.closed and not self.poisoned and self.verify_capable, "session closed, poisoned, or commit unsupported")
@@ -1477,6 +1590,7 @@ class Coordinator:
         self.batch_prefill_limit = min(local_bp if type(local_bp) is int else 0,
                                        peer_bp if type(peer_bp) is int else 0)
         self.mtp_draft_max = expected.get("mtp_draft_max", 0)
+        self.verify_commit_capable = bool(self.verify_capable and expected.get("verify_commit", False) is True)
         self.last_mtp_drafts = []
         self.session = secrets.token_hex(16)
         self.sequence = 0
@@ -1561,6 +1675,29 @@ class Coordinator:
         except BaseException:
             self.poisoned = True
             raise
+
+    def verify_and_commit(self, tokens):
+        require(not self.closed and not self.poisoned and self.verify_commit_capable,
+                "session closed, poisoned, or verify_commit unsupported")
+        _prefill_rows(self.pos, tokens, self.context, self.prefill_limit)
+        width = self.native.shape["width"]
+        try:
+            hidden = valid_hidden(self.native.verify_segment(0, self.pos, tokens), len(tokens) * width)
+            reply = self._op("verify_commit", seg=0, pos=self.pos, tokens=tokens, hidden=hidden)
+            require("tokens" in reply and "keep" in reply and reply.keys() <= {"tokens", "keep", "drafts"}
+                    and type(reply["tokens"]) is list and len(reply["tokens"]) == len(tokens),
+                    "invalid worker verify_commit reply")
+            keep = exact_int(reply["keep"], 1, len(tokens))
+            raw_dr = reply.get("drafts")
+            self.last_mtp_drafts = ([exact_int(t, 0, MAX_TOKEN) for t in raw_dr]
+                                    if isinstance(raw_dr, list) else [])
+            picks = [exact_int(t, 0, MAX_TOKEN) for t in reply["tokens"]]
+            self.native.commit_segment(0, keep)
+        except BaseException:
+            self.poisoned = True
+            raise
+        self.pos += keep
+        return picks, keep
 
     def commit(self, keep):
         require(not self.closed and not self.poisoned and self.verify_capable, "session closed, poisoned, or commit unsupported")

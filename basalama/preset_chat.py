@@ -33,7 +33,7 @@ class Layout:
     expert_prediction: bool = False
     tps_limit: float | None = None
     spec_lookup: bool = True
-    draft_target: int = 4
+    draft_target: int | None = None
     mtp_module: str | None = None
 
     def segments_by_pc(self):
@@ -145,9 +145,9 @@ def layout(app, preset):
     spec_lookup = bool(arch == "qwen4exp" and eng_cfg.get("draft") is not False)
     raw_target = eng_cfg.get("draft-max")
     try:
-        draft_target = max(1, min(15, int(raw_target))) if raw_target not in (None, "") else 4
+        draft_target = max(1, min(15, int(raw_target))) if raw_target not in (None, "") else None
     except (TypeError, ValueError):
-        draft_target = 4
+        draft_target = None
     raw_mtp = eng_cfg.get("mtp-module")
     mtp_module = None
     if arch == "qwen4exp" and isinstance(raw_mtp, str) and raw_mtp.strip() and raw_mtp not in ("none", "auto"):

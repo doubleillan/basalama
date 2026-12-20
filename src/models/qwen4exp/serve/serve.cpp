@@ -437,7 +437,7 @@ int Engine::network_stage_loop() {
         }
     }
     if (n_seg == 1) {
-        std::printf("STAGE_READY 1 %lld %lld %zu %lld caps=%d,%d,1,%d,%d\n",
+        std::printf("STAGE_READY 1 %lld %lld %zu %lld caps=%d,%d,1,%d,%d,1\n",
                     (long long) network_segments_[0].first, (long long) network_segments_[0].second,
                     network_hand_bytes_, (long long) o.max_context, (int) has_head_seg, max_prefill, max_batch_prefill,
                     net_mtp_ready ? mtp_max_drafts : 0);
@@ -447,7 +447,7 @@ int Engine::network_stage_loop() {
             if (i > 0) spec += ",";
             spec += std::to_string(network_segments_[i].first) + ":" + std::to_string(network_segments_[i].second);
         }
-        std::printf("STAGE_READY 2 %s %zu %lld caps=%d,%d,1,%d,%d\n",
+        std::printf("STAGE_READY 2 %s %zu %lld caps=%d,%d,1,%d,%d,1\n",
                     spec.c_str(), network_hand_bytes_, (long long) o.max_context, (int) has_head_seg, max_prefill,
                     max_batch_prefill, net_mtp_ready ? mtp_max_drafts : 0);
     }
@@ -814,7 +814,6 @@ int Engine::network_stage_loop() {
             }
             next_pos[(size_t) seg_idx] += keep;
             pending_rows[(size_t) seg_idx] = 0;
-            maybe_adapt();
             std::printf("STAGE_COMMIT %lld", (long long) next_pos[(size_t) seg_idx]);
             if (n_mtp_drafts > 0) {
                 std::printf(" DRAFT %d", n_mtp_drafts);
@@ -822,10 +821,12 @@ int Engine::network_stage_loop() {
             }
             std::printf("\n");
             std::fflush(stdout);
+            maybe_adapt();
             continue;
         }
         const bool prefill = op == "PREFILL";
-        const bool verify = op == "VERIFY";
+        const bool verify_commit = op == "VERIFY_COMMIT";
+        const bool verify = (op == "VERIFY") || verify_commit;
         bool parsed = (op == "STEP" || op == "STEP_SEG" || prefill || verify);
         if (parsed && op != "STEP") parsed = bool(in >> seg_idx);
         parsed = parsed && bool(in >> pos);
@@ -842,6 +843,10 @@ int Engine::network_stage_loop() {
         const auto [seg_lo, seg_hi] = network_segments_[(size_t) seg_idx];
         const bool needs_in = seg_lo > 0;
         const bool emits_token = seg_hi == g.n_layers;
+        if (verify_commit && !emits_token) {
+            reject("VERIFY_COMMIT requires the final stage");
+            continue;
+        }
         auto* raw_in = reinterpret_cast<uint8_t*>(network_hand_in_host_);
         auto* raw_out = reinterpret_cast<uint8_t*>(network_hand_out_host_);
         if (!needs_in) {
@@ -929,7 +934,45 @@ int Engine::network_stage_loop() {
             continue;
         }
         slot_zeroed = true;
-        if (verify) {
+        int vc_keep = 0;
+        int n_step_drafts = 0;
+        bool run_adapt_after = false;
+        if (verify_commit) {
+            int acc = 0;
+            while (acc < rows - 1 && tokens[acc + 1] == picks[acc]) ++acc;
+            vc_keep = acc + 1;
+            if (!active_ver.commit_external(vc_keep, e)) {
+                poisoned = true;
+                if (!e.empty()) basalt::log::error("basalt stage", "verify_commit: %s", e.c_str());
+                reject("stage verify_commit failed; restart the process");
+                continue;
+            }
+            for (int t = 0; t < vc_keep; ++t) {
+                (void) basalt::model::network_sample_history(
+                    history.data(), history_cap, pos + t, tokens[t], 0, hist_stage.data());
+            }
+            if (net_mtp_ready) {
+                bool mtp_ok = true;
+                if (mtp_tail_pos == pos - 1) mtp_ok = mtp_flush_tail(tokens[0], e);
+                mtp_tail_pos = -1;
+                if (mtp_ok) {
+                    if (rows > 1 && mtp_last_drafts > 0 && rows - 1 <= mtp_last_drafts) {
+                        mtp_cum_adapt.observe(mtp_probs.data(), rows - 1, acc);
+                    }
+                    mtp.set_cum_th(mtp_cum_adapt.th());
+                    mtp_ok = mtp.draft(rows, picks.data(), pos, acc, mtp_drafts.data(), e, mtp_probs.data(), &n_step_drafts);
+                    mtp_last_drafts = n_step_drafts;
+                }
+                if (!mtp_ok) {
+                    poisoned = true;
+                    if (!e.empty()) basalt::log::error("basalt stage", "rear-stage MTP draft: %s", e.c_str());
+                    reject("stage MTP draft failed; restart the process");
+                    continue;
+                }
+            }
+            next_pos[(size_t) seg_idx] += vc_keep;
+            run_adapt_after = true;
+        } else if (verify) {
             pending_rows[(size_t) seg_idx] = rows;
             pending_pos[(size_t) seg_idx] = pos;
             for (int t = 0; t < rows; ++t) {
@@ -947,9 +990,8 @@ int Engine::network_stage_loop() {
             }
         } else {
             next_pos[(size_t) seg_idx] += rows;
-            if (!prefill) maybe_adapt();
+            if (!prefill) run_adapt_after = true;
         }
-        int n_step_drafts = 0;
         if (emits_token && net_mtp_ready && !verify) {
             bool mtp_ok = true;
             if (mtp_tail_pos == pos - 1) mtp_ok = mtp_flush_tail(tokens[0], e);
@@ -978,7 +1020,15 @@ int Engine::network_stage_loop() {
         } else {
             data = "-";
         }
-        if (verify) {
+        if (verify_commit) {
+            std::printf("STAGE_VERIFY_COMMIT %lld %d %d", (long long) pos, rows, vc_keep);
+            for (int t = 0; t < rows; ++t) std::printf(" %d", (int) picks[t]);
+            if (n_step_drafts > 0) {
+                std::printf(" DRAFT %d", n_step_drafts);
+                for (int d = 0; d < n_step_drafts; ++d) std::printf(" %d", (int) mtp_drafts[(size_t) d]);
+            }
+            std::printf("\n");
+        } else if (verify) {
             if (!emits_token) {
                 std::printf("STAGE_VERIFY %lld %d %s\n", (long long) pos, rows, data.c_str());
             } else {
@@ -1001,6 +1051,7 @@ int Engine::network_stage_loop() {
         if (activity_on && std::chrono::steady_clock::now() - last_activity >= std::chrono::milliseconds(500))
             report_activity();
         std::fflush(stdout);
+        if (run_adapt_after) maybe_adapt();
     }
     return 0;
 }
