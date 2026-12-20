@@ -38,31 +38,143 @@ def rank_view(path, spans) -> dict[str, Any]:
     return {"supported": bool(orders), "orders": dict(orders), "source": path.name}
 
 
+def _layer_spans(layer_ids: list[int]) -> list[list[int]]:
+    if not layer_ids:
+        return []
+    ordered = sorted(set(layer_ids))
+    spans: list[list[int]] = []
+    for lid in ordered:
+        if spans and lid == spans[-1][1] + 1:
+            spans[-1][1] = lid
+        else:
+            spans.append([lid, lid])
+    return spans
+
+
 def placement_view(snapshot, activity):
-    if not activity.get("layers") and not activity.get("cards"):
-        return snapshot
+    has_activity = bool(activity.get("layers") or activity.get("cards"))
     processes = []
     for process in snapshot.get("processes", []):
-        if process["pid"] == activity.get("pid"):
+        os_gpu = int(process.get("gpu_bytes") or 0)
+        os_ram = int(process.get("ram_bytes") or 0)
+        comps = process.get("components") or []
+        comp0 = comps[0] if comps else {}
+        cache_k = comp0.get("cache_k")
+        cache_v = comp0.get("cache_v")
+
+        if has_activity and process["pid"] == activity.get("pid"):
+            cards = activity.get("cards") or {}
+            primary_bus = next(iter(cards.keys()), "GPU 0")
+            total_card_experts_b = sum(int(c.get("experts") or 0) for c in cards.values())
+            total_card_slots = sum(int(c.get("expert_slots") or 0) for c in cards.values())
+            total_kv_b = sum(int(c.get("kv") or 0) for c in cards.values() if c.get("kv") is not None)
+
+            layers = activity.get("layers") or []
+            total_gpu_exps = sum(sum(1 for t in l["tier"] if t == 0) for l in layers)
+            total_ram_exps = sum(sum(1 for t in l["tier"] if t == 1) for l in layers)
+            if total_card_experts_b > 0 and total_card_slots > 0:
+                blob_b = total_card_experts_b / total_card_slots
+            elif total_gpu_exps > 0 and os_gpu > 0:
+                blob_b = max(0, os_gpu - total_kv_b) * 0.72 / total_gpu_exps
+            elif total_ram_exps > 0 and os_ram > 0:
+                blob_b = os_ram * 0.80 / total_ram_exps
+            else:
+                blob_b = 0.0
+
             rows = []
-            for layer in activity["layers"]:
+            gpu_layer_ids: list[int] = []
+            ram_layer_ids: list[int] = []
+            file_layer_ids: list[int] = []
+            sum_layer_gpu = 0
+            sum_layer_ram = 0
+            for layer in layers:
                 homes = {field: [] for field in TIER_FIELDS}
                 for expert, tier in enumerate(layer["tier"]):
                     homes[TIER_FIELDS[tier]].append(expert)
-                rows.append({"kind": "layers", "part": "experts", "layer": layer["layer"],
-                             **homes, "n_expert": len(layer["tier"]), "recent_freq": layer["freq"]})
-            for bus, card in activity.get("cards", {}).items():
-                rows.append({"kind": "layers", "part": "expert_cache", "layer": -1,
-                             "device": bus, "gpu_bytes": card["experts"], "expert_slots": card["expert_slots"],
-                             "allocation_source": "engine-allocator"})
-                if card["kv"] is not None:
-                    rows.append({"kind": "kv", "part": "cache", "layer": -1, "device": bus,
-                                 "gpu_bytes": card["kv"], "allocation_source": "engine-allocator"})
-            # Process totals are measured separately from the engine's placement table.
-            process = {**process, "placement": {"rows": rows, "sampled_at": activity.get("sampled_at") or time.time(),
-                                                "read_only": True,
-                       "reconciliation": {"os_ram_bytes": process.get("ram_bytes"),
-                                          "os_gpu_bytes": process.get("gpu_bytes")}}}
+                g_b = int(round(len(homes["gpu_experts"]) * blob_b))
+                r_b = int(round(len(homes["ram_experts"]) * blob_b))
+                f_b = int(round(len(homes["file_experts"]) * blob_b))
+                p_b = int(round(len(homes["peer_experts"]) * blob_b))
+                lid = int(layer["layer"])
+                if homes["gpu_experts"]:
+                    gpu_layer_ids.append(lid)
+                if homes["ram_experts"]:
+                    ram_layer_ids.append(lid)
+                if homes["file_experts"]:
+                    file_layer_ids.append(lid)
+                sum_layer_gpu += g_b
+                sum_layer_ram += r_b
+                rows.append({
+                    "kind": "layers", "part": "experts", "layer": lid,
+                    "device": primary_bus,
+                    **homes, "n_expert": len(layer["tier"]), "recent_freq": layer["freq"],
+                    "gpu_bytes": g_b, "ram_bytes": r_b, "ram_allocated_bytes": r_b,
+                    "file_bytes": f_b, "peer_bytes": p_b,
+                    "allocation_source": "engine-allocator" if total_card_slots > 0 else "process-telemetry",
+                })
+
+            for bus, card in cards.items():
+                rows.append({
+                    "kind": "layers", "part": "expert_cache", "layer": -1, "device": bus,
+                    "gpu_bytes": int(card["experts"]), "expert_slots": int(card["expert_slots"]),
+                    "allocation_source": "engine-allocator",
+                })
+                if card.get("kv") is not None:
+                    rows.append({
+                        "kind": "kv", "part": "cache", "layer": -1, "device": bus,
+                        "gpu_bytes": int(card["kv"]), "ram_bytes": 0, "file_bytes": 0,
+                        "cache_k": cache_k, "cache_v": cache_v,
+                        "allocation_source": "engine-allocator",
+                    })
+
+            if not cards:
+                rem_gpu = max(0, os_gpu - sum_layer_gpu)
+                rem_ram = max(0, os_ram - sum_layer_ram)
+                if rem_gpu > 0 or rem_ram > 0:
+                    rows.append({
+                        "kind": "common", "part": "dense_and_runtime", "layer": -1, "device": primary_bus,
+                        "gpu_bytes": rem_gpu, "ram_bytes": rem_ram, "ram_allocated_bytes": rem_ram, "file_bytes": 0,
+                        "allocation_source": "process-telemetry",
+                    })
+
+            tier_layers = {
+                "gpu_bytes": _layer_spans(gpu_layer_ids),
+                "ram_allocated_bytes": _layer_spans(ram_layer_ids),
+                "file_bytes": _layer_spans(file_layer_ids),
+            }
+            process = {
+                **process,
+                "placement": {
+                    "rows": rows,
+                    "tier_layers": tier_layers,
+                    "sampled_at": activity.get("sampled_at") or time.time(),
+                    "read_only": True,
+                    "reconciliation": {
+                        "os_ram_bytes": process.get("ram_bytes"),
+                        "os_gpu_bytes": process.get("gpu_bytes"),
+                    },
+                },
+            }
+        elif os_gpu > 0 or os_ram > 0:
+            # Dense / non-MoE process or before first EXPERT_ACTIVITY sample: still report clean tier/KV breakdown
+            rows = [{
+                "kind": "layers", "part": "weights", "layer": -1, "device": "GPU 0",
+                "gpu_bytes": os_gpu, "ram_bytes": os_ram, "ram_allocated_bytes": os_ram, "file_bytes": 0,
+                "cache_k": cache_k, "cache_v": cache_v,
+                "allocation_source": "process-telemetry",
+            }]
+            process = {
+                **process,
+                "placement": {
+                    "rows": rows,
+                    "sampled_at": time.time(),
+                    "read_only": True,
+                    "reconciliation": {
+                        "os_ram_bytes": process.get("ram_bytes"),
+                        "os_gpu_bytes": process.get("gpu_bytes"),
+                    },
+                },
+            }
         processes.append(process)
     return {**snapshot, "processes": processes}
 

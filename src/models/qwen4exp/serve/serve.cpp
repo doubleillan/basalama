@@ -452,6 +452,15 @@ int Engine::network_stage_loop() {
                     max_batch_prefill, net_mtp_ready ? mtp_max_drafts : 0);
     }
     if (g.n_expert > 0) std::puts("INFO expert_activity=1");
+    {
+        char pci_bus[32] = "0000:00:00.0";
+        (void) cudaDeviceGetPCIBusId(pci_bus, (int) sizeof(pci_bus), 0);
+        const int64_t x_slots = xcache.slots();
+        const uint64_t x_mib = (uint64_t) std::max<int64_t>(0, xcache.bytes()) >> 20;
+        const uint64_t kv_mib = basalt::core::session_kv_mapped_bytes(ss) >> 20;
+        std::printf("INFO cards=%s/%lld/-/%llu/%llu\n",
+                    pci_bus, (long long) x_slots, (unsigned long long) x_mib, (unsigned long long) kv_mib);
+    }
     std::fflush(stdout);
     auto reject = [](const char* why) {
         std::printf("STAGE_ERROR %s\n", why);

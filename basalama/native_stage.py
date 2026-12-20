@@ -234,6 +234,8 @@ class NativeStage:
                     self.lines.put(raw.decode("ascii").strip())
                 elif raw.startswith(b"EXPERT_ACTIVITY "):
                     self.expert_activity.feed(raw.decode("ascii", "ignore").strip())
+                elif raw.startswith(b"INFO cards="):
+                    self.expert_activity.feed_cards(raw.decode("ascii", "ignore").strip()[len("INFO cards="):])
                 elif raw.strip() == b"INFO expert_activity=1":
                     self.expert_activity_supported = True
                     try:

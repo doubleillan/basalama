@@ -361,7 +361,7 @@ const memoryValue=n=>!Number.isFinite(n)?'미측정':n===0?'0 GiB':n<1024?`${n} 
 const fileName=path=>String(path||'').split(/[\\/]/).pop();
 const componentKinds={layers:'레이어',mtp:'MTP / draft',mmproj:'mmproj',engram:'Engram / PLE',kv:'KV cache'};
 function residencyCell(row,text,cls){const c=el('td',cls,text);row.append(c);return c;}
-const placementPart={non_expert:'비전문가 가중치',weights:'가중치',experts:'전문가',expert_cache:'전문가 GPU 캐시 (사용 중)',expert_cache_free:'전문가 GPU 캐시 (빈 슬롯 예약)',engine_overhead:'기타 엔진 점유',gpu_shared_spill:'공유 GPU 메모리 (WDDM RAM 스필)',stored_original:'보존 원본','row cache':'행 캐시'};
+const placementPart={non_expert:'비전문가 가중치',dense_and_runtime:'비전문가 가중치 · 어텐션 · 런타임',cache:'KV 캐시',weights:'가중치',experts:'전문가',expert_cache:'전문가 GPU 캐시 (사용 중)',expert_cache_free:'전문가 GPU 캐시 (빈 슬롯 예약)',engine_overhead:'기타 엔진 점유',gpu_shared_spill:'공유 GPU 메모리 (WDDM RAM 스필)',stored_original:'보존 원본','row cache':'행 캐시'};
 const placementKind={layers:'레이어',common:'입력·출력 공통',mtp:'MTP / draft',kv:'KV 캐시',state:'순환·작업 공간',mmproj:'mmproj',engram:'Engram / PLE',overhead:'기타 엔진 점유'};
 function kvStorageFormat(value,side){
  const name=String(value??'').trim().toLowerCase();
