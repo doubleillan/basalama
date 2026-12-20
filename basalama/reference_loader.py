@@ -156,7 +156,7 @@ def _quantize_bf16_to_i8_into(
     dst_map: mmap.mmap,
     dst_offset: int,
     scales_offset: int,
-    chunk_rows: int = 4096,
+    chunk_rows: int = 1024,
 ) -> None:
     """Stream BF16 [n, k] from disk -> int8 [n, k] + fp32 scales [n] into dst_map."""
     scales = np.empty(n, dtype=np.float32)
@@ -174,8 +174,10 @@ def _quantize_bf16_to_i8_into(
         b = q.tobytes()
         dst_map[out_pos : out_pos + len(b)] = b
         out_pos += len(b)
+        del x, amax, sc, inv, q, b
     sb = scales.astype("<f4").tobytes()
     dst_map[scales_offset : scales_offset + len(sb)] = sb
+    del scales, sb
 
 
 @dataclass
@@ -228,6 +230,7 @@ def open_qwen4exp_reference(
     draft_path: str | Path | None = None,
     draft_kind: str = "dflash",
     rear_stage_cut: int | None = None,
+    stage_segments: list[tuple[int, int]] | None = None,
 ) -> Iterator[ReferenceSession]:
     """Create anonymous RAM mappings + temporary .basalt manifest for a qwen4exp NVFP4 GGUF + Q8_0 engram."""
     _ensure_basalt_tools_on_path()
@@ -344,10 +347,28 @@ def open_qwen4exp_reference(
         }
         extra_meta: dict[str, dict] = {}
 
+        def _owns_stage_layer(name: str) -> bool:
+            if not stage_segments:
+                return True
+            if not name.startswith("blk."):
+                return True
+            try:
+                layer_idx = int(name.split(".", 2)[1])
+            except (IndexError, ValueError):
+                return True
+            return any(int(lo) <= layer_idx < int(hi) for lo, hi in stage_segments)
+
+        owns_last_stage = (
+            True
+            if not stage_segments
+            else any(int(lo) <= (n_layers - 1) < int(hi) for lo, hi in stage_segments)
+        )
+
         if need_dense_i8:
+            di8_projs = [p for p in bf16_projs if _owns_stage_layer(p[0])]
             di8_tensors: dict[str, dict] = {}
             at = 0
-            for name, k, n, _ in bf16_projs:
+            for name, k, n, _ in di8_projs:
                 scales_off = _align_up(at + k * n, I8_ALIGN)
                 di8_tensors[name] = {"offset": at, "in": k, "out": n, "scales_offset": scales_off}
                 at = _align_up(scales_off + 4 * n, I8_ALIGN)
@@ -355,9 +376,13 @@ def open_qwen4exp_reference(
             with phase("projection_map"):
                 di8_map = mmap.mmap(-1, max(di8_len, 1), tagname=tag + "-di8", access=mmap.ACCESS_WRITE)
             with phase("projection_convert"):
-                for name, k, n, file_off in bf16_projs:
+                def _convert_one(item: tuple[str, int, int, int]) -> None:
+                    name, k, n, file_off = item
                     rec = di8_tensors[name]
                     _quantize_bf16_to_i8_into(base, file_off, k, n, di8_map, rec["offset"], rec["scales_offset"])
+
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    list(pool.map(_convert_one, di8_projs))
             illama_ref["dense_i8"] = f"basalt-ram:{di8_len}:{tag}-di8"
             extra_meta["dense_i8"] = {
                 "section": "dense_i8",
@@ -369,7 +394,7 @@ def open_qwen4exp_reference(
                 "tensors": di8_tensors,
             }
 
-        if head_info is not None:
+        if head_info is not None and owns_last_stage:
             hk, hn, h_off = head_info
             h_scales_off = _align_up(hk * hn, I8_ALIGN)
             hi8_len = _align_up(h_scales_off + 4 * hn, I8_ALIGN)
@@ -462,6 +487,7 @@ def open_qwen4exp_reference(
                     except OSError:
                         pass
             hi8_map = di8_map = hc_map = dense_map = None
+            gc.collect()
 
         yield ReferenceSession(
             manifest_path=manifest,
@@ -984,6 +1010,7 @@ def open_model_reference(
     cache_dir: str | Path,
     *,
     rear_stage_cut: int | None = None,
+    stage_segments: list[tuple[int, int]] | None = None,
 ) -> Iterator[ReferenceSession]:
     """Unified architecture-aware reference loader dispatcher (never modifies common decode loops)."""
     arch = str(model_info.get("arch") or "")
@@ -996,8 +1023,12 @@ def open_model_reference(
     if arch == "qwen4exp":
         if not engram_path and rear_stage_cut is None:
             raise ValueError("qwen4exp 모델은 호환되는 Engram 모듈이 필요합니다.")
+        segs = stage_segments if stage_segments is not None else model_info.get("stage_segments")
+        extra_opts = dict(draft_options)
+        if segs is not None:
+            extra_opts["stage_segments"] = segs
         with open_qwen4exp_reference(model_info["path"], engram_path, cache_dir, draft_path=draft_path,
-                                     rear_stage_cut=rear_stage_cut, **draft_options) as ref:
+                                     rear_stage_cut=rear_stage_cut, **extra_opts) as ref:
             yield ref
     elif arch == "museglimmer":
         if model_info.get("format") != "basalt-pack" or engram_path or model_info.get("mmproj_path"):

@@ -36,9 +36,10 @@ def prepare(config, settings, catalog):
                 engram = applied.get("engram_path")
                 if not engram:
                     raise ValueError("첫 구간 작업기에 사용할 호환 Engram 모듈이 없습니다.")
-                ref = open_model_reference(applied, engram, cache)
+                ref = open_model_reference({**applied, "stage_segments": segments}, engram, cache)
             else:
-                ref = open_model_reference(model, None, cache, rear_stage_cut=segments[0][0])
+                ref = open_model_reference({**model, "stage_segments": segments}, None, cache,
+                                           rear_stage_cut=segments[0][0])
             ref_obj = resources.enter_context(ref)
             manifest = ref_obj.manifest_path
             command = stage_model.command(engine, manifest, settings, True, 128, legacy=True, segments=segments)
@@ -53,7 +54,8 @@ def prepare(config, settings, catalog):
         if model["arch"] == "deepseek41":
             manifest = resources.enter_context(stage_model.deepseek_manifest(model, cache, True, spec=spec))
         else:
-            ref = open_model_reference(model, None, cache, rear_stage_cut=None if spec else settings.cut)
+            ref_model = model if spec else {**model, "stage_segments": [(settings.cut, layers)]}
+            ref = open_model_reference(ref_model, None, cache, rear_stage_cut=None if spec else settings.cut)
             ref_obj = resources.enter_context(ref)
             manifest = ref_obj.manifest_path
         command = stage_model.command(engine, manifest, settings, True, 128, legacy=spec is None)

@@ -591,9 +591,10 @@ class ManagerNativeSplit:
                     front_stack = ExitStack()
                     try:
                         if needs_engram:
-                            ref = open_model_reference(applied, engram, cache)
+                            ref = open_model_reference({**applied, "stage_segments": local_segs}, engram, cache)
                         else:
-                            ref = open_model_reference(model, None, cache, rear_stage_cut=local_segs[0][0])
+                            ref = open_model_reference({**model, "stage_segments": local_segs}, None, cache,
+                                                       rear_stage_cut=local_segs[0][0])
                         engine_options = []
                         stage_engine_options(engine_options, model, rank_settings, layers, cache,
                                              legacy=True, rear=not needs_engram)
@@ -827,7 +828,9 @@ class ManagerNativeSplit:
                 if arch == "deepseek41":
                     manifest = front_stack.enter_context(stage_model.deepseek_manifest(model, cache, False, spec=spec))
                 else:
-                    ref_obj = front_stack.enter_context(open_model_reference(applied, engram, cache))
+                    ref_obj = front_stack.enter_context(
+                        open_model_reference({**applied, "stage_segments": [(0, s.cut)]}, engram, cache)
+                    )
                     manifest = ref_obj.manifest_path
                 cmd = stage_model.command(engine, manifest, s, False, count, legacy=spec is None)
                 cmd += engine_options

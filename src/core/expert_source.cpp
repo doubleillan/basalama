@@ -518,31 +518,77 @@ bool plan_cache_slots(LoadPlan& plan, ExpertSource& src, ExpertCache& cache, int
         int prev_dev = 0;
         cudaGetDevice(&prev_dev);
         cudaSetDevice(device);
-        std::vector<uint8_t> stage((size_t) lay.max_blob);
-        uint64_t since_check = 0;
+        constexpr int kBufs = 4;
+        const size_t slot_sz = (size_t) lay.max_blob;
+        uint8_t* pinned = nullptr;
+        std::vector<uint8_t> fallback;
+        cudaStream_t stream = nullptr;
+        cudaEvent_t done[kBufs]{};
+        bool async_ok = (cudaHostAlloc((void**) &pinned, slot_sz * kBufs, cudaHostAllocDefault) == cudaSuccess) &&
+                        (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess);
+        if (async_ok) {
+            for (int b = 0; b < kBufs; ++b) {
+                if (cudaEventCreateWithFlags(&done[b], cudaEventDisableTiming) != cudaSuccess) {
+                    async_ok = false;
+                    break;
+                }
+            }
+        }
+        auto cleanup_async = [&]() {
+            if (stream != nullptr) cudaStreamSynchronize(stream);
+            for (int b = 0; b < kBufs; ++b) {
+                if (done[b] != nullptr) cudaEventDestroy(done[b]);
+            }
+            if (stream != nullptr) cudaStreamDestroy(stream);
+            if (pinned != nullptr) cudaFreeHost(pinned);
+        };
+        if (!async_ok) {
+            cleanup_async();
+            pinned = nullptr;
+            stream = nullptr;
+            for (int b = 0; b < kBufs; ++b) done[b] = nullptr;
+            fallback.resize(slot_sz);
+        }
+        uint64_t since_reclaim = 0;
+        bool in_flight[kBufs]{};
         for (int64_t i = 0; i < n; ++i) {
             const auto [layer, expert] = pairs[i];
             uint8_t* dst = cache.device_slot(slots[i]);
             if (dst == nullptr) {
+                if (async_ok) cleanup_async();
                 cudaSetDevice(prev_dev);
                 err = "ExpertCache::fill_slot: slot " + std::to_string(slots[i]) + " is outside the arena";
                 return false;
             }
             const uint64_t bytes = lay.blob_size(layer, expert);
-            if (!src.copy_blob(layer, expert, stage.data()) ||
-                cudaMemcpy(dst, stage.data(), (size_t) bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-                cudaSetDevice(prev_dev);
-                err = "streaming GGUF expert upload failed at " + std::to_string(layer) + "/" + std::to_string(expert);
-                return false;
+            if (async_ok) {
+                const int b = (int) (i % kBufs);
+                if (in_flight[b]) cudaEventSynchronize(done[b]);
+                uint8_t* buf = pinned + (size_t) b * slot_sz;
+                if (!src.copy_blob(layer, expert, buf) ||
+                    cudaMemcpyAsync(dst, buf, (size_t) bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                    cudaEventRecord(done[b], stream) != cudaSuccess) {
+                    cleanup_async();
+                    cudaSetDevice(prev_dev);
+                    err = "streaming GGUF expert upload failed at " + std::to_string(layer) + "/" + std::to_string(expert);
+                    return false;
+                }
+                in_flight[b] = true;
+            } else {
+                if (!src.copy_blob(layer, expert, fallback.data()) ||
+                    cudaMemcpy(dst, fallback.data(), (size_t) bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    cudaSetDevice(prev_dev);
+                    err = "streaming GGUF expert upload failed at " + std::to_string(layer) + "/" + std::to_string(expert);
+                    return false;
+                }
             }
-            since_check += bytes;
-            if (since_check >= (512ull << 20)) {
-                since_check = 0;
-                const uint64_t available = basalt::platform::available_memory();
-                if (available && available < basalt::platform::ram_reserve() + (4ull << 30))
-                    basalt::platform::ram_guard_reclaim_now();
+            since_reclaim += bytes;
+            if (since_reclaim >= (512ull << 20)) {
+                since_reclaim = 0;
+                basalt::platform::ram_guard_reclaim_now();
             }
         }
+        if (async_ok) cleanup_async();
         // Uploaded pages can be faulted back from the file. Leave room for the remaining load and warmup.
         if (n > 0) basalt::platform::ram_guard_reclaim_now();
         cudaSetDevice(prev_dev);
@@ -1002,29 +1048,72 @@ bool FileExpertSource::plan_cache_complement(
     // not placed at all.
     const int load_file = (bytes == 0 || gguf_) ? -1 : (fd_ >= 0 ? load_plan.file_fd(fd_) : load_plan.file(path_));   // the path when the descriptor did not open
     uint64_t read_bytes = 0;
-    for (int64_t layer = 0; layer < n_layers_; ++layer) {
-        if (!layers.contains(layer, n_layers_)) continue;
-        for (int64_t expert = 0; expert < n_expert_; ++expert) {
-            const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-            if (offsets[index] == kNoComplement) continue;
-            if (gguf_) {
-                // GGUF experts are assembled from separate gate, up and down tensors; there is no mapped blob.
-                if (!assemble_gguf_blob(layer, expert, (uint8_t*) host + offsets[index])) {
-                    err = "FileExpertSource: cannot assemble a GGUF expert for the cache complement";
-                    release();
-                    return false;
-                }
-                read_bytes += blob_bytes_at(layer, expert);
-                continue;
+    if (gguf_ && bytes > 0) {
+        // Assemble GGUF experts in parallel per layer and reclaim the read-only GGUF file mapping after each layer
+        // so OS page-cache bloat never stacks on top of the resident RAM complement.
+        const unsigned hw = std::thread::hardware_concurrency();
+        const size_t n_threads = std::max<size_t>(1, std::min<size_t>(8, hw > 1 ? hw / 2 : 1));
+        for (int64_t layer = 0; layer < n_layers_; ++layer) {
+            if (!layers.contains(layer, n_layers_)) continue;
+            struct Job {
+                int64_t expert;
+                uint64_t off;
+                uint64_t sz;
+            };
+            std::vector<Job> jobs;
+            jobs.reserve((size_t) n_expert_);
+            for (int64_t expert = 0; expert < n_expert_; ++expert) {
+                const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+                if (offsets[index] == kNoComplement) continue;
+                jobs.push_back({expert, offsets[index], blob_bytes_at(layer, expert)});
             }
-            LoadItem it;
-            it.file = load_file;
-            it.off = file_off_ + blob_off_at(layer, expert);
-            it.bytes = blob_bytes_at(layer, expert);
-            it.host = (uint8_t*) host + offsets[index];
-            it.count = on_gpu[index] ? 0 : it.bytes;
-            read_bytes += it.bytes;
-            load_plan.add(it);
+            if (jobs.empty()) continue;
+            std::atomic<size_t> next{0};
+            std::atomic<bool> failed{false};
+            const size_t workers = std::min(n_threads, jobs.size());
+            auto run_worker = [&]() {
+                for (;;) {
+                    const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= jobs.size() || failed.load(std::memory_order_relaxed)) break;
+                    const Job& j = jobs[idx];
+                    if (!assemble_gguf_blob(layer, j.expert, (uint8_t*) host + j.off)) {
+                        failed.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            };
+            if (workers <= 1) {
+                run_worker();
+            } else {
+                std::vector<std::thread> pool;
+                pool.reserve(workers);
+                for (size_t w = 0; w < workers; ++w) pool.emplace_back(run_worker);
+                for (auto& th : pool) th.join();
+            }
+            if (failed.load()) {
+                err = "FileExpertSource: cannot assemble a GGUF expert for the cache complement";
+                release();
+                return false;
+            }
+            for (const Job& j : jobs) read_bytes += j.sz;
+            // Immediately release this layer's read-only GGUF file pages from the OS working set.
+            basalt::platform::ram_guard_reclaim_now();
+        }
+    } else {
+        for (int64_t layer = 0; layer < n_layers_; ++layer) {
+            if (!layers.contains(layer, n_layers_)) continue;
+            for (int64_t expert = 0; expert < n_expert_; ++expert) {
+                const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+                if (offsets[index] == kNoComplement) continue;
+                LoadItem it;
+                it.file = load_file;
+                it.off = file_off_ + blob_off_at(layer, expert);
+                it.bytes = blob_bytes_at(layer, expert);
+                it.host = (uint8_t*) host + offsets[index];
+                it.count = on_gpu[index] ? 0 : it.bytes;
+                read_bytes += it.bytes;
+                load_plan.add(it);
+            }
         }
     }
     pending_complement_ = PendingComplement{0, false, note, pin, pin_t0, alloc_s, read_bytes, lend, n_slots,
