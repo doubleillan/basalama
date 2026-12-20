@@ -2974,10 +2974,13 @@ function renderRunSettings(view) {
 
   if (!view.preset_settings?.distributed || view.preset_settings?.unified_modules) {
     const modSec = makeSection("보조 모듈 · 비전 · 전문가 랭크", true);
-    for (const [kind,label] of [['mtp','MTP 모듈'],['mmproj','이미지 모듈'],['engram','Engram 모듈'],['rank','전문가 랭크']]) {
+    const draftSelects = [];
+    for (const [kind,label] of [['mtp','MTP 모듈'],['dflash','DFlash 모듈'],['dspark','DSpark 모듈'],['mmproj','이미지 모듈'],['engram','Engram 모듈'],['rank','전문가 랭크']]) {
       if(kind==='mmproj' && view.modules?.mmproj_supported===false)continue;
       if(!Array.isArray(view.modules?.[kind]))continue;
-      const list=view.modules[kind],control=choice(kind+'-module',list.map(x=>x.id),own[kind+'-module']??view.modules['default_'+kind]??'none');
+      const list=view.modules[kind];
+      if((kind==='dflash'||kind==='dspark') && list.length===0)continue;
+      const control=choice(kind+'-module',list.map(x=>x.id),own[kind+'-module']??view.modules['default_'+kind]??'none');
       control.prepend(new Option('없음','none'));for(const opt of control.options){const m=list.find(x=>x.id===opt.value);if(m)opt.textContent=m.label;}
       if(kind==='mmproj' && view.modules.mmproj_registration_supported) {
         for(const opt of control.options) {
@@ -2988,7 +2991,18 @@ function renderRunSettings(view) {
           }
         }
       }
-      control.value=own[kind+'-module']??view.modules['default_'+kind]??'none';modSec.grid.append(row(label,control));
+      control.value=own[kind+'-module']??view.modules['default_'+kind]??'none';
+      if(kind==='mtp'||kind==='dflash'||kind==='dspark') draftSelects.push(control);
+      modSec.grid.append(row(label,control));
+    }
+    for (const sel of draftSelects) {
+      sel.addEventListener('change', () => {
+        if (sel.value && sel.value !== 'none') {
+          for (const other of draftSelects) {
+            if (other !== sel) other.value = 'none';
+          }
+        }
+      });
     }
     if(view.modules?.mmproj_devices?.length)modSec.grid.append(row('이미지 인코딩',choice('mmproj-device',view.modules.mmproj_devices,own['mmproj-device']??view.modules.default_mmproj_device??'cuda')));
     if(view.modules?.mmproj_registration_supported && view.modules.mmproj_devices?.includes("cpu")) {

@@ -63,7 +63,7 @@ class BasalamaController:
 
         # Sync any previously saved module selections into the session
         for mid, opts in self._model_settings.items():
-            mods = {k: str(opts[k]) for k in ("engram-module", "mmproj-module", "mtp-module", "rank-module") if opts.get(k) not in (None, "", "none", "auto")}
+            mods = {k: str(opts[k]) for k in ("engram-module", "mmproj-module", "mtp-module", "dflash-module", "dspark-module", "rank-module") if opts.get(k) not in (None, "", "none", "auto")}
             if mods:
                 self.session.module_selections[mid] = mods
 
@@ -165,8 +165,23 @@ class BasalamaController:
         projector = next((row for row in mv["mmproj"] if row["id"] == own.get("mmproj-module")), None)
         # Annotate modules dict with exact fields expected by illama's chat settings dialog
         rank_rows = [{"id": "auto", "label": "자동 / 기존 설정", "compatibility": "compatible", "reason": ""}] + list(mv["rank"])
+        all_draft = list(mv["mtp"])
+        mtp_rows = [r for r in all_draft if r.get("method") == "mtp"]
+        dflash_rows = [r for r in all_draft if r.get("method") == "dflash"]
+        if model.get("dflash_embedded"):
+            dflash_rows = [{"id": "embedded", "label": "내장 DFlash 2 (본체 포함)", "method": "dflash",
+                            "compatibility": "compatible", "reason": "본체에 내장된 DFlash 2 드래프터"}, *dflash_rows]
+        dspark_rows = [r for r in all_draft if r.get("method") == "dspark"]
+        if model.get("dspark_embedded"):
+            dspark_rows = [{"id": "embedded", "label": "내장 DSpark (본체 포함)", "method": "dspark",
+                            "compatibility": "compatible", "reason": "본체에 내장된 DSpark 드래프터"}, *dspark_rows]
+        default_dflash = "embedded" if model.get("dflash_embedded") else "none"
+        default_dspark = "embedded" if model.get("dspark_embedded") and own.get("dspark") is True else "none"
         modules_view = {
             **mv,
+            "mtp": mtp_rows,
+            "dflash": dflash_rows,
+            "dspark": dspark_rows,
             "rank": rank_rows,
             "supported": True,
             "mtp_supported": not native_pack,
@@ -176,6 +191,8 @@ class BasalamaController:
             "default_rank": "auto",
             "current_rank": "자동",
             "default_mtp": "none",
+            "default_dflash": default_dflash,
+            "default_dspark": default_dspark,
             "default_mmproj": "none",
             "default_engram": default_engram_id,
             "current_mtp": "내장 MTP" if model.get("mtp") else "없음",
@@ -203,6 +220,8 @@ class BasalamaController:
             "engram-module": own.get("engram-module", default_engram_id),
             "mmproj-module": own.get("mmproj-module", "none"),
             "mtp-module": own.get("mtp-module", "none"),
+            "dflash-module": own.get("dflash-module", default_dflash),
+            "dspark-module": own.get("dspark-module", default_dspark),
             "rank-module": own.get("rank-module", "auto"),
             **own,
         }
@@ -268,11 +287,33 @@ class BasalamaController:
             if settings["dspark"] and not model.get("dspark_embedded"):
                 raise ValueError("DSpark에는 드래프터가 내장된 DeepSeek .basalt 팩이 필요합니다.")
 
+        # Enforce mutual exclusion across mtp-module / dflash-module / dspark-module
+        draft_keys = ("mtp-module", "dflash-module", "dspark-module")
+        active_draft_key = None
+        prev_saved = self._model_settings.get(model["id"], {})
+        for dk in draft_keys:
+            if dk in settings and settings[dk] not in (None, "", "none") and settings[dk] != prev_saved.get(dk):
+                active_draft_key = dk
+        if active_draft_key is None:
+            for dk in draft_keys:
+                if dk in settings and settings[dk] not in (None, "", "none"):
+                    active_draft_key = dk
+                    break
+        if active_draft_key is not None:
+            settings = dict(settings)
+            for dk in draft_keys:
+                if dk != active_draft_key:
+                    settings[dk] = "none"
+
         # Validate explicit module selections
         clean_mods: dict[str, Optional[str]] = {}
         for key in ("engram-module", "mmproj-module", "mtp-module", "rank-module"):
             if key in settings and settings[key] not in (None, "", "none", "auto"):
                 clean_mods[key] = str(settings[key])
+        for dk in ("dflash-module", "dspark-module"):
+            val = settings.get(dk)
+            if val not in (None, "", "none", "auto", "embedded"):
+                clean_mods["mtp-module"] = str(val)
 
         selected = validate_selection(self.catalog, model, clean_mods, allow_unchecked=False)
 
@@ -285,11 +326,13 @@ class BasalamaController:
                 merged[k] = v
         if model.get("arch") == "museglimmer":
             block = model.get("dflash_block_size") or 0
-            if merged.get("draft") is True and not block:
-                raise ValueError("이 Muse 팩에는 내장 DFlash 2가 없습니다.")
-            maximum = merged.get("draft-max", block)
-            if block and (type(maximum) is not int or not 2 <= maximum <= block):
-                raise ValueError(f"Muse DFlash 2 검증 단계는 2~{block} 사이 정수여야 합니다.")
+            ext_df = merged.get("dflash-module") not in (None, "", "none", "embedded")
+            if merged.get("draft") is True and not block and not ext_df:
+                raise ValueError("이 Muse 모델에는 내장 DFlash 2가 없습니다. 외부 DFlash 모듈을 선택하십시오.")
+            cap = block or (16 if ext_df else 0)
+            maximum = merged.get("draft-max", cap)
+            if cap and (type(maximum) is not int or not 2 <= maximum <= cap):
+                raise ValueError(f"Muse DFlash 2 검증 단계는 2~{cap} 사이 정수여야 합니다.")
         if model.get("dspark_embedded") and merged.get("dspark") is True:
             maximum = merged.get("draft-max", 4)
             if type(maximum) is not int or not 2 <= maximum <= 8:
@@ -333,7 +376,7 @@ class BasalamaController:
             raise
 
         self.session.module_selections[model["id"]] = {
-            k: str(merged[k]) for k in ("engram-module", "mmproj-module", "mtp-module", "rank-module")
+            k: str(merged[k]) for k in ("engram-module", "mmproj-module", "mtp-module", "dflash-module", "dspark-module", "rank-module")
             if merged.get(k) not in (None, "", "none", "auto")
         }
 

@@ -4,7 +4,7 @@ from . import modules, preset_chat, split_engram, split_rank, stage_model
 _ALLOWED_ENGINE_KEYS = {
     "kv-cache", "kv-cache-v", "batch", "ubatch", "batch-auto", "prefill-mode", "moe-tier",
     "threads", "expert-prediction", "mmproj-device", "mmproj-load-mode",
-    "mtp-module", "mmproj-module", "engram-module", "rank-module",
+    "mtp-module", "dflash-module", "dspark-module", "mmproj-module", "engram-module", "rank-module",
     "draft", "draft-max",
 }
 
@@ -107,9 +107,7 @@ def view(app, route):
         else:
             rmods = _remote_mods(last_pc_id)
             if isinstance(rmods, dict) and isinstance(rmods.get("mtp"), list):
-                raw_mtp = rmods["mtp"]
-                if plan.arch == "qwen4exp":
-                    raw_mtp = [r for r in raw_mtp if r.get("method") == "mtp" or "qwen" in str(r.get("label") or "").lower()]
+                raw_mtp = [r for r in rmods["mtp"] if r.get("method") == "mtp"]
                 mtp_rows = [
                     {"id": r.get("filename") or r.get("id") or "", "label": r.get("label") or r.get("filename") or "",
                      "compatibility": "compatible", "reason": f"{last_pc} 보유"}

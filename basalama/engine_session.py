@@ -1150,7 +1150,11 @@ class BasalamaEngineSession:
             saved_sel = self.module_selections.get(model["id"], {})
             engram_sel = engram or saved_sel.get("engram-module") or (self.pick_default_engram(model) if model["arch"] == "qwen4exp" else None)
             mmproj_sel = mmproj or saved_sel.get("mmproj-module")
+            dflash_sel = saved_sel.get("dflash-module") or saved_all.get("dflash-module")
+            dspark_sel = saved_sel.get("dspark-module") or saved_all.get("dspark-module")
             mtp_sel = mtp or saved_sel.get("mtp-module")
+            if mtp_sel in (None, "", "none") and dflash_sel not in (None, "", "none", "embedded"):
+                mtp_sel = dflash_sel
             rank_sel = rank or saved_sel.get("rank-module")
 
             eff_kv = resolve_basalt_kv(
@@ -1164,9 +1168,10 @@ class BasalamaEngineSession:
             applied = None
             if spec_mode is None:
                 if model["arch"] == MUSEGLIMMER_ARCH:
-                    eff_spec = "dflash" if model.get("dflash_embedded") and saved_all.get("draft") is not False else "off"
+                    has_muse_df = (model.get("dflash_embedded") and dflash_sel != "none") or (dflash_sel not in (None, "", "none", "embedded")) or has_draft_selection
+                    eff_spec = "dflash" if has_muse_df and saved_all.get("draft") is not False else "off"
                 elif model["arch"] == DEEPSEEK_ARCH and model.get("dspark_embedded"):
-                    eff_spec = "dspark" if saved_all.get("dspark") is True else "off"
+                    eff_spec = "dspark" if (saved_all.get("dspark") is True or dspark_sel == "embedded") else "off"
                 elif model["arch"] == "qwen4exp" and saved_all.get("draft") is True and has_draft_selection:
                     # This picker holds both MTP and DFlash2. Use the validated file's
                     # header, not its filename or attachment directory, to choose the engine.
