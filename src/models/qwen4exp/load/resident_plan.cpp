@@ -217,7 +217,8 @@ int resident_plan(Context& context) {
     }
     // the elastic KV's tail keeps its experts in RAM too (a slot lent to the KV becomes a CPU miss read from RAM),
     // below it the prompt path's lend region as before: the RAM decides how far down that goes, as it does today
-    if (kv_tail_slots > 0)
+    const int64_t kv_floor_cells = context.kv_floor ? *context.kv_floor : 0;
+    if (kv_tail_slots > 0 && (!context.expert_layers.restricted() || kv_floor_cells <= 0 || o.max_context > kv_floor_cells))
         lend_from = lend_from >= 0 ? std::max<int64_t>(0, lend_from - kv_tail_slots) : xcache.slots() - kv_tail_slots;
     // ---- the start-up picks for the settings the user left out (peer-exclusive, resident RAM, pool affinity and
     // size): one pure rule over what this machine and pack have, so a given setting is never replaced.  The pool is
