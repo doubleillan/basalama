@@ -220,6 +220,8 @@ public:
     void continue_in_place() { rows_in_place_ = true; hand_in_ = nullptr; }
     /// A later stage: the hand-off buffer it read its last chunk from (pinned host, the stage before's), or null.
     const float* hand_in() const { return hand_in_; }
+    /// Network stage: supply an external host buffer of [T, g.hc * g.n_embd] FP32 residual rows for the next run().
+    void set_external_hand_in(const float* ptr) { hand_in_ = ptr; }
     /// A stage that hands chunks on: its hand-off buffer `b` (0 or 1, pinned host, null before any), and the rows of
     /// the full residual width each holds.  A run writes a chunk's rows at the start of one of them.
     float* hand_buffer(int b) const;

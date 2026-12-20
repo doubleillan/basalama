@@ -168,14 +168,17 @@ class NativeStage:
                 self.sampler = False
                 self.prefill = 1
                 self.verify = False
+                self.batch_prefill = 0
                 if caps:
                     try:
                         cap_parts = [int(x) for x in caps[5:].split(",")]
-                        require(len(cap_parts) in (2, 3), "invalid native capabilities")
+                        require(len(cap_parts) in (2, 3, 4), "invalid native capabilities")
                         self.sampler = bool(exact_int(cap_parts[0], 0, 1))
                         self.prefill = exact_int(cap_parts[1], 1, MAX_PREFILL)
-                        if len(cap_parts) == 3:
+                        if len(cap_parts) >= 3:
                             self.verify = bool(exact_int(cap_parts[2], 0, 1))
+                        if len(cap_parts) >= 4:
+                            self.batch_prefill = exact_int(cap_parts[3], 0, 256)
                     except ValueError:
                         raise StageError("invalid native capabilities") from None
                 if len(fields) == 6 and fields[1] == "1":
@@ -319,6 +322,20 @@ class NativeStage:
             return "-"
         return valid_hidden(fields[3], len(tokens) * self.shape["width"])
 
+    def batch_prefill_segment(self, seg_idx, pos, tokens, hidden="-", *, emits_token=False):
+        require(0 <= seg_idx < len(self.segments), "invalid native segment")
+        require(self.batch_prefill >= 32, "native stage does not support batched prefill")
+        _prefill_rows(pos, tokens, self.shape["context"], self.batch_prefill)
+        encoded = " ".join(map(str, tokens))
+        fields = self._call(f"BATCH_PREFILL {seg_idx} {pos} {len(tokens)} {encoded} {hidden}",
+                            "STAGE_BATCH_PREFILL").split()
+        require(len(fields) == 4 and fields[1:3] == [str(pos), str(len(tokens))],
+                "native batch prefill position mismatch")
+        if emits_token:
+            require(fields[3] == "-", "invalid native batch prefill reply")
+            return "-"
+        return valid_batch_hidden(fields[3])
+
     def verify_segment(self, seg_idx, pos, tokens, hidden="-", *, emits_token=False):
         require(0 <= seg_idx < len(self.segments), "invalid native segment")
         require(self.verify, "native stage does not support speculative verify")
@@ -354,6 +371,16 @@ class NativeStage:
         self.process.stdin.close()
         self.process.stdout.close()
         self.reader.join(timeout=1)
+
+
+def valid_batch_hidden(value):
+    require(isinstance(value, str) and value.startswith("b:") and 2 < len(value) <= MAX_FRAME,
+            "invalid batch hidden-state size")
+    try:
+        base64.b64decode(value[2:], validate=True)
+    except (binascii.Error, ValueError):
+        raise StageError("invalid batch hidden-state encoding") from None
+    return value
 
 
 def valid_hidden(value, width):
@@ -452,6 +479,9 @@ class StageWorker:
             self.identity["prefill"] = prefill
         if getattr(native, "verify", False) is True:
             self.identity["verify"] = True
+        bp = getattr(native, "batch_prefill", 0)
+        if type(bp) is int and 32 <= bp <= 256:
+            self.identity["batch_prefill"] = bp
         if lease_seconds is None:
             # Leave room for a peer doing its own bounded pipe write/read and
             # retrying the transport between two rear-stage operations.
@@ -553,6 +583,18 @@ class StageWorker:
                 hidden = "-"
             else:
                 hidden = valid_hidden(req["hidden"], len(tokens) * width)
+        elif op == "batch_prefill":
+            require(req.keys() == common | {"id", "seg", "pos", "tokens", "hidden"} and "batch_prefill" in self.identity,
+                    "invalid batch_prefill request")
+            seg = exact_int(req["seg"], 0, len(self.segments) - 1)
+            pos, tokens = req["pos"], req["tokens"]
+            _prefill_rows(pos, tokens, self.identity["context"], self.identity["batch_prefill"])
+            seg_lo, seg_hi = self.segments[seg]
+            if seg_lo == 0:
+                require(req["hidden"] == "-", "invalid hidden-state encoding")
+                hidden = "-"
+            else:
+                hidden = valid_batch_hidden(req["hidden"])
         elif op == "verify":
             require(req.keys() == common | {"id", "seg", "pos", "tokens", "hidden"} and self.identity.get("verify") is True,
                     "invalid verify request")
@@ -590,7 +632,7 @@ class StageWorker:
                         if not self.recovery_failed:
                             self._renew()
                         return self.last_response
-                    if op in ("step", "step_seg", "prefill", "verify", "commit", "sampler"):
+                    if op in ("step", "step_seg", "prefill", "batch_prefill", "verify", "commit", "sampler"):
                         # The step already consumed this sequence. Let the
                         # old coordinator release it without reviving the lease.
                         return {"error": "worker lease expired", "consumed": True}
@@ -669,6 +711,23 @@ class StageWorker:
                     except (StageError, ValueError):
                         self.poisoned = True
                         response = {"error": "native prefill failed; reset or restart required", "consumed": True}
+                    else:
+                        response = {"hidden": out}
+                        self.seg_pos[seg] += len(tokens)
+                        if seg == 0:
+                            self.pos = self.seg_pos[0]
+                elif op == "batch_prefill":
+                    require(not self.poisoned and pos == self.seg_pos[seg] and self.pending_verify[seg] == 0,
+                            "wrong batch_prefill position")
+                    try:
+                        out = self.native.batch_prefill_segment(seg, pos, tokens, hidden, emits_token=seg_hi == self.layers)
+                        if seg_hi == self.layers:
+                            require(out == "-", "invalid native batch prefill reply")
+                        else:
+                            out = valid_batch_hidden(out)
+                    except (StageError, ValueError):
+                        self.poisoned = True
+                        response = {"error": "native batch prefill failed; reset or restart required", "consumed": True}
                     else:
                         response = {"hidden": out}
                         self.seg_pos[seg] += len(tokens)
@@ -906,7 +965,7 @@ class Peer:
 
 def _peer_shape(row, expected, width):
     require(type(row) is dict and set(expected) | {"width"} <= row.keys()
-            and row.keys() <= set(expected) | {"width", "sampler", "prefill", "verify"}
+            and row.keys() <= set(expected) | {"width", "sampler", "prefill", "verify", "batch_prefill"}
             and all(type(row[k]) is type(v) and row[k] == v for k, v in expected.items()),
             "model or topology mismatch")
     peer_width = row["width"]
@@ -916,6 +975,8 @@ def _peer_shape(row, expected, width):
     require("verify" not in row or row["verify"] is True, "invalid peer verify capability")
     if "prefill" in row:
         exact_int(row["prefill"], 2, MAX_PREFILL)
+    if "batch_prefill" in row:
+        exact_int(row["batch_prefill"], 32, 256)
 
 
 def validate_peer_description(row, *, model, layers, cut, context, width=None):
@@ -944,6 +1005,7 @@ class PipelinePeer:
         self.sampler = expected.get("sampler", False)
         self.prefill = expected.get("prefill", 1)
         self.verify = expected.get("verify", False)
+        self.batch_prefill = expected.get("batch_prefill", 0)
         self.session = secrets.token_hex(16)
         self.sequence = 0
         self.pending = None
@@ -994,6 +1056,15 @@ class PipelinePeer:
     def prefill_segment(self, seg_idx, pos, tokens, hidden="-", *, emits_token=False):
         value = self._op("prefill", seg=seg_idx, pos=pos, tokens=tokens, hidden=hidden)
         return _prefill_reply(value, len(tokens), self.width, emits_token)
+
+    def batch_prefill_segment(self, seg_idx, pos, tokens, hidden="-", *, emits_token=False):
+        require(self.batch_prefill >= 32, "worker does not support batched prefill")
+        value = self._op("batch_prefill", seg=seg_idx, pos=pos, tokens=tokens, hidden=hidden)
+        require(value.keys() == {"hidden"}, "invalid worker batch prefill reply")
+        if emits_token:
+            require(value["hidden"] == "-", "invalid worker batch prefill reply")
+            return "-"
+        return valid_batch_hidden(value["hidden"])
 
     def verify_segment(self, seg_idx, pos, tokens, hidden="-", *, emits_token=False):
         require(self.verify, "worker does not support speculative verify")
@@ -1067,10 +1138,17 @@ def _generate(coordinator, prompt, count, stop, check_cancel, sampling, *,
     if sampling is not None:
         require(coordinator.sampler, SAMPLER_UNAVAILABLE)
     pos, end = 0, len(prompt) - 1
+    bp_limit = getattr(coordinator, "batch_prefill_limit", 0)
     while pos < end:
         if check_cancel:
             check_cancel()
-        n = min(coordinator.prefill_limit, end - pos)
+        rem = end - pos
+        if bp_limit >= 32 and rem >= 32:
+            n = min(bp_limit, rem)
+            coordinator.batch_prefill(prompt[pos:pos + n])
+            pos += n
+            continue
+        n = min(coordinator.prefill_limit, rem)
         if n <= 1:
             coordinator.step(prompt[pos])
         else:
@@ -1216,9 +1294,24 @@ class PipelineCoordinator:
         caps = (getattr(ep, "prefill", 1) for ep in self._unique_endpoints)
         self.prefill_limit = _prefill_limit(width, min(cap if type(cap) is int else 1 for cap in caps))
         self.verify_capable = all(getattr(ep, "verify", False) is True for ep in self._unique_endpoints)
+        bp_caps = [getattr(ep, "batch_prefill", 0) for ep in self._unique_endpoints]
+        self.batch_prefill_limit = min(c if type(c) is int else 0 for c in bp_caps) if bp_caps else 0
 
     def configure_sampler(self, settings):
         self.steps[-1][0].configure_sampler(self.pos, settings)
+
+    def batch_prefill(self, tokens):
+        require(not self.closed and not self.poisoned and self.batch_prefill_limit >= 32,
+                "session closed, poisoned, or batch_prefill unsupported")
+        _prefill_rows(self.pos, tokens, self.context, self.batch_prefill_limit)
+        hidden = "-"
+        try:
+            for ep, seg_idx, _, hi in self.steps:
+                hidden = ep.batch_prefill_segment(seg_idx, self.pos, tokens, hidden, emits_token=hi == self.layers)
+        except BaseException:
+            self.poisoned = True
+            raise
+        self.pos += len(tokens)
 
     def verify(self, tokens):
         require(not self.closed and not self.poisoned and self.verify_capable, "session closed, poisoned, or verify unsupported")
@@ -1319,6 +1412,10 @@ class Coordinator:
         self.prefill_limit = _prefill_limit(local["width"], min(
             local_prefill if type(local_prefill) is int else 1, expected.get("prefill", 1)))
         self.verify_capable = bool(getattr(native, "verify", False) is True and expected.get("verify", False) is True)
+        local_bp = getattr(native, "batch_prefill", 0)
+        peer_bp = expected.get("batch_prefill", 0)
+        self.batch_prefill_limit = min(local_bp if type(local_bp) is int else 0,
+                                       peer_bp if type(peer_bp) is int else 0)
         self.session = secrets.token_hex(16)
         self.sequence = 0
         self.pos = 0
@@ -1362,6 +1459,19 @@ class Coordinator:
 
     def configure_sampler(self, settings):
         require(self._op("sampler", pos=self.pos, settings=settings) == {"configured": True}, "invalid sampler reply")
+
+    def batch_prefill(self, tokens):
+        require(not self.closed and not self.poisoned and self.batch_prefill_limit >= 32,
+                "session closed, poisoned, or batch_prefill unsupported")
+        _prefill_rows(self.pos, tokens, self.context, self.batch_prefill_limit)
+        try:
+            hidden = valid_batch_hidden(self.native.batch_prefill_segment(0, self.pos, tokens))
+            reply = self._op("batch_prefill", seg=0, pos=self.pos, tokens=tokens, hidden=hidden)
+            require(reply.keys() == {"hidden"} and reply["hidden"] == "-", "invalid worker batch prefill reply")
+        except BaseException:
+            self.poisoned = True
+            raise
+        self.pos += len(tokens)
 
     def prefill(self, tokens):
         require(not self.closed and not self.poisoned, "session closed or poisoned")

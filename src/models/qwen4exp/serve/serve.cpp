@@ -10,6 +10,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/console_stats.hpp"
 #include "../../../program/serve/session_engine.hpp"
+#include "prompt_read.hpp"
 #include "session.hpp"
 
 #include <array>
@@ -392,18 +393,20 @@ int Engine::network_stage_loop() {
     int max_prefill = basalt::kernels::kVerifySegMaxT;
     for (size_t seg = 0; seg < n_seg; ++seg)
         max_prefill = std::min(max_prefill, network_ver(seg).solo_max_t());
+    const int max_batch_prefill = (o.prefill_chunk >= 32) ? (int) std::min<int64_t>(o.prefill_chunk, 128) : 0;
     if (n_seg == 1) {
-        std::printf("STAGE_READY 1 %lld %lld %zu %lld caps=%d,%d,1\n",
+        std::printf("STAGE_READY 1 %lld %lld %zu %lld caps=%d,%d,1,%d\n",
                     (long long) network_segments_[0].first, (long long) network_segments_[0].second,
-                    network_hand_bytes_, (long long) o.max_context, (int) has_head_seg, max_prefill);
+                    network_hand_bytes_, (long long) o.max_context, (int) has_head_seg, max_prefill, max_batch_prefill);
     } else {
         std::string spec;
         for (size_t i = 0; i < n_seg; ++i) {
             if (i > 0) spec += ",";
             spec += std::to_string(network_segments_[i].first) + ":" + std::to_string(network_segments_[i].second);
         }
-        std::printf("STAGE_READY 2 %s %zu %lld caps=%d,%d,1\n",
-                    spec.c_str(), network_hand_bytes_, (long long) o.max_context, (int) has_head_seg, max_prefill);
+        std::printf("STAGE_READY 2 %s %zu %lld caps=%d,%d,1,%d\n",
+                    spec.c_str(), network_hand_bytes_, (long long) o.max_context, (int) has_head_seg, max_prefill,
+                    max_batch_prefill);
     }
     if (g.n_expert > 0) std::puts("INFO expert_activity=1");
     std::fflush(stdout);
@@ -427,8 +430,25 @@ int Engine::network_stage_loop() {
     auto sampling = default_sampling();
     bool keep_sampling = false;
     std::string line;
-    const size_t max_line = network_hand_bytes_ * 2 * max_prefill + 256;
+    const size_t batch_D = (size_t) (g.hc * g.n_embd);
+    const size_t max_batch_line = max_batch_prefill > 0
+                                      ? ((size_t) max_batch_prefill * batch_D * 2 * 4 / 3 + 4096)
+                                      : 0;
+    const size_t max_line = std::max(network_hand_bytes_ * 2 * max_prefill + 256, max_batch_line);
     std::array<int32_t, basalt::kernels::kVerifySegMaxT> tokens{}, picks{};
+    std::optional<PromptRead> net_pf;
+    bool net_pf_active = false;
+    std::vector<float> pf_hand_in, pf_hand_out;
+    std::vector<int64_t> pf_tok64;
+    auto finish_net_pf = [&](std::string& e) -> bool {
+        if (!net_pf_active) return true;
+        if (!o.no_pool) sp.set_cpu_pool(nullptr);
+        bool ok = net_pf->finish({}, e, /*release_own=*/false);
+        if (ok) ok = finish_loan_return(true, e);
+        net_pf.reset();
+        net_pf_active = false;
+        return ok;
+    };
     bool activity_on = false;
     auto last_activity = std::chrono::steady_clock::time_point{};
     int64_t adapt_win = 0;
@@ -518,7 +538,11 @@ int Engine::network_stage_loop() {
     };
     while (std::getline(std::cin, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line == "EXIT") return 0;
+        if (line == "EXIT") {
+            std::string e;
+            (void) finish_net_pf(e);
+            return 0;
+        }
         if (line == "EXPERT_ACTIVITY" && g.n_expert > 0) {
             activity_on = true;
             report_activity();
@@ -528,7 +552,7 @@ int Engine::network_stage_loop() {
         if (line == "RESET") {
             std::string e;
             apply_pending(true);
-            bool ok = !poisoned;
+            bool ok = !poisoned && finish_net_pf(e);
             for (size_t seg = 0; ok && seg < n_seg; ++seg) {
                 ok = network_ver(seg).wait_commit(e);
             }
@@ -567,6 +591,104 @@ int Engine::network_stage_loop() {
         int64_t seg_idx = 0, pos = -1;
         int rows = 1;
         in >> op;
+        if (op == "BATCH_PREFILL") {
+            int64_t b_rows = 0;
+            bool ok_parse = (max_batch_prefill > 0) && bool(in >> seg_idx >> pos >> b_rows) &&
+                            seg_idx >= 0 && (size_t) seg_idx < n_seg &&
+                            b_rows >= 1 && b_rows <= max_batch_prefill &&
+                            pending_rows[(size_t) seg_idx] == 0 &&
+                            pos == next_pos[(size_t) seg_idx] && pos <= o.max_context - b_rows;
+            pf_tok64.resize(ok_parse ? (size_t) b_rows : 0);
+            for (int64_t t = 0; ok_parse && t < b_rows; ++t) {
+                int32_t tok = -1;
+                ok_parse = bool(in >> tok) && tok >= 0 && tok < n_vocab;
+                pf_tok64[(size_t) t] = tok;
+            }
+            if (!ok_parse || !(in >> data) || (in >> extra)) {
+                reject("invalid BATCH_PREFILL arguments");
+                continue;
+            }
+            const auto [seg_lo, seg_hi] = network_segments_[(size_t) seg_idx];
+            const bool needs_in = seg_lo > 0;
+            const bool emits_token = seg_hi == g.n_layers;
+            const size_t n_floats = (size_t) b_rows * batch_D;
+            if (!needs_in) {
+                if (data != "-") { reject("batch prefill handoff mismatch"); continue; }
+            } else {
+                pf_hand_in.resize(n_floats);
+                if (!b64_decode_bf16(data, pf_hand_in.data(), n_floats)) {
+                    reject("invalid batch prefill handoff");
+                    continue;
+                }
+                bool finite_ok = true;
+                for (size_t i = 0; i < n_floats; ++i)
+                    if (!std::isfinite(pf_hand_in[i])) { finite_ok = false; break; }
+                if (!finite_ok) { reject("invalid batch prefill handoff values"); continue; }
+            }
+            std::string e;
+            bool ok = true;
+            if (!net_pf_active) {
+                apply_pending(true);
+                for (size_t s = 0; ok && s < n_seg; ++s) ok = network_ver(s).wait_commit(e);
+                if (ok && !slot_zeroed) { ok = zero_slot(0, e); slot_zeroed = ok; }
+                if (ok) {
+                    net_pf.emplace(*this, nullptr, nullptr, 0);
+                    ok = net_pf->lend(o.prefill_chunk, e, o.prefill_chunk, 0);
+                    if (ok && !o.no_pool) { sp.set_cpu_pool(&pool); sp.set_cpu_share(o.prefill_cpu_share); }
+                    net_pf_active = ok;
+                }
+            }
+            if (ok) {
+                sp.set_stage(seg_lo, seg_hi, nullptr);
+                sp.set_external_hand_in(needs_in ? pf_hand_in.data() : nullptr);
+                if (!emits_token) {
+                    pf_hand_out.resize(n_floats);
+                    sp.on_chunk = [&](const float* dev_R, int64_t n_r, int64_t, std::string& ce) -> bool {
+                        if (cudaMemcpy(pf_hand_out.data(), dev_R, (size_t) n_r * batch_D * sizeof(float),
+                                       cudaMemcpyDeviceToHost) != cudaSuccess) {
+                            ce = "batch prefill D2H copy failed";
+                            return false;
+                        }
+                        return true;
+                    };
+                } else {
+                    sp.on_chunk = nullptr;
+                }
+                ok = sp.run(pf_tok64.data(), b_rows, pos, e);
+                sp.on_chunk = nullptr;
+                sp.set_external_hand_in(nullptr);
+            }
+            if (!ok) {
+                poisoned = true;
+                if (!e.empty()) basalt::log::error("basalt stage", "batch prefill: %s", e.c_str());
+                reject("stage batch prefill failed; restart the process");
+                continue;
+            }
+            if (emits_token) {
+                for (int64_t t = 0; t < b_rows; ++t) {
+                    (void) basalt::model::network_sample_history(
+                        history.data(), history_cap, pos + t, (int32_t) pf_tok64[(size_t) t], 0, hist_stage.data());
+                }
+            }
+            next_pos[(size_t) seg_idx] += b_rows;
+            if (!emits_token) {
+                b64_encode_bf16(pf_hand_out.data(), n_floats, data);
+            } else {
+                data = "-";
+            }
+            std::printf("STAGE_BATCH_PREFILL %lld %lld %s\n", (long long) pos, (long long) b_rows, data.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+        if (net_pf_active) {
+            std::string e;
+            if (!finish_net_pf(e)) {
+                poisoned = true;
+                if (!e.empty()) basalt::log::error("basalt stage", "batch prefill finish: %s", e.c_str());
+                reject("stage batch prefill finish failed; restart the process");
+                continue;
+            }
+        }
         if (op == "COMMIT") {
             int keep = 0;
             if (!(in >> seg_idx >> keep) || (in >> extra) || seg_idx < 0 || (size_t) seg_idx >= n_seg ||
