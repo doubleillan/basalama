@@ -1569,8 +1569,22 @@ class PipelineCoordinator:
 
     def generate(self, prompt, count, stop=(), *, check_cancel=None, sampling=None,
                  spec_lookup=False, draft_target=4, draft_stats=None):
-        yield from _generate(self, prompt, count, stop, check_cancel, sampling,
-                             spec_lookup=spec_lookup, draft_target=draft_target, draft_stats=draft_stats)
+        self._t_front_v = self._t_rear_rpc = self._t_front_c = 0.0
+        self._t_win_n = 0
+        try:
+            yield from _generate(self, prompt, count, stop, check_cancel, sampling,
+                                 spec_lookup=spec_lookup, draft_target=draft_target, draft_stats=draft_stats)
+        finally:
+            if self._t_win_n > 0:
+                n = self._t_win_n
+                fv = self._t_front_v * 1000.0 / n
+                rr = self._t_rear_rpc * 1000.0 / n
+                fc = self._t_front_c * 1000.0 / n
+                print(
+                    f"[basalama-split] {n} windows: front_verify={fv:.1f}ms, rear_rpc+mtp={rr:.1f}ms, "
+                    f"front_commit={fc:.1f}ms, total={fv+rr+fc:.1f}ms/win",
+                    flush=True,
+                )
 
 
 class Coordinator:
@@ -1602,6 +1616,10 @@ class Coordinator:
         self.poisoned = False
         self.pending = None
         self.closed = False
+        self._t_front_v = 0.0
+        self._t_rear_rpc = 0.0
+        self._t_front_c = 0.0
+        self._t_win_n = 0
         try:
             reply = self._op("open", identity=expected)
             require(reply.keys() == {"opened"} and reply["opened"] is True, "invalid worker open reply")
@@ -1686,8 +1704,11 @@ class Coordinator:
         _prefill_rows(self.pos, tokens, self.context, self.prefill_limit)
         width = self.native.shape["width"]
         try:
+            t0 = time.perf_counter()
             hidden = valid_hidden(self.native.verify_segment(0, self.pos, tokens), len(tokens) * width)
+            t1 = time.perf_counter()
             reply = self._op("verify_commit", seg=0, pos=self.pos, tokens=tokens, hidden=hidden)
+            t2 = time.perf_counter()
             require("tokens" in reply and "keep" in reply and reply.keys() <= {"tokens", "keep", "drafts"}
                     and type(reply["tokens"]) is list and len(reply["tokens"]) == len(tokens),
                     "invalid worker verify_commit reply")
@@ -1697,6 +1718,11 @@ class Coordinator:
                                     if isinstance(raw_dr, list) else [])
             picks = [exact_int(t, 0, MAX_TOKEN) for t in reply["tokens"]]
             self.native.commit_segment(0, keep)
+            t3 = time.perf_counter()
+            self._t_front_v += (t1 - t0)
+            self._t_rear_rpc += (t2 - t1)
+            self._t_front_c += (t3 - t2)
+            self._t_win_n += 1
         except BaseException:
             self.poisoned = True
             raise
@@ -1773,8 +1799,22 @@ class Coordinator:
 
     def generate(self, prompt, count, stop=(), *, check_cancel=None, sampling=None,
                  spec_lookup=False, draft_target=4, draft_stats=None):
-        yield from _generate(self, prompt, count, stop, check_cancel, sampling,
-                             spec_lookup=spec_lookup, draft_target=draft_target, draft_stats=draft_stats)
+        self._t_front_v = self._t_rear_rpc = self._t_front_c = 0.0
+        self._t_win_n = 0
+        try:
+            yield from _generate(self, prompt, count, stop, check_cancel, sampling,
+                                 spec_lookup=spec_lookup, draft_target=draft_target, draft_stats=draft_stats)
+        finally:
+            if self._t_win_n > 0:
+                n = self._t_win_n
+                fv = self._t_front_v * 1000.0 / n
+                rr = self._t_rear_rpc * 1000.0 / n
+                fc = self._t_front_c * 1000.0 / n
+                print(
+                    f"[basalama-split] {n} windows: front_verify={fv:.1f}ms, rear_rpc+mtp={rr:.1f}ms, "
+                    f"front_commit={fc:.1f}ms, total={fv+rr+fc:.1f}ms/win",
+                    flush=True,
+                )
 
 
 def main():
