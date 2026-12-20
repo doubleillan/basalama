@@ -355,6 +355,15 @@ def check_mmproj_compatibility(
     if not p.is_file():
         return "missing", f"파일이 존재하지 않습니다: {p}"
 
+    if model.get("arch") == "museglimmer":
+        try:
+            head = _module_header(p) or {}
+        except (OSError, ValueError, struct.error):
+            return "unchecked", "mmproj GGUF 헤더를 읽지 못했습니다."
+        if head.get("arch") == "museglimmer-vision":
+            return "compatible", "Muse Glimmer 외부 비전 타워 GGUF 일치"
+        return "incompatible", "Muse Glimmer 전용 비전 모듈(museglimmer-vision)이 필요합니다."
+
     from .chat_vision import PROJECTORS
     expected = PROJECTORS.get(model.get("arch"))
     if not expected:
@@ -402,6 +411,10 @@ def _cached_mtp_check(
         return "unchecked", "드래프트/MTP GGUF 헤더를 읽지 못했습니다."
     if not head:
         return "unchecked", "GGUF 헤더 정보 부족"
+    if head.get("arch") == "museglimmer-dflash":
+        if model_arch != "museglimmer":
+            return "incompatible", "Muse Glimmer DFlash2 모듈에는 Muse Glimmer 본체가 필요합니다."
+        return "compatible", "Muse Glimmer DFlash2 외부 드래프터 GGUF 일치"
     if head.get("arch") == "qwen4exp-mtp":
         if model_arch != "qwen4exp":
             return "incompatible", "Qwen Flash Next MTP에는 Qwen4Exp 본체가 필요합니다."

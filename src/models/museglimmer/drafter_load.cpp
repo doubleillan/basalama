@@ -22,7 +22,7 @@ float* MuseGlimmerModel::f32_of_bf16(const std::string& name, int64_t n, std::st
         return nullptr;
     }
     std::vector<uint16_t> raw((size_t) n);
-    if (!platform::pread_all(fd_, raw.data(), t->bytes, t->offset)) {
+    if (!platform::pread_all(fd_for(t), raw.data(), t->bytes, t->offset)) {
         err = "cannot read " + name;
         return nullptr;
     }
@@ -53,7 +53,7 @@ const uint16_t* MuseGlimmerModel::bf16_as_stored(const std::string& name, int64_
         return nullptr;
     }
     core::LoadItem it;
-    it.file = file;
+    it.file = file_for(t, file);
     it.off = t->offset;
     it.bytes = t->bytes;
     it.dev = p;

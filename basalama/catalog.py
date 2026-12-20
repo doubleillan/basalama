@@ -173,7 +173,7 @@ class ModelCatalog:
                         self._aliases.setdefault(mid.casefold(), existing.casefold())
                         continue
                     head = self.header(f)
-                    if not head or head.get("arch") not in ("qwen35", "qwen35moe", "qwen4exp", "gemma4"):
+                    if not head or head.get("arch") not in ("qwen35", "qwen35moe", "qwen4exp", "gemma4", "museglimmer"):
                         continue
                     row = {k: head.get(k) for k in ("arch", "size_label", "structure", "layers", "expert_count",
                            "embedding_length", "context_length", "ple", "stage")}
@@ -245,7 +245,12 @@ class ModelCatalog:
                             "dflash_embedded": bool(head.get("dflash_embedded")),
                             "vision_embedded": bool(head.get("vision_embedded")),
                             "dflash_block_size": head.get("dflash_block_size", 0),
-                        } if head.get("format") == "basalt-pack" else {}),
+                        } if head.get("format") == "basalt-pack" else ({
+                            "format": "gguf",
+                            "dflash_embedded": bool(head.get("dflash_embedded")),
+                            "vision_embedded": bool(head.get("vision_embedded")),
+                            "dflash_block_size": head.get("dflash_block_size", 0),
+                        } if head.get("arch") == "museglimmer" else {})),
                     }
                 )
 

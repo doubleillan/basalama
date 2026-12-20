@@ -137,6 +137,16 @@ private:
     std::vector<uint64_t> layer_bytes_;
     KvType kv_ = KvType::F16;
     int device_ = 0, fd_ = -1;
+    std::vector<int> fds_;
+    std::vector<int> load_files_;
+    int fd_for(const TensorRef* t) const {
+        const size_t i = (t && t->source_idx >= 0) ? (size_t) t->source_idx : 0;
+        return i < fds_.size() ? fds_[i] : fd_;
+    }
+    int file_for(const TensorRef* t, int fallback) const {
+        const size_t i = (t && t->source_idx >= 0) ? (size_t) t->source_idx : 0;
+        return i < load_files_.size() ? load_files_[i] : fallback;
+    }
     int64_t ctx_ = kDefaultContext;
     std::weak_ptr<void> shared_;
     int64_t kv_floor_ = 0;

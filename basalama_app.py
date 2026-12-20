@@ -40,7 +40,7 @@ from basalama.config import LOCAL_DIR
 from basalama import manager_stage_config, residency
 from basalama.expert_activity import merge_activity
 from basalama.status_worker import (
-    EXPERT_ACTIVITY_PATH, EXPERT_RANKS_PATH, RANK_ASSETS_PATH, make_status_server, status_key,
+    EXPERT_ACTIVITY_PATH, EXPERT_RANKS_PATH, MODULE_ASSETS_PATH, RANK_ASSETS_PATH, make_status_server, status_key,
 )
 from basalama.manager_native_split import ManagerNativeSplit, NativeSplitSettings
 from basalama.managed_worker import ManagedWorker, configured_key, rear_config
@@ -182,6 +182,22 @@ def _rank_assets(controller, *, public=False):
     return rows
 
 
+def _module_assets(controller):
+    lib = module_library(controller.catalog)
+    fields = ("id", "label", "method", "arch", "layers", "experts", "format", "ranked", "covered_layers", "bytes")
+    out = {}
+    for kind in ("mtp", "mmproj", "engram", "rank"):
+        items = []
+        for row in lib.get(kind, []):
+            entry = {key: row[key] for key in fields if key in row}
+            p = row.get("path")
+            if p:
+                entry["filename"] = Path(str(p)).name
+            items.append(entry)
+        out[kind] = items
+    return out
+
+
 def _peer_reports(controller, pc, path):
     def read(node_id):
         try:
@@ -256,6 +272,7 @@ def _start_status_listener(controller: BasalamaController) -> ThreadingHTTPServe
             EXPERT_ACTIVITY_PATH: lambda: _local_activity(controller),
             EXPERT_RANKS_PATH: lambda: _local_rank_reports(controller),
             RANK_ASSETS_PATH: lambda: _rank_assets(controller, public=True),
+            MODULE_ASSETS_PATH: lambda: _module_assets(controller),
         }
         bind_host = conf["host"]
         ts_ip = _local_tailscale_ip()
@@ -672,10 +689,18 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                         if pc == "local":
                             data = _pc_web_profile(controller)
                         elif any(n["id"] == pc for n in controller.cluster.list_nodes()):
-                            remote_ranks = _peer_reports(controller, pc, RANK_ASSETS_PATH)[0][1]
+                            remote_mods = _peer_reports(controller, pc, MODULE_ASSETS_PATH)[0][1]
+                            if isinstance(remote_mods, dict):
+                                remote_ranks = remote_mods.get("rank") or []
+                                remote_mtps = remote_mods.get("mtp") or []
+                                remote_mmprojs = remote_mods.get("mmproj") or []
+                            else:
+                                remote_ranks = _peer_reports(controller, pc, RANK_ASSETS_PATH)[0][1]
+                                remote_ranks = remote_ranks if isinstance(remote_ranks, list) else []
+                                remote_mtps, remote_mmprojs = [], []
                             data = {"models": controller.cluster.node_catalog(pc, timeout=4.0),
-                                    "rank_modules": remote_ranks if isinstance(remote_ranks, list) else [],
-                                    "mtp_modules": [], "mmproj_modules": []}
+                                    "rank_modules": remote_ranks,
+                                    "mtp_modules": remote_mtps, "mmproj_modules": remote_mmprojs}
                         else:
                             raise ValueError("등록된 PC를 선택하십시오.")
                         self._send_manager_json(data)
@@ -1042,6 +1067,16 @@ def main(argv: list[str] | None = None) -> int:
             worker_stack.append(stack)
 
     controller.reload_native_worker = reload_native_worker
+    def _remote_module_assets(pc_id: str) -> dict | None:
+        rows = _peer_reports(controller, pc_id, MODULE_ASSETS_PATH)
+        if rows and isinstance(rows[0][1], dict):
+            return rows[0][1]
+        # Fallback for older workers that only expose RANK_ASSETS_PATH
+        r_rows = _peer_reports(controller, pc_id, RANK_ASSETS_PATH)
+        if r_rows and isinstance(r_rows[0][1], list):
+            return {"rank": r_rows[0][1]}
+        return None
+    controller.remote_module_assets = _remote_module_assets
     worker_config = args.native_worker_config or LOCAL_DIR / "native_worker.json"
     if args.native_worker_config is not None or worker_config.is_file():
         reload_native_worker(worker_config, strict=args.native_worker_config is not None)

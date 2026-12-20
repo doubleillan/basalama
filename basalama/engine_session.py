@@ -1192,8 +1192,8 @@ class BasalamaEngineSession:
             native_muse = model["arch"] == MUSEGLIMMER_ARCH
             if native_deepseek and model.get("format") != "basalt-pack":
                 raise ValueError("DeepSeek 단독 실행에는 전체 .basalt 팩이 필요합니다. GGUF 레이어 조각은 분산 실행 전용입니다.")
-            if native_muse and model.get("format") != "basalt-pack":
-                raise ValueError("Muse Glimmer 실행에는 .basalt 팩이 필요합니다.")
+            if native_muse and model.get("format") not in ("basalt-pack", "gguf"):
+                raise ValueError("Muse Glimmer 실행에는 .gguf 또는 .basalt 파일이 필요합니다.")
             if eff_spec == "dspark" and not (native_deepseek and model.get("dspark_embedded") is True):
                 raise ValueError("DSpark에는 드래프터가 내장된 DeepSeek .basalt 팩이 필요합니다.")
             if native_deepseek and eff_spec == "mtp":
@@ -1202,18 +1202,18 @@ class BasalamaEngineSession:
                 raise ValueError("DSpark 내장 팩은 lookup 단독을 지원하지 않습니다. DSpark와 lookup을 함께 켜거나 둘 다 끄세요.")
 
             draft_max_raw = saved_all.get("draft-max")
-            if native_muse and (eff_spec not in ("off", "dflash") or has_draft_selection):
-                raise ValueError("Muse Glimmer는 내장 DFlash 2 또는 일반 디코딩만 지원합니다.")
+            if native_muse and eff_spec not in ("off", "dflash"):
+                raise ValueError("Muse Glimmer는 DFlash 2 또는 일반 디코딩만 지원합니다.")
             default_window = (model.get("dflash_block_size") or 16) if native_muse else 4
             draft_max = default_window if draft_max_raw in (None, "") else int(draft_max_raw)
             if eff_spec == "dspark" and (has_draft_selection or not 2 <= draft_max <= 8):
                 raise ValueError("내장 DSpark는 외부 초안 모듈 없이 2~8개의 검증 단계를 지원합니다.")
             if eff_spec == "dflash":
                 if native_muse:
-                    if model.get("dflash_embedded") is not True:
-                        raise ValueError("이 Muse Glimmer 팩에는 내장 DFlash2 드래프터가 없습니다.")
+                    if model.get("dflash_embedded") is not True and not has_draft_selection:
+                        raise ValueError("Muse Glimmer DFlash 2를 사용하려면 내장 드래프터 또는 외부 DFlash2 모듈을 선택하세요.")
                     if not 2 <= draft_max <= default_window:
-                        raise ValueError(f"Muse Glimmer 내장 DFlash 2는 2~{default_window}개의 검증 단계를 지원합니다.")
+                        raise ValueError(f"Muse Glimmer DFlash 2는 2~{default_window}개의 검증 단계를 지원합니다.")
                 else:
                     if model["arch"] != "qwen4exp":
                         raise ValueError("외부 DFlash2 모듈은 현재 Qwen4Exp 단독 실행만 지원합니다.")
@@ -1314,7 +1314,7 @@ class BasalamaEngineSession:
                     "--grammar",
                     "on", *cache_args,
                 ]
-                if native_muse and model.get("vision_embedded"):
+                if native_muse and (model.get("vision_embedded") or applied.get("mmproj_path")):
                     cmd.append("--vision")
                 if native_deepseek:
                     if eff_spec == "dspark" and not ref.dspark_mounted:

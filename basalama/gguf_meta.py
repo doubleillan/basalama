@@ -42,6 +42,8 @@ GGML_TYPES = {
     30: "BF16",
     39: "MXFP4",
     40: "NVFP4",
+    45: "NVFP4_PLANES",
+    46: "MXFP8",
 }
 
 _SCALAR_FMTS = {
@@ -221,9 +223,13 @@ def read_gguf_header(path: str | Path) -> Optional[dict[str, Any]]:
         if arch == "clip" or meta.get("clip.projector_type")
         else None,
         "dflash": {
-            "embedding_length": meta.get("dflash.embedding_length"),
+            "embedding_length": meta.get("dflash.embedding_length") or meta.get("museglimmer.embedding_length"),
             "markov_rank": meta.get("dflash.dspark.markov_rank"),
+            "block_size": meta.get("museglimmer.dflash.block_size"),
         }
-        if arch == "dflash"
+        if arch in ("dflash", "museglimmer-dflash")
         else None,
+        "vision_embedded": bool(meta.get("museglimmer.vision.block_count")) if arch == "museglimmer" else False,
+        "dflash_embedded": bool(meta.get("museglimmer.dflash.block_count")) if arch == "museglimmer" else False,
+        "dflash_block_size": int(meta.get("museglimmer.dflash.block_size") or 0) if arch == "museglimmer" else 0,
     }

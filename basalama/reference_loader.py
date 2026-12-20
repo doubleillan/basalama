@@ -1004,6 +1004,128 @@ def open_gguf_reference(
 
 
 @contextmanager
+def open_museglimmer_reference(
+    model_path: str | Path,
+    cache_dir: str | Path,
+    *,
+    draft_path: str | Path | None = None,
+    mmproj_path: str | Path | None = None,
+) -> Iterator[ReferenceSession]:
+    """Create a lightweight zero-copy .basalt manifest pointing to Muse Glimmer GGUF + optional external draft/vision GGUFs."""
+    _ensure_basalt_tools_on_path()
+    import model_sections as sections  # type: ignore
+    from model_file import ModelWriter  # type: ignore
+
+    base = Path(model_path).resolve(strict=True)
+    work_dir = Path(cache_dir).resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    base_gg = sections.GGUFFile(base)
+    kv = dict(base_gg.metadata)
+    external_sources: dict[str, str] = {"gguf": str(base)}
+    tensors: dict[str, dict] = {}
+    for t in base_gg.tensors:
+        tensors[t.name] = {
+            "type_id": int(t.type_id),
+            "shape": [int(d) for d in t.shape],
+            "offset": int(base_gg.data_start + t.offset),
+            "bytes": int(t.nbytes),
+            "section": "gguf",
+        }
+
+    dflash_mounted = bool(kv.get("museglimmer.dflash.block_count"))
+    if draft_path:
+        dp = Path(draft_path).resolve(strict=True)
+        dgg = sections.GGUFFile(dp)
+        for k, v in dgg.metadata.items():
+            if k.startswith("museglimmer.dflash."):
+                kv[k] = v
+        external_sources["dflash"] = str(dp)
+        for t in dgg.tensors:
+            tensors[t.name] = {
+                "type_id": int(t.type_id),
+                "shape": [int(d) for d in t.shape],
+                "offset": int(dgg.data_start + t.offset),
+                "bytes": int(t.nbytes),
+                "section": "dflash",
+            }
+        dflash_mounted = bool(kv.get("museglimmer.dflash.block_count"))
+
+    if mmproj_path:
+        vp = Path(mmproj_path).resolve(strict=True)
+        vgg = sections.GGUFFile(vp)
+        for k, v in vgg.metadata.items():
+            if k.startswith("museglimmer.vision."):
+                kv[k] = v
+        external_sources["vision"] = str(vp)
+        for t in vgg.tensors:
+            tensors[t.name] = {
+                "type_id": int(t.type_id),
+                "shape": [int(d) for d in t.shape],
+                "offset": int(vgg.data_start + t.offset),
+                "bytes": int(t.nbytes),
+                "section": "vision",
+            }
+
+    # Extract tokenizer sections stored in basalt.tokenizer.* KV keys (or fall back to tokenizer.ggml.*)
+    tok_sections: dict[str, bytes] = {}
+    for sec_key in ("tokenizer/tokenizer.json", "tokenizer/vocab.json", "tokenizer/merges.txt",
+                    "tokenizer/token_type.json", "tokenizer/chat_template.jinja"):
+        kv_key = "basalt." + sec_key.replace("/", ".")
+        raw_val = kv.pop(kv_key, None)
+        if isinstance(raw_val, str) and raw_val:
+            tok_sections[sec_key] = raw_val.encode("utf-8")
+    if "tokenizer/chat_template.jinja" not in tok_sections and isinstance(kv.get("tokenizer.chat_template"), str):
+        tok_sections["tokenizer/chat_template.jinja"] = kv["tokenizer.chat_template"].encode("utf-8")
+
+    # Strip large token arrays from meta JSON (keep count metadata only, matching checkpoint_museglimmer.py)
+    meta_kv = {}
+    for k, v in kv.items():
+        if k == "tokenizer.ggml.tokens" and isinstance(v, list):
+            meta_kv[k] = {"_array": True, "count": len(v)}
+        elif k in ("tokenizer.ggml.merges", "tokenizer.ggml.token_type", "tokenizer.ggml.scores"):
+            continue
+        else:
+            meta_kv[k] = v
+
+    uid = uuid.uuid4().hex
+    manifest_path = work_dir / f"reference-muse-{uid}.basalt"
+    wr = ModelWriter(str(manifest_path))
+    try:
+        for sec_name, payload in tok_sections.items():
+            wr.add_bytes(sec_name, payload)
+        meta = {
+            "format": "basalt",
+            "version": 2,
+            "arch": "museglimmer",
+            "gguf_kv": meta_kv,
+            "tensors": tensors,
+            "external_sources": external_sources,
+        }
+        wr.add_bytes("meta", json.dumps(meta, separators=(",", ":")).encode("utf-8"))
+        wr.close()
+    except Exception:
+        wr.f.close()
+        manifest_path.unlink(missing_ok=True)
+        raise
+
+    try:
+        msize = manifest_path.stat().st_size
+        yield ReferenceSession(
+            manifest_path=manifest_path,
+            dense_path=base,
+            hc8_path=base,
+            dense_bytes=0,
+            hc8_bytes=0,
+            manifest_bytes=msize,
+            tag=f"muse-gguf-{uid}",
+            dflash2_mounted=dflash_mounted,
+        )
+    finally:
+        manifest_path.unlink(missing_ok=True)
+
+
+@contextmanager
 def open_model_reference(
     model_info: dict,
     engram_path: Optional[str | Path],
@@ -1016,7 +1138,7 @@ def open_model_reference(
     arch = str(model_info.get("arch") or "")
     draft_path = model_info.get("mtp_path")
     draft_options = {"draft_kind": str(model_info["draft_kind"])} if model_info.get("draft_kind") else {}
-    if draft_path and arch != "qwen4exp":
+    if draft_path and arch not in ("qwen4exp", "museglimmer"):
         raise ValueError(f"Basalama cannot mount an external draft module for {arch} yet.")
     if rear_stage_cut is not None and arch != "qwen4exp":
         raise ValueError(f"PLE omission is not supported for {arch}.")
@@ -1031,14 +1153,19 @@ def open_model_reference(
                                      rear_stage_cut=rear_stage_cut, **extra_opts) as ref:
             yield ref
     elif arch == "museglimmer":
-        if model_info.get("format") != "basalt-pack" or engram_path or model_info.get("mmproj_path"):
-            raise ValueError("Muse Glimmer requires a full native pack without external modules.")
-        from .deepseek_pack import open_native_pack
-        path = Path(model_info["path"]).resolve(strict=True)
-        _, info = open_native_pack(path)
-        if info["arch"] != arch:
-            raise ValueError("Expected a Muse Glimmer pack.")
-        yield ReferenceSession(path, path, path, 0, 0, 0, "native-muse", dflash2_mounted=info["dflash_embedded"])
+        if engram_path:
+            raise ValueError("Muse Glimmer는 외부 Engram 모듈을 사용하지 않습니다.")
+        mmproj_path = model_info.get("mmproj_path")
+        if model_info.get("format") == "basalt-pack" and not draft_path and not mmproj_path:
+            from .deepseek_pack import open_native_pack
+            path = Path(model_info["path"]).resolve(strict=True)
+            _, info = open_native_pack(path)
+            if info["arch"] != arch:
+                raise ValueError("Expected a Muse Glimmer pack.")
+            yield ReferenceSession(path, path, path, 0, 0, 0, "native-muse", dflash2_mounted=info["dflash_embedded"])
+        else:
+            with open_museglimmer_reference(model_info["path"], cache_dir, draft_path=draft_path, mmproj_path=mmproj_path) as ref:
+                yield ref
     elif arch == "deepseek41":
         if model_info.get("format") != "basalt-pack":
             raise ValueError("DeepSeek 단독 실행에는 전체 .basalt 팩이 필요합니다. GGUF 레이어 조각은 분산 실행 전용입니다.")

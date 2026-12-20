@@ -69,22 +69,76 @@ def view(app, route):
     preset, plan = _preset(app, route)
     model = app.catalog.get(plan.model) or {}
     nodes = {n.get("id"): n.get("name") for n in app.cluster.list_nodes() if isinstance(n, dict)}
+    first_row = preset["layout_rows"][0]
+    first_pc_id = first_row.get("pc") or "local"
+    first_pc = "이 PC" if first_pc_id == "local" else (nodes.get(first_pc_id) or first_pc_id)
     last_row = preset["layout_rows"][-1]
-    last_pc = "이 PC" if last_row.get("pc") == "local" else (nodes.get(last_row.get("pc")) or "후단")
+    last_pc_id = last_row.get("pc") or "local"
+    last_pc = "이 PC" if last_pc_id == "local" else (nodes.get(last_pc_id) or "후단")
     local_rows = [r for r in preset["layout_rows"] if r.get("pc") == "local"]
-    front = local_rows[0] if local_rows else preset["layout_rows"][0]
+    front = local_rows[0] if local_rows else first_row
     chosen_engram = (front.get("engram") or [None])[0]
     chosen_rank = front.get("expert_rank")
 
-    # Build solo-parity module view when catalog has full model info, without leaking raw host paths.
+    remote_cache: dict[str, dict | None] = {}
+    def _remote_mods(pid: str) -> dict | None:
+        if pid == "local":
+            return None
+        if pid not in remote_cache:
+            fn = getattr(app, "remote_module_assets", None)
+            if callable(fn):
+                try:
+                    remote_cache[pid] = fn(pid)
+                except Exception:
+                    remote_cache[pid] = None
+            else:
+                remote_cache[pid] = None
+        return remote_cache[pid]
+
+    # Build module view querying the PC that actually owns the layer for each module.
     if hasattr(app, "local_model_view") and callable(app.local_model_view):
         solo = app.local_model_view(plan.model)
         solo_mods = dict(solo.get("modules") or {})
         saved_mtp = (preset.get("engine_settings") or {}).get("mtp-module") or "none"
         mtp_enabled = plan.arch == "qwen4exp"
+        mtp_offline = False
+        if last_pc_id == "local":
+            mtp_rows = _strip_paths(solo_mods.get("mtp") or [])
+        else:
+            rmods = _remote_mods(last_pc_id)
+            if isinstance(rmods, dict) and isinstance(rmods.get("mtp"), list):
+                raw_mtp = rmods["mtp"]
+                if plan.arch == "qwen4exp":
+                    raw_mtp = [r for r in raw_mtp if r.get("method") == "mtp" or "qwen" in str(r.get("label") or "").lower()]
+                mtp_rows = [
+                    {"id": r.get("filename") or r.get("id") or "", "label": r.get("label") or r.get("filename") or "",
+                     "compatibility": "compatible", "reason": f"{last_pc} 보유"}
+                    for r in raw_mtp if (r.get("filename") or r.get("id"))
+                ]
+            else:
+                mtp_offline = True
+                mtp_rows = []
+        if saved_mtp not in ("none", "", "auto") and not any(r.get("id") == saved_mtp for r in mtp_rows):
+            mtp_rows = [*mtp_rows, {"id": saved_mtp, "label": saved_mtp, "compatibility": "compatible", "reason": ""}]
+
+        mmproj_offline = False
+        if first_pc_id == "local":
+            mmproj_rows = _strip_paths(solo_mods.get("mmproj") or [])
+        else:
+            fmods = _remote_mods(first_pc_id)
+            if isinstance(fmods, dict) and isinstance(fmods.get("mmproj"), list):
+                mmproj_rows = [
+                    {"id": r.get("filename") or r.get("id") or "", "label": r.get("label") or r.get("filename") or "",
+                     "compatibility": "compatible", "reason": f"{first_pc} 보유"}
+                    for r in fmods["mmproj"] if (r.get("filename") or r.get("id"))
+                ]
+            else:
+                mmproj_offline = True
+                mmproj_rows = []
+
         public = {
-            "mtp": _strip_paths(solo_mods.get("mtp") or []),
-            "mmproj": _strip_paths(solo_mods.get("mmproj") or []),
+            "mtp": mtp_rows,
+            "mmproj": mmproj_rows,
             "engram": _strip_paths(solo_mods.get("engram") or []),
             "rank": _strip_paths(solo_mods.get("rank") or []),
             "current_mtp_id": saved_mtp,
@@ -96,7 +150,10 @@ def view(app, route):
             "default_mmproj_device": solo_mods.get("default_mmproj_device", "cuda"),
             "mmproj_load_modes": solo_mods.get("mmproj_load_modes", ["sequential", "resident"]),
             "default_mmproj_load_mode": solo_mods.get("default_mmproj_load_mode", "sequential"),
-            "mtp_target": {"pc_name": last_pc, "layer_label": f"{last_row['start']}–{last_row['end'] - 1}층", "disabled": not mtp_enabled},
+            "mtp_target": {"pc_name": last_pc, "layer_label": f"{last_row['start']}–{last_row['end'] - 1}층",
+                           "disabled": not mtp_enabled, "offline": mtp_offline},
+            "mmproj_target": {"pc_name": first_pc, "layer_label": f"{first_row['start']}–{first_row['end'] - 1}층",
+                              "disabled": True, "offline": mmproj_offline},
         }
         unified_modules = True
     else:
@@ -109,7 +166,7 @@ def view(app, route):
     if local_rows and local_rows[0].get("start") == 0 and _has_front_engram(app, plan):
         public["engram_targets"] = [_target(plan, _engram_choices(app, plan), chosen_engram or "auto")]
     if _has_front_rank(app, plan):
-        rank_opts = _rank_choices(app, plan)
+        local_rank_opts = _rank_choices(app, plan)
         seen_pcs = []
         pc_rows: dict[str, list[dict]] = {}
         for r in preset["layout_rows"]:
@@ -124,11 +181,22 @@ def view(app, route):
             pc_name = "이 PC" if pid == "local" else (nodes.get(pid) or pid)
             layer_label = ", ".join(f"{r['start']}–{r['end'] - 1}층" for r in rlist)
             cur = next((r.get("expert_rank") for r in rlist if r.get("expert_rank")), None) or "auto"
-            choices = [{"id": "auto", "label": "자동"}, *rank_opts]
+            offline = False
+            if pid == "local":
+                opts_for_pc = local_rank_opts
+            else:
+                rmods = _remote_mods(pid)
+                if isinstance(rmods, dict) and isinstance(rmods.get("rank"), list):
+                    opts_for_pc = [{"id": r["id"], "label": r.get("label") or r["id"]}
+                                   for r in rmods["rank"] if r.get("id")]
+                else:
+                    offline = True
+                    opts_for_pc = []
+            choices = [{"id": "auto", "label": "자동"}, *opts_for_pc]
             if cur not in {c["id"] for c in choices}:
                 choices.append({"id": cur, "label": cur})
             targets.append(dict(pc=pid, pc_name=pc_name, layer_label=layer_label,
-                                options=choices, current=cur, allow_none=False))
+                                options=choices, current=cur, allow_none=False, offline=offline))
         public["rank_targets"] = targets
 
     kv = getattr(plan, "kv_cache", "fp16")

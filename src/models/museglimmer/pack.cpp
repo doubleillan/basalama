@@ -101,6 +101,16 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
     }
+    p.source_paths = {path};
+    std::map<std::string, int> ext_sources;
+    if (const Json* ext = meta.get("external_sources"); ext && ext->is_object()) {
+        for (const auto& [sec_name, src_j] : ext->members) {
+            if (!src_j.is_string() || src_j.s.empty()) continue;
+            int idx = (int) p.source_paths.size();
+            p.source_paths.push_back(src_j.s);
+            ext_sources[sec_name] = idx;
+        }
+    }
     for (const auto& [name, t] : tj->members) {
         TensorRef r;
         r.name = name;
@@ -110,12 +120,19 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         r.bytes = t.get("bytes") ? (uint64_t) t.get("bytes")->num() : 0;
         std::string section = "gguf";
         if (const Json* s = t.get("section"); s && s->is_string()) section = s->s;
-        const core::ModelFile::Section* sec = p.file.find(section);
-        if (!sec) {
-            err = path + ": tensor " + name + " names a missing section " + section;
-            return false;
+        auto it_ext = ext_sources.find(section);
+        if (it_ext != ext_sources.end()) {
+            r.source_idx = it_ext->second;
+            r.offset = t.get("offset")->u64();
+        } else {
+            const core::ModelFile::Section* sec = p.file.find(section);
+            if (!sec) {
+                err = path + ": tensor " + name + " names a missing section " + section;
+                return false;
+            }
+            r.source_idx = 0;
+            r.offset = sec->offset + t.get("offset")->u64();
         }
-        r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
     }
     return true;

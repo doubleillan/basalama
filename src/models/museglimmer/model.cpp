@@ -161,7 +161,11 @@ MuseGlimmerModel::~MuseGlimmerModel() {
         const core::OnDevice on(d);
         cudaFree(p);
     }
-    if (fd_ >= 0) platform::close_fd(fd_);
+    for (int f : fds_) {
+        if (f >= 0) platform::close_fd(f);
+    }
+    fds_.clear();
+    fd_ = -1;
 }
 
 void* MuseGlimmerModel::device_buf(uint64_t bytes) {
@@ -181,7 +185,7 @@ float* MuseGlimmerModel::norm(const std::string& name, bool centered, std::strin
         return nullptr;
     }
     std::vector<uint16_t> raw((size_t) E);
-    if (!platform::pread_all(fd_, raw.data(), t->bytes, t->offset)) {
+    if (!platform::pread_all(fd_for(t), raw.data(), t->bytes, t->offset)) {
         err = "cannot read " + name;
         return nullptr;
     }
@@ -212,7 +216,7 @@ float* MuseGlimmerModel::small_f32(const std::string& name, core::LoadPlan& read
         return nullptr;
     }
     core::LoadItem it;
-    it.file = file;
+    it.file = file_for(t, file);
     it.off = t->offset;
     it.bytes = t->bytes;
     it.dev = p;
@@ -235,7 +239,7 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
         return false;
     }
     core::LoadItem it;
-    it.file = file;
+    it.file = file_for(t, file);
     it.off = t->offset;
     it.bytes = t->bytes;
     it.dev = p;
@@ -282,9 +286,17 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     desc_.n_embd = g.n_embd;
     desc_.n_vocab = g.n_vocab;
     desc_.context_length = g.context_length;
-    fd_ = platform::open_fd_utf8(path);
-    if (fd_ < 0) return {model::Status::Error, "museglimmer: cannot open " + path};
-    const int file = reads.file_fd(fd_);
+    fds_.clear();
+    load_files_.clear();
+    const auto& paths = pack_.source_paths.empty() ? std::vector<std::string>{path} : pack_.source_paths;
+    for (const std::string& sp : paths) {
+        const int f = platform::open_fd_utf8(sp);
+        if (f < 0) return {model::Status::Error, "museglimmer: cannot open " + sp};
+        fds_.push_back(f);
+        load_files_.push_back(reads.file_fd(f));
+    }
+    fd_ = fds_[0];
+    const int file = load_files_[0];
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "museglimmer: " + e}; };
     const int64_t E = g.n_embd, Vr = g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
@@ -353,7 +365,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             type = t->type, off = t->offset, bytes = t->bytes;
             return true;
         };
-        if (!vis_.stage(vg, fd_, find, err)) return fail("vision: " + err);
+        int vis_fd = fd_;
+        for (const auto& [name, tr] : pack_.tensors) {
+            if (name.rfind("v.", 0) == 0) { vis_fd = fd_for(&tr); break; }
+        }
+        if (!vis_.stage(vg, vis_fd, find, err)) return fail("vision: " + err);
         vision_extra = vision_room(pack_, true);
         basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM, a request's pictures take %.2f GiB "
                           "of the card while they are read, %.2f GiB of it lent by the prompt path's buffers",

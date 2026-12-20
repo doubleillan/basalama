@@ -49,13 +49,15 @@ struct TensorRef {
     std::string name;
     int type = 0;
     std::vector<uint64_t> shape;     ///< GGUF order, innermost first
-    uint64_t offset = 0;             ///< absolute file offset
+    uint64_t offset = 0;             ///< absolute file offset in source_paths[source_idx]
     uint64_t bytes = 0;
+    int source_idx = 0;
 };
 
 struct Pack {
     core::ModelFile file;
     Geometry geo;
+    std::vector<std::string> source_paths;
     std::map<std::string, TensorRef> tensors;
 
     const TensorRef* find(const std::string& n) const {
