@@ -71,7 +71,9 @@ int model(Context& context) {
                                  "--serve also takes 0) and --prefill CHUNK", o.model.c_str());
             return 2;
         }
-        const bool needs_embed = !context.expert_layers.restricted() || context.expert_layers.contains(0, g.n_layers);
+        const bool needs_embed = !context.expert_layers.restricted() ||
+                                 context.expert_layers.contains(0, g.n_layers) ||
+                                 !o.mtp.empty();
         if (needs_embed) {
             const auto embed_t0 = std::chrono::steady_clock::now();
             if (!native_embed.load(o.native_shards, g.n_embd, 248320, reads, err)) {

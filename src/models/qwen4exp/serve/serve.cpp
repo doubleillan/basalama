@@ -326,8 +326,8 @@ bool Engine::init_network_stage() {
     if (raw_role == 0 && !has_segments) return true;
     const double raw_cut = basalt::core::exp_flag("network-cut", 0);
     if (!o.serve || o.batch > 0 || !split_devs.empty() || multi_gpu ||
-        peer.valid() || !xpeers.empty() || mtp_on || df_on || dm_on || o.vram_elastic) {
-        basalt::log::error("basalt stage", "needs single GPU, no draft or elastic mode");
+        peer.valid() || !xpeers.empty() || df_on || dm_on || o.vram_elastic) {
+        basalt::log::error("basalt stage", "needs single GPU, no block-draft or elastic mode");
         return false;
     }
     network_segments_.clear();
@@ -349,6 +349,14 @@ bool Engine::init_network_stage() {
         network_cut_ = (int) raw_cut;
         if (network_stage_ == 1) network_segments_.emplace_back(0, network_cut_);
         else network_segments_.emplace_back(network_cut_, g.n_layers);
+    }
+    bool owns_head = false;
+    for (const auto& [lo, hi] : network_segments_) {
+        if (hi == g.n_layers) owns_head = true;
+    }
+    if (mtp_on && !owns_head) {
+        basalt::log::error("basalt stage", "MTP drafter is only supported on the final stage");
+        return false;
     }
     // Allocate the verifier's capacity, not only the one row the first wire version sends.
     const int64_t nf = basalt::core::Verifier::handoff_floats(g);
@@ -387,26 +395,61 @@ int Engine::network_stage_loop() {
     // Private child-process stdin/stdout protocol. Only accept fixed-size frames; never rerun a committed position.
     const size_t n_seg = network_segments_.size();
     bool has_head_seg = false;
-    for (const auto& [lo, hi] : network_segments_) {
-        if (hi == g.n_layers) has_head_seg = true;
+    size_t head_seg_idx = 0;
+    for (size_t i = 0; i < n_seg; ++i) {
+        if (network_segments_[i].second == g.n_layers) {
+            has_head_seg = true;
+            head_seg_idx = i;
+        }
     }
     int max_prefill = basalt::kernels::kVerifySegMaxT;
     for (size_t seg = 0; seg < n_seg; ++seg)
         max_prefill = std::min(max_prefill, network_ver(seg).solo_max_t());
     const int max_batch_prefill = (o.prefill_chunk >= 32) ? (int) std::min<int64_t>(o.prefill_chunk, 128) : 0;
+    const size_t batch_D = (size_t) (g.hc * g.n_embd);
+    bool net_mtp_ready = false;
+    int mtp_max_drafts = 0;
+    float* mtp_tail_R = nullptr;
+    struct MtpTailGuard {
+        float*& ptr;
+        ~MtpTailGuard() { if (ptr != nullptr) { (void) cudaFree(ptr); ptr = nullptr; } }
+    } mtp_tail_guard{mtp_tail_R};
+    if (mtp_on && has_head_seg) {
+        mtp_max_drafts = std::min(max_prefill - 1, std::min(o.spec - 1, basalt::core::kMtpChainMax - 1));
+        if (mtp_max_drafts >= 1) {
+            std::string me;
+            if (!mtp.bind(wt, &native_head, network_ver(head_seg_idx).final_R_all(), me)) {
+                basalt::log::error("basalt stage", "rear-stage MTP bind failed: %s", me.c_str());
+                return 1;
+            }
+            mtp.set_max_drafts(mtp_max_drafts);
+            if (!mtp.prewarm(me)) {
+                basalt::log::error("basalt stage", "rear-stage MTP prewarm failed: %s", me.c_str());
+                return 1;
+            }
+            if (cudaMalloc((void**) &mtp_tail_R, batch_D * sizeof(float)) != cudaSuccess) {
+                basalt::log::error("basalt stage", "rear-stage MTP tail buffer allocation failed");
+                return 1;
+            }
+            mtp.begin_request(nullptr, 0);
+            net_mtp_ready = true;
+            basalt::log::info("basalt stage", "rear-stage neural MTP drafter ready (max_drafts=%d)", mtp_max_drafts);
+        }
+    }
     if (n_seg == 1) {
-        std::printf("STAGE_READY 1 %lld %lld %zu %lld caps=%d,%d,1,%d\n",
+        std::printf("STAGE_READY 1 %lld %lld %zu %lld caps=%d,%d,1,%d,%d\n",
                     (long long) network_segments_[0].first, (long long) network_segments_[0].second,
-                    network_hand_bytes_, (long long) o.max_context, (int) has_head_seg, max_prefill, max_batch_prefill);
+                    network_hand_bytes_, (long long) o.max_context, (int) has_head_seg, max_prefill, max_batch_prefill,
+                    net_mtp_ready ? mtp_max_drafts : 0);
     } else {
         std::string spec;
         for (size_t i = 0; i < n_seg; ++i) {
             if (i > 0) spec += ",";
             spec += std::to_string(network_segments_[i].first) + ":" + std::to_string(network_segments_[i].second);
         }
-        std::printf("STAGE_READY 2 %s %zu %lld caps=%d,%d,1,%d\n",
+        std::printf("STAGE_READY 2 %s %zu %lld caps=%d,%d,1,%d,%d\n",
                     spec.c_str(), network_hand_bytes_, (long long) o.max_context, (int) has_head_seg, max_prefill,
-                    max_batch_prefill);
+                    max_batch_prefill, net_mtp_ready ? mtp_max_drafts : 0);
     }
     if (g.n_expert > 0) std::puts("INFO expert_activity=1");
     std::fflush(stdout);
@@ -418,6 +461,27 @@ int Engine::network_stage_loop() {
     std::vector<int> pending_rows(n_seg, 0);
     std::vector<int64_t> pending_pos(n_seg, 0);
     std::vector<std::array<int32_t, basalt::kernels::kVerifySegMaxT>> pending_tokens(n_seg);
+    std::vector<std::array<int32_t, basalt::kernels::kVerifySegMaxT>> pending_picks(n_seg);
+    int64_t mtp_tail_pos = -1;
+    int mtp_last_drafts = 0;
+    basalt::core::DraftCumAdapt mtp_cum_adapt(basalt::core::DraftCumTable::Mtp);
+    std::array<int32_t, basalt::core::kMtpChainMax> mtp_drafts{};
+    std::array<float, basalt::core::kMtpChainMax> mtp_probs{};
+    auto mtp_flush_tail = [&](int32_t next_tok, std::string& ce) -> bool {
+        if (!net_mtp_ready || mtp_tail_pos < 0) return true;
+        const int64_t tpos = mtp_tail_pos;
+        mtp_tail_pos = -1;
+        return mtp.prefill(mtp_tail_R, &next_tok, 1, tpos, ce);
+    };
+    auto mtp_save_tail = [&](const float* dev_row, int64_t row_pos, std::string& ce) -> bool {
+        if (!net_mtp_ready || dev_row == nullptr) return true;
+        if (cudaMemcpy(mtp_tail_R, dev_row, batch_D * sizeof(float), cudaMemcpyDeviceToDevice) != cudaSuccess) {
+            ce = "rear-stage MTP tail D2D copy failed";
+            return false;
+        }
+        mtp_tail_pos = row_pos;
+        return true;
+    };
     bool slot_zeroed = false;
     bool poisoned = false;
     constexpr int history_cap = basalt::program::serve::Runtime::kPenaltyWindowCap;
@@ -430,7 +494,6 @@ int Engine::network_stage_loop() {
     auto sampling = default_sampling();
     bool keep_sampling = false;
     std::string line;
-    const size_t batch_D = (size_t) (g.hc * g.n_embd);
     const size_t max_batch_line = max_batch_prefill > 0
                                       ? ((size_t) max_batch_prefill * batch_D * 2 * 4 / 3 + 4096)
                                       : 0;
@@ -559,6 +622,10 @@ int Engine::network_stage_loop() {
             if (ok && zero_slot(0, e)) {
                 std::fill(next_pos.begin(), next_pos.end(), 0);
                 std::fill(pending_rows.begin(), pending_rows.end(), 0);
+                mtp_tail_pos = -1;
+                mtp_last_drafts = 0;
+                mtp_cum_adapt = basalt::core::DraftCumAdapt(basalt::core::DraftCumTable::Mtp);
+                if (net_mtp_ready) mtp.begin_request(nullptr, 0);
                 slot_zeroed = false;
                 sampling = default_sampling();
                 keep_sampling = false;
@@ -651,12 +718,29 @@ int Engine::network_stage_loop() {
                         }
                         return true;
                     };
+                } else if (net_mtp_ready) {
+                    sp.on_chunk = [&](const float* dev_R, int64_t n_r, int64_t p0, std::string& ce) -> bool {
+                        const int64_t off = p0 - pos;
+                        if (mtp_tail_pos == p0 - 1 && !mtp_flush_tail((int32_t) pf_tok64[(size_t) off], ce))
+                            return false;
+                        if (n_r > 1) {
+                            std::vector<int32_t> nxt((size_t) (n_r - 1));
+                            for (int64_t t = 0; t < n_r - 1; ++t) nxt[(size_t) t] = (int32_t) pf_tok64[(size_t) (off + t + 1)];
+                            if (!mtp.prefill(dev_R, nxt.data(), n_r - 1, p0, ce)) return false;
+                        }
+                        return mtp_save_tail(dev_R + (size_t) (n_r - 1) * batch_D, p0 + n_r - 1, ce);
+                    };
                 } else {
                     sp.on_chunk = nullptr;
                 }
                 ok = sp.run(pf_tok64.data(), b_rows, pos, e);
                 sp.on_chunk = nullptr;
                 sp.set_external_hand_in(nullptr);
+                if (ok && emits_token && net_mtp_ready) {
+                    std::vector<int32_t> cand((size_t) b_rows);
+                    for (int64_t t = 0; t < b_rows; ++t) cand[(size_t) t] = (int32_t) pf_tok64[(size_t) t];
+                    mtp.note_candidates(cand.data(), (int) b_rows);
+                }
             }
             if (!ok) {
                 poisoned = true;
@@ -705,17 +789,38 @@ int Engine::network_stage_loop() {
                 continue;
             }
             const bool emits_token = network_segments_[(size_t) seg_idx].second == g.n_layers;
+            int n_mtp_drafts = 0;
             if (emits_token) {
                 for (int t = 0; t < keep; ++t) {
                     (void) basalt::model::network_sample_history(
                         history.data(), history_cap, pending_pos[(size_t) seg_idx] + t,
                         pending_tokens[(size_t) seg_idx][(size_t) t], 0, hist_stage.data());
                 }
+                if (net_mtp_ready) {
+                    const int v_rows = pending_rows[(size_t) seg_idx];
+                    if (v_rows > 1 && mtp_last_drafts > 0 && v_rows - 1 <= mtp_last_drafts) {
+                        mtp_cum_adapt.observe(mtp_probs.data(), v_rows - 1, keep - 1);
+                    }
+                    mtp.set_cum_th(mtp_cum_adapt.th());
+                    if (!mtp.draft(v_rows, pending_picks[(size_t) seg_idx].data(), pending_pos[(size_t) seg_idx],
+                                   keep - 1, mtp_drafts.data(), e, mtp_probs.data(), &n_mtp_drafts)) {
+                        poisoned = true;
+                        if (!e.empty()) basalt::log::error("basalt stage", "rear-stage MTP draft: %s", e.c_str());
+                        reject("stage MTP draft failed; restart the process");
+                        continue;
+                    }
+                    mtp_last_drafts = n_mtp_drafts;
+                }
             }
             next_pos[(size_t) seg_idx] += keep;
             pending_rows[(size_t) seg_idx] = 0;
             maybe_adapt();
-            std::printf("STAGE_COMMIT %lld\n", (long long) next_pos[(size_t) seg_idx]);
+            std::printf("STAGE_COMMIT %lld", (long long) next_pos[(size_t) seg_idx]);
+            if (n_mtp_drafts > 0) {
+                std::printf(" DRAFT %d", n_mtp_drafts);
+                for (int d = 0; d < n_mtp_drafts; ++d) std::printf(" %d", (int) mtp_drafts[(size_t) d]);
+            }
+            std::printf("\n");
             std::fflush(stdout);
             continue;
         }
@@ -827,10 +932,45 @@ int Engine::network_stage_loop() {
         if (verify) {
             pending_rows[(size_t) seg_idx] = rows;
             pending_pos[(size_t) seg_idx] = pos;
-            for (int t = 0; t < rows; ++t) pending_tokens[(size_t) seg_idx][(size_t) t] = tokens[t];
+            for (int t = 0; t < rows; ++t) {
+                pending_tokens[(size_t) seg_idx][(size_t) t] = tokens[t];
+                if (emits_token) pending_picks[(size_t) seg_idx][(size_t) t] = picks[t];
+            }
+            if (emits_token && net_mtp_ready) {
+                if (mtp_tail_pos == pos - 1 && !mtp_flush_tail(tokens[0], e)) {
+                    poisoned = true;
+                    basalt::log::error("basalt stage", "rear-stage MTP tail flush: %s", e.c_str());
+                    reject("stage MTP tail flush failed; restart the process");
+                    continue;
+                }
+                mtp_tail_pos = -1;
+            }
         } else {
             next_pos[(size_t) seg_idx] += rows;
             if (!prefill) maybe_adapt();
+        }
+        int n_step_drafts = 0;
+        if (emits_token && net_mtp_ready && !verify) {
+            bool mtp_ok = true;
+            if (mtp_tail_pos == pos - 1) mtp_ok = mtp_flush_tail(tokens[0], e);
+            if (prefill) {
+                if (mtp_ok && rows > 1) mtp_ok = mtp.prefill(active_ver.final_R_all(), tokens.data() + 1, rows - 1, pos, e);
+                if (mtp_ok) mtp_ok = mtp_save_tail(active_ver.final_R_all() + (size_t) (rows - 1) * batch_D, pos + rows - 1, e);
+                if (mtp_ok) mtp.note_candidates(tokens.data(), rows);
+            } else {
+                mtp_tail_pos = -1;
+                if (mtp_ok) {
+                    mtp.set_cum_th(mtp_cum_adapt.th());
+                    mtp_ok = mtp.draft(1, picks.data(), pos, 0, mtp_drafts.data(), e, mtp_probs.data(), &n_step_drafts);
+                    mtp_last_drafts = n_step_drafts;
+                }
+            }
+            if (!mtp_ok) {
+                poisoned = true;
+                if (!e.empty()) basalt::log::error("basalt stage", "rear-stage MTP: %s", e.c_str());
+                reject("stage MTP execution failed; restart the process");
+                continue;
+            }
         }
         if (emits_token && !prefill && !keep_sampling) sampling = default_sampling();
         if (!emits_token) {
@@ -851,7 +991,12 @@ int Engine::network_stage_loop() {
         } else if (!emits_token) {
             std::printf("STAGE_HAND %lld %s\n", (long long) pos, data.c_str());
         } else {
-            std::printf("STAGE_TOKEN %lld %d\n", (long long) pos, (int) picks[0]);
+            std::printf("STAGE_TOKEN %lld %d", (long long) pos, (int) picks[0]);
+            if (n_step_drafts > 0) {
+                std::printf(" DRAFT %d", n_step_drafts);
+                for (int d = 0; d < n_step_drafts; ++d) std::printf(" %d", (int) mtp_drafts[(size_t) d]);
+            }
+            std::printf("\n");
         }
         if (activity_on && std::chrono::steady_clock::now() - last_activity >= std::chrono::milliseconds(500))
             report_activity();

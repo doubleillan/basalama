@@ -34,6 +34,7 @@ class Layout:
     tps_limit: float | None = None
     spec_lookup: bool = True
     draft_target: int = 4
+    mtp_module: str | None = None
 
     def segments_by_pc(self):
         return dict(self.pc_segments)
@@ -147,10 +148,22 @@ def layout(app, preset):
         draft_target = max(1, min(15, int(raw_target))) if raw_target not in (None, "") else 4
     except (TypeError, ValueError):
         draft_target = 4
+    raw_mtp = eng_cfg.get("mtp-module")
+    mtp_module = None
+    if arch == "qwen4exp" and isinstance(raw_mtp, str) and raw_mtp.strip() and raw_mtp not in ("none", "auto"):
+        mtp_module = raw_mtp.strip()
+        try:
+            from . import modules as _mods
+            for row in _mods.library(app.catalog).get("mtp", []):
+                if row.get("id") == mtp_module and row.get("path"):
+                    mtp_module = Path(str(row["path"])).name
+                    break
+        except Exception:
+            pass
     return Layout(mid, arch, layers, cut, context, remote_pcs[0], think, flash, engram_id, rank_id, kv_cache,
                   steps=tuple(steps), pc_segments=pc_segments, is_pipeline=not classic_two,
                   remote_ranks=tuple(remote_ranks_map.items()), expert_prediction=exp_pred, tps_limit=rate,
-                  spec_lookup=spec_lookup, draft_target=draft_target)
+                  spec_lookup=spec_lookup, draft_target=draft_target, mtp_module=mtp_module)
 
 
 def resolve(app, route):
@@ -212,7 +225,8 @@ def runtime(app, plan):
         from .manager_native_split import ManagerNativeSplit
         return ManagerNativeSplit(split.session, replace(
             s, model=plan.model, cut=plan.cut, context=plan.context, kv_cache=plan.kv_cache,
-            expert_prediction=plan.expert_prediction, rear_rank=remote_rank_map.get(plan.peer)))
+            expert_prediction=plan.expert_prediction, rear_rank=remote_rank_map.get(plan.peer),
+            rear_mtp=plan.mtp_module))
     node = next((n for n in app.cluster.list_nodes() if n.get("id") == plan.peer), None)
     if not node:
         raise PresetError("저장된 후단 PC의 등록이 없습니다. Manager에서 PC 등록을 확인하세요.")
@@ -242,18 +256,20 @@ def runtime(app, plan):
         from .manager_native_split import ManagerNativeSplit
         return ManagerNativeSplit(split.session, replace(
             s, host=chosen_host, model=plan.model, cut=plan.cut, context=plan.context, kv_cache=plan.kv_cache,
-            expert_prediction=plan.expert_prediction, rear_rank=remote_rank_map.get(plan.peer)))
+            expert_prediction=plan.expert_prediction, rear_rank=remote_rank_map.get(plan.peer),
+            rear_mtp=plan.mtp_module))
     if host != s.host:
         raise PresetError("등록된 후단 PC와 추론 주소가 다르거나 상태 조회 포트를 지정했습니다.")
     if s.kv_cache != plan.kv_cache:
         raise PresetError(f"프리셋 KV 형식({plan.kv_cache.upper()})이 앞단 추론 설정({s.kv_cache.upper()})과 다릅니다.")
     if (s.model, s.cut, s.context) != (plan.model, plan.cut, plan.context):
         raise PresetError(f"추론 설정과 프리셋이 다릅니다. 원본 모델, 분할 {plan.cut}, 컨텍스트 {plan.context}를 확인하세요.")
-    if plan.peer in remote_rank_map:
+    if plan.peer in remote_rank_map or plan.mtp_module:
         if not s.allow_prepare:
-            raise PresetError("후단 전문가 순위를 적용하려면 원격 모델 준비를 허용해야 합니다.")
+            raise PresetError("후단 전문가 순위나 MTP 모듈을 적용하려면 원격 모델 준비를 허용해야 합니다.")
         from .manager_native_split import ManagerNativeSplit
-        return ManagerNativeSplit(split.session, replace(s, rear_rank=remote_rank_map[plan.peer]))
+        return ManagerNativeSplit(split.session, replace(
+            s, rear_rank=remote_rank_map.get(plan.peer), rear_mtp=plan.mtp_module))
     return split
 
 

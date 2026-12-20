@@ -166,6 +166,7 @@ class ManagedWorker:
             s.model, s.cut, s.context, s.kv_cache, s.segments,
             bool(getattr(s, "expert_prediction", False)),
             str(getattr(s, "expert_profile", "") or ""),
+            str(getattr(s, "mtp_path", "") or ""),
         )
 
     def _adapter_owned(self, adapter):
@@ -190,7 +191,7 @@ class ManagedWorker:
                     "model or topology mismatch")
             target = s
         else:
-            allowed_keys = {"op", "model", "cut", "context", "kv_cache", "segments", "expert_prediction", "expert_rank"}
+            allowed_keys = {"op", "model", "cut", "context", "kv_cache", "segments", "expert_prediction", "expert_rank", "mtp_module"}
             require({"op", "model", "context"} <= request.keys() <= allowed_keys,
                     "model or topology mismatch")
             model = request["model"]
@@ -198,7 +199,9 @@ class ManagedWorker:
             kv = request.get("kv_cache", "fp16")
             exp_pred = bool(request.get("expert_prediction") is True)
             req_rank = request.get("expert_rank")
+            req_mtp = request.get("mtp_module")
             rank_path = None
+            mtp_path = None
             raw_segs = request.get("segments")
             segments = None
             if raw_segs is not None:
@@ -238,9 +241,28 @@ class ManagedWorker:
                            if req_rank in (row["id"], row["label"])]
                 require(len(matches) == 1, "missing or ambiguous worker expert rank")
                 rank_path = resolve(catalog, local_model, matches[0])
+            require(req_mtp is None or isinstance(req_mtp, str), "invalid mtp module")
+            if req_mtp not in (None, "", "auto", "none"):
+                from . import modules
+                from .catalog import ModelCatalog
+                from .gguf_meta import read_gguf_header
+
+                catalog = ModelCatalog(self.session.config)
+                catalog.refresh()
+                mtp_rows = modules.library(catalog).get("mtp", [])
+                chosen = None
+                for row in mtp_rows:
+                    p = Path(str(row.get("path") or ""))
+                    if req_mtp in (row.get("id"), row.get("label"), p.name, p.stem):
+                        chosen = p
+                        break
+                if chosen is not None and chosen.is_file():
+                    head = read_gguf_header(str(chosen)) or {}
+                    if head.get("arch") == "qwen4exp-mtp":
+                        mtp_path = chosen
             target = replace(s, model=model, cut=cut, context=context,
                              kv_cache=stage_model.parse_kv_cache(kv), segments=segments,
-                             expert_prediction=exp_pred, expert_profile=rank_path)
+                             expert_prediction=exp_pred, expert_profile=rank_path, mtp_path=mtp_path)
         switched = self._schedule(target)
         if switched == "worker_busy":
             return {"status": "worker_busy"}

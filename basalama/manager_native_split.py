@@ -78,6 +78,8 @@ class NativeSplitSettings:
     segments: tuple[tuple[int, int], ...] | None = None
     expert_prediction: bool = False
     rear_rank: str | None = None
+    rear_mtp: str | None = None
+    mtp_path: Path | None = None
 
     @classmethod
     def from_file(cls, path: Path) -> NativeSplitSettings:
@@ -273,6 +275,8 @@ class ManagerNativeSplit:
             request["expert_prediction"] = True
         if s.rear_rank:
             request["expert_rank"] = s.rear_rank
+        if s.rear_mtp:
+            request["mtp_module"] = s.rear_mtp
         return request
 
     @staticmethod
@@ -334,7 +338,7 @@ class ManagerNativeSplit:
         # refreshing the catalog, fingerprinting the GGUF or reading the PLE.
         row = peer.call({"op": "describe"})
         if prepare_worker and self.settings.allow_prepare and (
-                row == {"error": "model not ready"} or self.settings.rear_rank):
+                row == {"error": "model not ready"} or self.settings.rear_rank or self.settings.rear_mtp):
             # A ready rear may be probed without a local reservation. But never
             # ask it to load a model while this PC cannot run the front stage.
             if cancel:

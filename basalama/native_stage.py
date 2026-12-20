@@ -169,16 +169,20 @@ class NativeStage:
                 self.prefill = 1
                 self.verify = False
                 self.batch_prefill = 0
+                self.mtp_draft_max = 0
+                self.last_mtp_drafts = []
                 if caps:
                     try:
                         cap_parts = [int(x) for x in caps[5:].split(",")]
-                        require(len(cap_parts) in (2, 3, 4), "invalid native capabilities")
+                        require(len(cap_parts) in (2, 3, 4, 5), "invalid native capabilities")
                         self.sampler = bool(exact_int(cap_parts[0], 0, 1))
                         self.prefill = exact_int(cap_parts[1], 1, MAX_PREFILL)
                         if len(cap_parts) >= 3:
                             self.verify = bool(exact_int(cap_parts[2], 0, 1))
                         if len(cap_parts) >= 4:
                             self.batch_prefill = exact_int(cap_parts[3], 0, 256)
+                        if len(cap_parts) >= 5:
+                            self.mtp_draft_max = exact_int(cap_parts[4], 0, MAX_PREFILL)
                     except ValueError:
                         raise StageError("invalid native capabilities") from None
                 if len(fields) == 6 and fields[1] == "1":
@@ -273,13 +277,25 @@ class NativeStage:
                 pass
             raise StageError("native stage failed: " + str(exc)) from exc
 
+    @staticmethod
+    def _parse_draft_tail(fields, base_len):
+        if len(fields) == base_len:
+            return []
+        require(len(fields) >= base_len + 2 and fields[base_len] == "DRAFT", "invalid native draft suffix")
+        n = exact_int(int(fields[base_len + 1]), 0, MAX_PREFILL)
+        require(len(fields) == base_len + 2 + n, "invalid native draft suffix length")
+        return [exact_int(int(fields[base_len + 2 + i]), 0, MAX_TOKEN) for i in range(n)]
+
     def step(self, pos, token, hidden="-"):
         kind = "STAGE_HAND" if self.stage == 1 else "STAGE_TOKEN"
         try:
             fields = self._call(f"STEP {pos} {token} {hidden}", kind).split()
-            require(len(fields) == 3 and int(fields[1]) == pos, "native position mismatch")
             if self.stage == 1:
+                require(len(fields) == 3 and int(fields[1]) == pos, "native position mismatch")
+                self.last_mtp_drafts = []
                 return valid_hidden(fields[2], self.shape["width"])
+            require(len(fields) >= 3 and int(fields[1]) == pos, "native position mismatch")
+            self.last_mtp_drafts = self._parse_draft_tail(fields, 3)
             return exact_int(int(fields[2]), 0, MAX_TOKEN)
         except (ValueError, StageError):
             self.broken = True
@@ -292,9 +308,12 @@ class NativeStage:
                else f"STEP_SEG {seg_idx} {pos} {token} {hidden}")
         try:
             fields = self._call(cmd, kind).split()
-            require(len(fields) == 3 and int(fields[1]) == pos, "native position mismatch")
             if not emits_token:
+                require(len(fields) == 3 and int(fields[1]) == pos, "native position mismatch")
+                self.last_mtp_drafts = []
                 return valid_hidden(fields[2], self.shape["width"])
+            require(len(fields) >= 3 and int(fields[1]) == pos, "native position mismatch")
+            self.last_mtp_drafts = self._parse_draft_tail(fields, 3)
             return exact_int(int(fields[2]), 0, MAX_TOKEN)
         except (ValueError, StageError):
             self.broken = True
@@ -355,7 +374,8 @@ class NativeStage:
         require(self.verify, "native stage does not support speculative commit")
         exact_int(keep, 1, MAX_PREFILL)
         fields = self._call(f"COMMIT {seg_idx} {keep}", "STAGE_COMMIT").split()
-        require(len(fields) == 2, "invalid native commit reply")
+        require(len(fields) >= 2, "invalid native commit reply")
+        self.last_mtp_drafts = self._parse_draft_tail(fields, 2)
         return exact_int(int(fields[1]), 0, self.shape["context"])
 
     def reset(self):
@@ -482,6 +502,9 @@ class StageWorker:
         bp = getattr(native, "batch_prefill", 0)
         if type(bp) is int and 32 <= bp <= 256:
             self.identity["batch_prefill"] = bp
+        mtp_max = getattr(native, "mtp_draft_max", 0)
+        if type(mtp_max) is int and 1 <= mtp_max <= MAX_PREFILL and self.segments[-1][1] == layers:
+            self.identity["mtp_draft_max"] = mtp_max
         if lease_seconds is None:
             # Leave room for a peer doing its own bounded pipe write/read and
             # retrying the transport between two rear-stage operations.
@@ -666,7 +689,11 @@ class StageWorker:
                     require(not self.poisoned, "worker stage poisoned, reset required")
                     require(pos == self.pos, "wrong token position")
                     try:
-                        response = {"token": exact_int(self.native.step(pos, token, hidden), 0, MAX_TOKEN)}
+                        tok_out = exact_int(self.native.step(pos, token, hidden), 0, MAX_TOKEN)
+                        response = {"token": tok_out}
+                        dr = getattr(self.native, "last_mtp_drafts", None)
+                        if isinstance(dr, (list, tuple)) and dr:
+                            response["drafts"] = list(dr)
                     except (StageError, ValueError):
                         self.poisoned = True
                         response = {"error": "native step failed; reset or restart required", "consumed": True}
@@ -681,6 +708,9 @@ class StageWorker:
                         out = self.native.step_segment(seg, pos, token, hidden, emits_token=emits_token)
                         if emits_token:
                             response = {"token": exact_int(out, 0, MAX_TOKEN)}
+                            dr = getattr(self.native, "last_mtp_drafts", None)
+                            if dr:
+                                response["drafts"] = list(dr)
                         else:
                             response = {"hidden": valid_hidden(out, self.identity["width"])}
                     except (StageError, ValueError):
@@ -761,6 +791,9 @@ class StageWorker:
                         if seg == 0:
                             self.pos = self.seg_pos[0]
                         response = {"pos": new_pos}
+                        dr = getattr(self.native, "last_mtp_drafts", None)
+                        if isinstance(dr, (list, tuple)) and dr:
+                            response["drafts"] = list(dr)
                 elif op in ("reset", "release"):
                     if not self._reset_native():
                         response = {"error": "worker reset failed; worker restart required", "consumed": True}
@@ -965,7 +998,7 @@ class Peer:
 
 def _peer_shape(row, expected, width):
     require(type(row) is dict and set(expected) | {"width"} <= row.keys()
-            and row.keys() <= set(expected) | {"width", "sampler", "prefill", "verify", "batch_prefill"}
+            and row.keys() <= set(expected) | {"width", "sampler", "prefill", "verify", "batch_prefill", "mtp_draft_max"}
             and all(type(row[k]) is type(v) and row[k] == v for k, v in expected.items()),
             "model or topology mismatch")
     peer_width = row["width"]
@@ -977,6 +1010,8 @@ def _peer_shape(row, expected, width):
         exact_int(row["prefill"], 2, MAX_PREFILL)
     if "batch_prefill" in row:
         exact_int(row["batch_prefill"], 32, 256)
+    if "mtp_draft_max" in row:
+        exact_int(row["mtp_draft_max"], 1, MAX_PREFILL)
 
 
 def validate_peer_description(row, *, model, layers, cut, context, width=None):
@@ -1006,6 +1041,8 @@ class PipelinePeer:
         self.prefill = expected.get("prefill", 1)
         self.verify = expected.get("verify", False)
         self.batch_prefill = expected.get("batch_prefill", 0)
+        self.mtp_draft_max = expected.get("mtp_draft_max", 0)
+        self.last_mtp_drafts = []
         self.session = secrets.token_hex(16)
         self.sequence = 0
         self.pending = None
@@ -1044,9 +1081,13 @@ class PipelinePeer:
         require(not self.closed, "session closed")
         value = self._op("step_seg", seg=seg_idx, pos=pos, token=token, hidden=hidden)
         if emits_token:
-            require(value.keys() == {"token"}, "invalid worker step reply")
+            require("token" in value and value.keys() <= {"token", "drafts"}, "invalid worker step reply")
+            raw_dr = value.get("drafts")
+            self.last_mtp_drafts = ([exact_int(t, 0, MAX_TOKEN) for t in raw_dr]
+                                    if isinstance(raw_dr, list) else [])
             return exact_int(value["token"], 0, MAX_TOKEN)
         require(value.keys() == {"hidden"}, "invalid worker step reply")
+        self.last_mtp_drafts = []
         return valid_hidden(value["hidden"], self.width)
 
     def configure_sampler(self, pos, settings):
@@ -1079,7 +1120,10 @@ class PipelinePeer:
     def commit_segment(self, seg_idx, keep):
         require(self.verify, "worker does not support speculative commit")
         value = self._op("commit", seg=seg_idx, keep=keep)
-        require(value.keys() == {"pos"}, "invalid worker commit reply")
+        require("pos" in value and value.keys() <= {"pos", "drafts"}, "invalid worker commit reply")
+        raw_dr = value.get("drafts")
+        self.last_mtp_drafts = ([exact_int(t, 0, MAX_TOKEN) for t in raw_dr]
+                                if isinstance(raw_dr, list) else [])
         return exact_int(value["pos"], 0, self.context)
 
     def reset(self, release=False):
@@ -1159,7 +1203,9 @@ def _generate(coordinator, prompt, count, stop, check_cancel, sampling, *,
     if sampling is not None:
         coordinator.configure_sampler(sampling)
     predicted = coordinator.step(prompt[-1])
-    use_spec = bool(spec_lookup and getattr(coordinator, "verify_capable", False) and coordinator.prefill_limit >= 2)
+    mtp_cap = getattr(coordinator, "mtp_draft_max", 0)
+    use_spec = bool((spec_lookup or mtp_cap >= 1) and getattr(coordinator, "verify_capable", False)
+                    and coordinator.prefill_limit >= 2)
     if not use_spec:
         for index in range(count):
             yield predicted
@@ -1190,8 +1236,16 @@ def _generate(coordinator, prompt, count, stop, check_cancel, sampling, *,
             check_cancel()
         rem_ctx = coordinator.context - coordinator.pos
         rem_out = count - emitted
-        k = min(cur_target, rem_ctx - 1, rem_out - 1)
-        drafts = _lookup_draft(history, k) if k >= 1 else []
+        k_max = min(max_cap, rem_ctx - 1, rem_out - 1)
+        raw_mtp_dr = getattr(coordinator, "last_mtp_drafts", None)
+        mtp_dr = list(raw_mtp_dr) if isinstance(raw_mtp_dr, (list, tuple)) else []
+        if mtp_dr and k_max >= 1:
+            drafts = mtp_dr[:k_max]
+        elif spec_lookup:
+            k = min(cur_target, rem_ctx - 1, rem_out - 1)
+            drafts = _lookup_draft(history, k) if k >= 1 else []
+        else:
+            drafts = []
         if not drafts:
             predicted = coordinator.step(predicted)
             history.append(predicted)
@@ -1296,6 +1350,8 @@ class PipelineCoordinator:
         self.verify_capable = all(getattr(ep, "verify", False) is True for ep in self._unique_endpoints)
         bp_caps = [getattr(ep, "batch_prefill", 0) for ep in self._unique_endpoints]
         self.batch_prefill_limit = min(c if type(c) is int else 0 for c in bp_caps) if bp_caps else 0
+        self.mtp_draft_max = getattr(self.steps[-1][0], "mtp_draft_max", 0)
+        self.last_mtp_drafts = []
 
     def configure_sampler(self, settings):
         self.steps[-1][0].configure_sampler(self.pos, settings)
@@ -1336,6 +1392,8 @@ class PipelineCoordinator:
         try:
             for ep, seg_idx, _, _ in self.steps:
                 ep.commit_segment(seg_idx, keep)
+            raw_dr = getattr(self.steps[-1][0], "last_mtp_drafts", None)
+            self.last_mtp_drafts = list(raw_dr) if isinstance(raw_dr, (list, tuple)) else []
         except BaseException:
             self.poisoned = True
             raise
@@ -1364,6 +1422,8 @@ class PipelineCoordinator:
                 out = ep.step_segment(seg_idx, self.pos, token, hidden, emits_token=emits_token)
                 if emits_token:
                     result = exact_int(out, 0, MAX_TOKEN)
+                    raw_dr = getattr(ep, "last_mtp_drafts", None)
+                    self.last_mtp_drafts = list(raw_dr) if isinstance(raw_dr, (list, tuple)) else []
                 else:
                     hidden = valid_hidden(out, self.width)
         except BaseException:
@@ -1416,6 +1476,8 @@ class Coordinator:
         peer_bp = expected.get("batch_prefill", 0)
         self.batch_prefill_limit = min(local_bp if type(local_bp) is int else 0,
                                        peer_bp if type(peer_bp) is int else 0)
+        self.mtp_draft_max = expected.get("mtp_draft_max", 0)
+        self.last_mtp_drafts = []
         self.session = secrets.token_hex(16)
         self.sequence = 0
         self.pos = 0
@@ -1506,7 +1568,10 @@ class Coordinator:
         try:
             self.native.commit_segment(0, keep)
             reply = self._op("commit", seg=0, keep=keep)
-            require(reply.keys() == {"pos"}, "invalid worker commit reply")
+            require("pos" in reply and reply.keys() <= {"pos", "drafts"}, "invalid worker commit reply")
+            raw_dr = reply.get("drafts")
+            self.last_mtp_drafts = ([exact_int(t, 0, MAX_TOKEN) for t in raw_dr]
+                                    if isinstance(raw_dr, list) else [])
         except BaseException:
             self.poisoned = True
             raise
@@ -1519,7 +1584,10 @@ class Coordinator:
         try:
             hidden = valid_hidden(self.native.step(self.pos, token), self.native.shape["width"])
             value = self._op("step", pos=self.pos, token=token, hidden=hidden)
-            require(value.keys() == {"token"}, "invalid worker step reply")
+            require("token" in value and value.keys() <= {"token", "drafts"}, "invalid worker step reply")
+            raw_dr = value.get("drafts")
+            self.last_mtp_drafts = ([exact_int(t, 0, MAX_TOKEN) for t in raw_dr]
+                                    if isinstance(raw_dr, list) else [])
             result = exact_int(value.get("token"), 0, MAX_TOKEN)
         except BaseException:
             # Cancellation may leave one side ahead or a reply in flight.

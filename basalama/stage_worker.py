@@ -38,7 +38,13 @@ def prepare(config, settings, catalog):
                     raise ValueError("첫 구간 작업기에 사용할 호환 Engram 모듈이 없습니다.")
                 ref = open_model_reference({**applied, "stage_segments": segments}, engram, cache)
             else:
-                ref = open_model_reference({**model, "stage_segments": segments}, None, cache,
+                mtp_path = getattr(settings, "mtp_path", None)
+                owns_head = segments[-1][1] == layers
+                ref_model = {**model, "stage_segments": segments}
+                if owns_head and mtp_path:
+                    ref_model["mtp_path"] = str(mtp_path)
+                    ref_model["draft_kind"] = "mtp"
+                ref = open_model_reference(ref_model, None, cache,
                                            rear_stage_cut=segments[0][0])
             ref_obj = resources.enter_context(ref)
             manifest = ref_obj.manifest_path
@@ -56,6 +62,9 @@ def prepare(config, settings, catalog):
             manifest = resources.enter_context(stage_model.deepseek_manifest(model, cache, True, spec=spec))
         else:
             ref_model = model if spec else {**model, "stage_segments": [(settings.cut, layers)]}
+            mtp_path = getattr(settings, "mtp_path", None)
+            if not spec and model["arch"] == "qwen4exp" and mtp_path:
+                ref_model = {**ref_model, "mtp_path": str(mtp_path), "draft_kind": "mtp"}
             ref = open_model_reference(ref_model, None, cache, rear_stage_cut=None if spec else settings.cut)
             ref_obj = resources.enter_context(ref)
             manifest = ref_obj.manifest_path

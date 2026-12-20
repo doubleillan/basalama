@@ -242,8 +242,8 @@ def open_qwen4exp_reference(
     base = Path(model_path).resolve(strict=True)
     if draft_kind not in ("dflash", "mtp"):
         raise ValueError(f"Unsupported Qwen4Exp draft kind: {draft_kind}")
-    if rear_stage_cut is not None and draft_path:
-        raise ValueError("Qwen4Exp split rear-stage references do not support DFlash2 or MTP.")
+    if rear_stage_cut is not None and draft_path and draft_kind != "mtp":
+        raise ValueError("Qwen4Exp split rear-stage references do not support DFlash2.")
     work_dir = Path(cache_dir).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
 
