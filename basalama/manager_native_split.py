@@ -313,8 +313,9 @@ class ManagerNativeSplit:
         request = self._prepare_request()
         deadline = time.monotonic() + 905
         first = already_kicked
-        prev_timeout = getattr(peer, "timeout", 5)
-        if prev_timeout < 30:
+        prev_timeout = getattr(peer, "timeout", None)
+        changed_timeout = isinstance(prev_timeout, (int, float)) and prev_timeout < 30
+        if changed_timeout:
             peer.timeout = 30
         try:
             while True:
@@ -337,7 +338,8 @@ class ManagerNativeSplit:
                 if row != {"error": "model not ready"} and (wait_while is None or not wait_while(row)):
                     return row
         finally:
-            peer.timeout = prev_timeout
+            if changed_timeout:
+                peer.timeout = prev_timeout
 
     def _preflight(self, resources, *, prepare_worker=False, before_prepare=None, cancel=None, wait_for_prepare=True):
         if self.settings.model is None:

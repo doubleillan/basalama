@@ -1328,6 +1328,10 @@ def _generate(coordinator, prompt, count, stop, check_cancel, sampling, *,
         mtp_dr = list(raw_mtp_dr) if isinstance(raw_mtp_dr, (list, tuple)) else []
         if mtp_dr and k_max >= 1:
             drafts = mtp_dr[:k_max]
+            if spec_lookup and len(drafts) < k_max:
+                ext = _lookup_draft(history + drafts, k_max - len(drafts))
+                if ext:
+                    drafts = drafts + ext
         elif spec_lookup:
             k = min(cur_target, rem_ctx - 1, rem_out - 1)
             drafts = _lookup_draft(history, k) if k >= 1 else []
