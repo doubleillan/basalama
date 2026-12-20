@@ -128,11 +128,11 @@ def _write_gguf(out_path: Path, src_f, gguf_sec_off: int, kv: dict, tensor_items
 
 def split_pack(src_path: Path, out_base: Path, out_dflash: Path | None, out_vision: Path | None):
     mf = ModelFile(str(src_path))
-    meta = mf.meta
+    meta = json.loads(mf.read("meta").decode("utf-8"))
     if meta.get("arch") != "museglimmer":
         raise ValueError(f"{src_path} is not a museglimmer .basalt pack (arch={meta.get('arch')!r})")
-    gguf_sec = mf.sections["gguf"]
-    gguf_off = gguf_sec[0]
+    gguf_sec = mf.section("gguf")
+    gguf_off = int(gguf_sec.offset) if hasattr(gguf_sec, "offset") else int(gguf_sec[0])
     kv_all = dict(meta.get("gguf_kv") or {})
     tensors_all = meta.get("tensors") or {}
 
@@ -153,10 +153,7 @@ def split_pack(src_path: Path, out_base: Path, out_dflash: Path | None, out_visi
     for sec_name in ("tokenizer/tokenizer.json", "tokenizer/vocab.json", "tokenizer/merges.txt",
                      "tokenizer/token_type.json", "tokenizer/chat_template.jinja"):
         if sec_name in mf.sections:
-            off, sz = mf.sections[sec_name]
-            with src_path.open("rb") as tf:
-                tf.seek(off)
-                raw_txt = tf.read(sz).decode("utf-8")
+            raw_txt = mf.read(sec_name).decode("utf-8")
             base_kv["basalt." + sec_name.replace("/", ".")] = raw_txt
 
     with src_path.open("rb") as src_f:

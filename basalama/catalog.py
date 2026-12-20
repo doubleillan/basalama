@@ -258,6 +258,10 @@ class ModelCatalog:
                 continue
 
             if len(candidates) > 1:
+                gguf_only = [c for c in candidates if c.get("format") != "basalt-pack"]
+                if len(gguf_only) == 1 and all(c["arch"] == gguf_only[0]["arch"] for c in candidates):
+                    self.models[folder.name] = gguf_only[0]
+                    continue
                 # Physical DeepSeek shards may overlap while the execution cut
                 # stays disjoint. Keep candidates, not a guessed partition.
                 if all(c["arch"] == "deepseek41" for c in candidates):

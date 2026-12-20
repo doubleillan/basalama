@@ -150,12 +150,18 @@ def view(app, route):
             "default_mmproj_device": solo_mods.get("default_mmproj_device", "cuda"),
             "mmproj_load_modes": solo_mods.get("mmproj_load_modes", ["sequential", "resident"]),
             "default_mmproj_load_mode": solo_mods.get("default_mmproj_load_mode", "sequential"),
-            "mtp_target": {"pc_name": last_pc, "layer_label": f"{last_row['start']}–{last_row['end'] - 1}층",
-                           "disabled": not mtp_enabled, "offline": mtp_offline},
-            "mmproj_target": {"pc_name": first_pc, "layer_label": f"{first_row['start']}–{first_row['end'] - 1}층",
-                              "disabled": True, "offline": mmproj_offline},
         }
-        unified_modules = True
+        if mtp_enabled:
+            public["mtp_target"] = {
+                "pc_name": last_pc, "layer_label": f"{last_row['start']}–{last_row['end'] - 1}층",
+                "disabled": False, "offline": mtp_offline,
+            }
+        if mmproj_rows and not model.get("vision_embedded"):
+            public["mmproj_target"] = {
+                "pc_name": first_pc, "layer_label": f"{first_row['start']}–{first_row['end'] - 1}층",
+                "disabled": True, "offline": mmproj_offline,
+            }
+        unified_modules = False
     else:
         public = {
             "mtp": [{"id": "none", "label": "분산 미지원"}],

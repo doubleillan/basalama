@@ -2896,7 +2896,7 @@ function moduleValue(row,key){
  return {[key]:previous?.[field]===ident?previous:{[field]:ident}};
 }
 function rowModule(field,owner,kind,value,eligible,revision,modelSelect){
- if(!eligible&&value===undefined)return;
+ if(!eligible)return;
  const key=kind==='mtp'?'draft_model':'projector', select=el('select');
  select.className='layout-'+key;select.dataset.saved=JSON.stringify(value??null);
  const caption=kind==='mtp'?'MTP / draft':'mmproj (이미지 모듈)';
