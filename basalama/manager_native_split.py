@@ -313,25 +313,31 @@ class ManagerNativeSplit:
         request = self._prepare_request()
         deadline = time.monotonic() + 905
         first = already_kicked
-        while True:
-            if cancel:
-                cancel()
-            if first:
-                first = False
-                status = "loading"
-            else:
-                status = self._check_prepare_reply(peer.call(request))
-            if time.monotonic() >= deadline:
-                raise StageError("후단 모델 준비 시간 초과")
-            if status == "loading":
-                time.sleep(0.5)
-            row = peer.call({"op": "describe"})
-            if status == "ready":
-                if row == {"error": "model not ready"}:
-                    raise StageError("후단 모델 준비 실패")
-                return row
-            if row != {"error": "model not ready"} and (wait_while is None or not wait_while(row)):
-                return row
+        prev_timeout = getattr(peer, "timeout", 5)
+        if prev_timeout < 30:
+            peer.timeout = 30
+        try:
+            while True:
+                if cancel:
+                    cancel()
+                if first:
+                    first = False
+                    status = "loading"
+                else:
+                    status = self._check_prepare_reply(peer.call(request))
+                if time.monotonic() >= deadline:
+                    raise StageError("후단 모델 준비 시간 초과")
+                if status == "loading":
+                    time.sleep(0.5)
+                row = peer.call({"op": "describe"})
+                if status == "ready":
+                    if row == {"error": "model not ready"}:
+                        raise StageError("후단 모델 준비 실패")
+                    return row
+                if row != {"error": "model not ready"} and (wait_while is None or not wait_while(row)):
+                    return row
+        finally:
+            peer.timeout = prev_timeout
 
     def _preflight(self, resources, *, prepare_worker=False, before_prepare=None, cancel=None, wait_for_prepare=True):
         if self.settings.model is None:

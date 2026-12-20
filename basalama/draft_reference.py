@@ -534,7 +534,7 @@ def _gguf_nextn_mtp_experts(plan: _GgufNextnMtpPlan):
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     tmp_path = cache_dir / f"mtp-experts-{cache_key}.{os.getpid()}.tmp"
-    workers = max(1, min(8, os.cpu_count() or 4))
+    workers = max(1, min(4, (os.cpu_count() or 4) // 2))
     batch_n = workers * 2
     try:
         with plan.path.open("rb") as source, tmp_path.open("wb") as out_f, ThreadPoolExecutor(max_workers=workers) as pool:
