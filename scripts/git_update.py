@@ -12,12 +12,37 @@ Safety guarantees:
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 REBUILD_TRIGGER_PREFIXES = ("src/", "include/", "cmake/")
 REBUILD_TRIGGER_FILES = {"cmakelists.txt"}
+DEFAULT_BUILD_MODELS = "qwen4exp+qwen35+gemma4+deepseek41+museglimmer"
+DEFAULT_BUILD_DIR = r"build\multi-release"
+DEFAULT_BUILD_TARGET = "basalt"
+
+
+def run_build(repo: Path, models: str = DEFAULT_BUILD_MODELS) -> int:
+    build_cmd = repo / "scripts" / "build_windows.cmd"
+    if not build_cmd.is_file():
+        print("[WARN] scripts\\build_windows.cmd not found; skipping automatic rebuild.")
+        return 0
+    print(f"[BUILD] Running {build_cmd.name} --models {models} --build-dir {DEFAULT_BUILD_DIR} --target {DEFAULT_BUILD_TARGET}")
+    res = subprocess.run(
+        [
+            "cmd", "/c", str(build_cmd),
+            "--models", models,
+            "--build-dir", DEFAULT_BUILD_DIR,
+            "--target", DEFAULT_BUILD_TARGET,
+        ],
+        cwd=str(repo),
+        check=False,
+    )
+    if res.returncode != 0:
+        print(f"[ERROR] Automatic rebuild failed with exit code {res.returncode}.", file=sys.stderr)
+    return res.returncode
 
 
 def run_git(repo: Path, args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -44,6 +69,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Safe fast-forward Git updater for basalama")
     parser.add_argument("--remote", default="origin", help="Remote name (default: origin)")
     parser.add_argument("--preview", "--dry-run", dest="preview", action="store_true", help="Preview update without modifying working tree")
+    parser.add_argument("--no-build", action="store_true", help="Skip automatic rebuild even if C++/CUDA/CMake sources changed")
+    parser.add_argument("--build", action="store_true", help="Run engine rebuild even if already up to date")
+    parser.add_argument("--models", default=DEFAULT_BUILD_MODELS, help=f"Models to build on rebuild (default: {DEFAULT_BUILD_MODELS})")
     parser.add_argument("--repo", default=None, help="Repository root (default: parent of scripts/)")
     args = parser.parse_args(argv)
 
@@ -121,6 +149,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if ahead == 0 and behind == 0:
         print("[OK] Already up to date. Source unchanged; executable rebuild NOT required.")
+        if args.build and not args.no_build:
+            return run_build(repo, args.models)
         return 0
 
     if ahead > 0 and behind == 0:
@@ -153,9 +183,17 @@ def main(argv: list[str] | None = None) -> int:
     new_sha = run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
     print(f"[OK] Fast-forward updated: {old_sha[:12]} -> {new_sha[:12]} ({len(changed_files)} file(s) changed)")
     if needs_rebuild(changed_files):
-        print("[ACTION] Engine C++/CUDA/CMake sources changed -> Executable REBUILD REQUIRED (run scripts\\build_windows.cmd).")
+        print("[ACTION] Engine C++/CUDA/CMake sources changed -> Executable REBUILD REQUIRED.")
+        if args.no_build or os.environ.get("BASALAMA_NO_AUTO_BUILD") == "1":
+            print("[INFO] Automatic rebuild skipped (--no-build). Run scripts\\build_windows.cmd manually.")
+            return 0
+        if not (repo / "scripts" / "build_windows.cmd").is_file():
+            return 0
+        return run_build(repo, args.models)
     else:
         print("[INFO] Only Python/docs/scripts changed -> Executable rebuild NOT required.")
+        if args.build and not args.no_build:
+            return run_build(repo, args.models)
     return 0
 
 
