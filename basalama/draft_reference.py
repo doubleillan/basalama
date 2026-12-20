@@ -1,12 +1,15 @@
 """Translate compatible Qwen4Exp draft GGUFs to native sections, never the base weights."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 from functools import lru_cache
+import tempfile
 
 import numpy as np
 
@@ -102,13 +105,218 @@ def _file_fingerprint(path: Path) -> tuple:
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
-def plan_qfn_mtp(path: Path, target: dict) -> _QfnMtpPlan:
+@dataclass(frozen=True)
+class _GgufMtpDenseOp:
+    name: str
+    kind: str
+    rows: int
+    cols: int
+    offset: int
+    nbytes: int
+    op: str  # "direct", "split_eh_0", "split_eh_1", "concat_qk", "slice_rows"
+    sources: tuple[tuple[int, int, int, int, int], ...]  # (off, nbytes, type_id, rows, cols)
+    row_start: int = 0
+    row_count: int = 0
+
+
+@dataclass(frozen=True)
+class _GgufNextnMtpPlan:
+    path: Path
+    fingerprint: tuple
+    h: int
+    ff: int
+    ne: int
+    dense: tuple[_GgufMtpDenseOp, ...]
+    gate_exps: tuple[int, int, int]  # (off, nbytes, type_id)
+    up_exps: tuple[int, int, int]
+    down_exps: tuple[int, int, int]
+
+    @property
+    def dense_index(self) -> bytes:
+        return "".join(f"{t.name} {t.kind} {t.rows} {t.cols} {t.offset} {t.nbytes}\n"
+                       for t in self.dense).encode("ascii")
+
+
+def _dequant_q8_0(raw: bytes) -> np.ndarray:
+    arr = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 34)
+    d = arr[:, :2].copy().view("<f2").astype(np.float32)
+    q = arr[:, 2:].view(np.int8).astype(np.float32)
+    return (q * d).reshape(-1)
+
+
+def _to_f32(raw: bytes, type_id: int) -> np.ndarray:
+    import model_sections as S
+    if type_id == 0:
+        return np.frombuffer(raw, dtype="<f4").copy()
+    if type_id == 1:
+        return np.frombuffer(raw, dtype="<f2").astype(np.float32)
+    if type_id == 30:
+        return S._bf16_to_f32(np.frombuffer(raw, dtype="<u2"))
+    if type_id == 8:
+        return _dequant_q8_0(raw)
+    raise ValueError(f"Unsupported GGUF MTP tensor type_id: {type_id}")
+
+
+def _f32_to_bf16(x: np.ndarray) -> bytes:
+    u32 = np.asarray(x, dtype="<f4").reshape(-1).view("<u4")
+    rounded = (u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)
+    return rounded.astype("<u2").tobytes()
+
+
+def _plan_gguf_nextn_mtp(path: Path, src, before: tuple, target: dict) -> _GgufNextnMtpPlan:
+    import model_sections as S
+
+    if target.get("general.architecture") != "qwen4exp":
+        raise ValueError("Qwen4Exp MTP requires a qwen4exp target model.")
+    t_blocks = target.get("qwen4exp.block_count")
+    t_nextn = target.get("qwen4exp.nextn_predict_layers", 0)
+    if type(t_blocks) is not int or type(t_nextn) is not int or t_blocks - t_nextn <= 0:
+        raise ValueError("Target model has invalid qwen4exp block_count.")
+    trunk = t_blocks - t_nextn
+    kv = src.metadata
+    s_blocks = kv.get("qwen4exp.block_count")
+    s_nextn = kv.get("qwen4exp.nextn_predict_layers", 0)
+    if type(s_blocks) is not int or type(s_nextn) is not int or s_nextn < 1 or s_blocks - s_nextn != trunk:
+        raise ValueError(f"MTP GGUF trunk layer count does not match target ({trunk}).")
+    for k in (
+        "embedding_length", "expert_count", "expert_feed_forward_length",
+        "attention.head_count", "attention.head_count_kv",
+        "attention.key_length", "attention.value_length",
+        "hyper_connection.count", "hyper_connection.low_rank",
+    ):
+        if kv.get("qwen4exp." + k) != target.get("qwen4exp." + k):
+            raise ValueError(f"MTP GGUF geometry mismatch on qwen4exp.{k}.")
+    t_tok = target.get("tokenizer.ggml.tokens")
+    s_tok = kv.get("tokenizer.ggml.tokens")
+    if isinstance(t_tok, list) and isinstance(s_tok, list) and t_tok != s_tok:
+        raise ValueError("MTP GGUF tokenizer does not match target model.")
+
+    h = int(target["qwen4exp.embedding_length"])
+    ne = int(target["qwen4exp.expert_count"])
+    ff = int(target["qwen4exp.expert_feed_forward_length"])
+    n_hc = int(target["qwen4exp.hyper_connection.count"])
+    hc_rank = int(target["qwen4exp.hyper_connection.low_rank"])
+    pfx = f"blk.{trunk}."
+    by_name = {t.name: t for t in src.tensors}
+
+    def need(suffix: str):
+        t = by_name.get(pfx + suffix)
+        if t is None:
+            raise ValueError(f"MTP GGUF is missing required tensor: {pfx + suffix}")
+        size = t.expected_bytes()
+        off = src.data_start + t.offset
+        if not size or t.offset < 0 or off + size > before[2]:
+            raise ValueError(f"MTP GGUF tensor out of bounds: {t.name}")
+        rows = 1 if len(t.shape) == 1 else int(t.shape[1])
+        cols = int(t.shape[0])
+        return t, (off, size, int(t.type_id), rows, cols)
+
+    ops: list[_GgufMtpDenseOp] = []
+    pos = 0
+
+    def add_op(short: str, kind: str, rows: int, cols: int, op: str, sources: tuple, row_start: int = 0, row_count: int = 0):
+        nonlocal pos
+        if kind == "f32":
+            nbytes = rows * cols * 4
+        elif kind == "q8_0":
+            nbytes = rows * (cols // 32) * 34
+        elif kind == "bf16":
+            nbytes = rows * cols * 2
+        else:
+            raise ValueError(f"Unsupported dense kind: {kind}")
+        pos = (pos + 255) & ~255
+        ops.append(_GgufMtpDenseOp(short, kind, rows, cols, pos, nbytes, op, sources, row_start, row_count))
+        pos += nbytes
+
+    direct_norms = (
+        ("nextn.enorm.weight", "pre_fc_norm_embedding.weight"),
+        ("nextn.hnorm.weight", "pre_fc_norm_hidden.weight"),
+        ("nextn.hc_head_norm.weight", "hyper_connection_mixer.hc_norm.weight"),
+        ("hc_attn_norm.weight", "attn_hyper_connection.hc_norm.weight"),
+        ("hc_ffn_norm.weight", "mlp_hyper_connection.hc_norm.weight"),
+        ("attn_q_norm.weight", "self_attn.q_norm.weight"),
+        ("attn_k_norm.weight", "self_attn.k_norm.weight"),
+        ("indexer.q_norm.weight", "self_attn.indexer.q_layernorm.weight"),
+        ("indexer.k_norm.weight", "self_attn.indexer.k_layernorm.weight"),
+    )
+    direct_mats = (
+        ("attn_q.weight", "self_attn.q_proj.weight", "q8_0"),
+        ("attn_k.weight", "self_attn.k_proj.weight", "q8_0"),
+        ("attn_v.weight", "self_attn.v_proj.weight", "q8_0"),
+        ("attn_output.weight", "self_attn.o_proj.weight", "q8_0"),
+        ("ffn_gate_shexp.weight", "mlp.shared_expert.gate_proj.weight", "q8_0"),
+        ("ffn_up_shexp.weight", "mlp.shared_expert.up_proj.weight", "q8_0"),
+        ("ffn_down_shexp.weight", "mlp.shared_expert.down_proj.weight", "q8_0"),
+        ("ffn_gate_inp.weight", "mlp.gate.weight", "bf16"),
+        ("ffn_gate_inp_shexp.weight", "mlp.shared_expert_gate.weight", "bf16"),
+        ("nextn.hc_head_down.weight", "hyper_connection_mixer.input_mix_weight_down.weight", "bf16"),
+        ("nextn.hc_head_up.weight", "hyper_connection_mixer.input_mix_weight_up.weight", "bf16"),
+        ("hc_attn_up.weight", "attn_hyper_connection.input_mix_weight_up.weight", "bf16"),
+        ("hc_ffn_up.weight", "mlp_hyper_connection.input_mix_weight_up.weight", "bf16"),
+    )
+    for src_suf, short in direct_norms:
+        _, info = need(src_suf)
+        add_op(short, "f32", info[3], info[4], "direct", (info,))
+    for src_suf, short, kind in direct_mats:
+        _, info = need(src_suf)
+        add_op(short, kind, info[3], info[4], "direct", (info,))
+
+    # Split nextn.eh_proj.weight [2*h, h] -> fc_embedding [h, h] + fc_hidden [h, h]
+    eh_t, eh_info = need("nextn.eh_proj.weight")
+    if eh_info[3] != h or eh_info[4] != 2 * h:
+        raise ValueError(f"Unexpected nextn.eh_proj.weight shape: {eh_t.shape}")
+    add_op("fc_embedding.weight", "q8_0", h, h, "split_eh_0", (eh_info,))
+    add_op("fc_hidden.weight", "q8_0", h, h, "split_eh_1", (eh_info,))
+
+    # Concat indexer.q_proj + indexer.k_proj -> self_attn.indexer.index_qk_proj.weight
+    _, iq_info = need("indexer.q_proj.weight")
+    _, ik_info = need("indexer.k_proj.weight")
+    if iq_info[4] != h or ik_info[4] != h:
+        raise ValueError("Unexpected indexer q/k proj width.")
+    add_op("self_attn.indexer.index_qk_proj.weight", "q8_0", iq_info[3] + ik_info[3], h, "concat_qk", (iq_info, ik_info))
+
+    # Split fused hc_{attn,ffn}_down_inject or read separate down + inject
+    for hc_src, hc_dst in (("hc_attn", "attn_hyper_connection"), ("hc_ffn", "mlp_hyper_connection")):
+        if (pfx + f"{hc_src}_down_inject.weight") in by_name:
+            _, di_info = need(f"{hc_src}_down_inject.weight")
+            if di_info[3] != hc_rank + n_hc or di_info[4] != n_hc * h:
+                raise ValueError(f"Unexpected {hc_src}_down_inject.weight shape.")
+            add_op(f"{hc_dst}.input_mix_weight_down.weight", "bf16", hc_rank, n_hc * h, "slice_rows", (di_info,), 0, hc_rank)
+            add_op(f"{hc_dst}.block_inject_weight.weight", "bf16", n_hc, n_hc * h, "slice_rows", (di_info,), hc_rank, n_hc)
+        else:
+            _, d_info = need(f"{hc_src}_down.weight")
+            _, i_info = need(f"{hc_src}_inject.weight")
+            add_op(f"{hc_dst}.input_mix_weight_down.weight", "bf16", d_info[3], d_info[4], "direct", (d_info,))
+            add_op(f"{hc_dst}.block_inject_weight.weight", "bf16", i_info[3], i_info[4], "direct", (i_info,))
+
+    def need_exps(suffix: str, exp_shape: tuple[int, int, int]):
+        t = by_name.get(pfx + suffix)
+        if t is None or tuple(t.shape) != exp_shape:
+            raise ValueError(f"MTP GGUF missing or incompatible expert tensor: {pfx + suffix}")
+        size = t.expected_bytes()
+        off = src.data_start + t.offset
+        if not size or t.offset < 0 or off + size > before[2]:
+            raise ValueError(f"MTP GGUF expert tensor out of bounds: {t.name}")
+        return (off, size, int(t.type_id))
+
+    g_exps = need_exps("ffn_gate_exps.weight", (h, ff, ne))
+    u_exps = need_exps("ffn_up_exps.weight", (h, ff, ne))
+    d_exps = need_exps("ffn_down_exps.weight", (ff, h, ne))
+    if _file_fingerprint(path) != before:
+        raise ValueError("MTP source changed while reading its header.")
+    return _GgufNextnMtpPlan(path, before, h, ff, ne, tuple(ops), g_exps, u_exps, d_exps)
+
+
+def plan_qfn_mtp(path: Path, target: dict) -> _QfnMtpPlan | _GgufNextnMtpPlan:
     """Prove layout and target compatibility without reading tensor payloads."""
     import model_sections as S
 
     path = path.resolve(strict=True)
     before = _file_fingerprint(path)
     src = S.GGUFFile(path)
+    kv = src.metadata
+    if kv.get("general.architecture") == "qwen4exp" and int(kv.get("qwen4exp.nextn_predict_layers") or 0) >= 1:
+        return _plan_gguf_nextn_mtp(path, src, before, target)
     target_tokens = target.get("tokenizer.ggml.tokens")
     trunk = target.get("qwen4exp.block_count")
     nextn = target.get("qwen4exp.nextn_predict_layers", 0)
@@ -189,8 +397,68 @@ def _read_draft_range(source, offset: int, size: int) -> bytes:
     return raw
 
 
-def pack_qfn_mtp_dense(plan: _QfnMtpPlan) -> bytes:
+def _pack_gguf_nextn_dense(plan: _GgufNextnMtpPlan) -> bytes:
+    import model_sections as S
+
+    result = bytearray()
+    with plan.path.open("rb") as source:
+        for t in plan.dense:
+            if t.op == "direct":
+                off, size, tid, rows, cols = t.sources[0]
+                raw = _read_draft_range(source, off, size)
+                if t.kind == "f32":
+                    out = raw if tid == 0 else _to_f32(raw, tid).astype("<f4", copy=False).tobytes()
+                elif t.kind == "q8_0":
+                    out = raw if tid == 8 else S.q8_0(_to_f32(raw, tid))
+                elif t.kind == "bf16":
+                    out = raw if tid == 30 else _f32_to_bf16(_to_f32(raw, tid))
+                else:
+                    raise ValueError(f"Unsupported dense kind: {t.kind}")
+            elif t.op in ("split_eh_0", "split_eh_1"):
+                off, size, tid, rows, cols = t.sources[0]
+                raw = _read_draft_range(source, off, size)
+                half_idx = 0 if t.op == "split_eh_0" else 1
+                if tid == 8:
+                    row_bytes = (cols // 32) * 34
+                    half_bytes = row_bytes // 2
+                    mat = np.frombuffer(raw, dtype=np.uint8).reshape(rows, row_bytes)
+                    out = mat[:, half_idx * half_bytes : (half_idx + 1) * half_bytes].tobytes()
+                else:
+                    mat = _to_f32(raw, tid).reshape(rows, cols)
+                    half = cols // 2
+                    out = S.q8_0(mat[:, half_idx * half : (half_idx + 1) * half])
+            elif t.op == "concat_qk":
+                parts = []
+                for off, size, tid, rows, cols in t.sources:
+                    raw = _read_draft_range(source, off, size)
+                    parts.append(raw if tid == 8 else S.q8_0(_to_f32(raw, tid)))
+                out = b"".join(parts)
+            elif t.op == "slice_rows":
+                off, size, tid, rows, cols = t.sources[0]
+                raw = _read_draft_range(source, off, size)
+                if tid == 30:
+                    row_bytes = cols * 2
+                    out = raw[t.row_start * row_bytes : (t.row_start + t.row_count) * row_bytes]
+                elif tid == 8:
+                    row_bytes = (cols // 32) * 34
+                    sl = raw[t.row_start * row_bytes : (t.row_start + t.row_count) * row_bytes]
+                    out = _f32_to_bf16(_dequant_q8_0(sl))
+                else:
+                    mat = _to_f32(raw, tid).reshape(rows, cols)
+                    out = _f32_to_bf16(mat[t.row_start : t.row_start + t.row_count])
+            else:
+                raise ValueError(f"Unknown dense op: {t.op}")
+            if len(out) != t.nbytes or len(result) > t.offset:
+                raise ValueError(f"GGUF MTP native dense layout mismatch: {t.name} ({len(out)} != {t.nbytes})")
+            result.extend(bytes(t.offset - len(result)))
+            result.extend(out)
+    return bytes(result)
+
+
+def pack_qfn_mtp_dense(plan: _QfnMtpPlan | _GgufNextnMtpPlan) -> bytes:
     """Match Basalt CheckpointMtp's six-column index and aligned dense bytes."""
+    if isinstance(plan, _GgufNextnMtpPlan):
+        return _pack_gguf_nextn_dense(plan)
     import model_sections as S
 
     result = bytearray()
@@ -230,15 +498,82 @@ def _qfn_mtp_experts(plan: _QfnMtpPlan):
             yield S.mtp_blob(gate_up, down)
 
 
-def add_qfn_mtp(writer, plan: _QfnMtpPlan, dense: bytes) -> None:
+def _gguf_nextn_mtp_experts(plan: _GgufNextnMtpPlan):
+    """Quantize GGUF Q8_0/BF16 routed experts to Basalt native Q2_0 blobs, cached on disk."""
+    import model_sections as S
+
+    h, ff, ne = plan.h, plan.ff, plan.ne
+    blob_bytes = 3 * (h * ff * 18 // 64)
+    total_bytes = ne * blob_bytes
+    cache_dir = Path(tempfile.gettempdir()) / "basalama-mtp-q2-cache"
+    cache_key = hashlib.sha256(f"{plan.path}:{plan.fingerprint}:{h}:{ff}:{ne}".encode("utf-8")).hexdigest()[:24]
+    cache_path = cache_dir / f"mtp-experts-{cache_key}.bin"
+    if cache_path.is_file() and cache_path.stat().st_size == total_bytes:
+        with cache_path.open("rb") as cf:
+            for _ in range(ne):
+                chunk = cf.read(blob_bytes)
+                if len(chunk) != blob_bytes:
+                    break
+                yield chunk
+            else:
+                return
+
+    g_off, g_total, g_tid = plan.gate_exps
+    u_off, u_total, u_tid = plan.up_exps
+    d_off, d_total, d_tid = plan.down_exps
+    g_step, u_step, d_step = g_total // ne, u_total // ne, d_total // ne
+
+    def _quant_one(item):
+        g_raw, u_raw, d_raw = item
+        g_f = _to_f32(g_raw, g_tid)
+        u_f = _to_f32(u_raw, u_tid)
+        d_f = _to_f32(d_raw, d_tid)
+        gu_q2 = S.q2_0(np.concatenate([g_f, u_f])).reshape(2 * ff, h // 64, 18)
+        dn_q2 = S.q2_0(d_f).reshape(h, ff // 64, 18)
+        return S.mtp_blob(gu_q2, dn_q2)
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = cache_dir / f"mtp-experts-{cache_key}.{os.getpid()}.tmp"
+    workers = max(1, min(8, os.cpu_count() or 4))
+    batch_n = workers * 2
+    try:
+        with plan.path.open("rb") as source, tmp_path.open("wb") as out_f, ThreadPoolExecutor(max_workers=workers) as pool:
+            for start in range(0, ne, batch_n):
+                end = min(ne, start + batch_n)
+                batch = [
+                    (
+                        _read_draft_range(source, g_off + idx * g_step, g_step),
+                        _read_draft_range(source, u_off + idx * u_step, u_step),
+                        _read_draft_range(source, d_off + idx * d_step, d_step),
+                    )
+                    for idx in range(start, end)
+                ]
+                for blob in pool.map(_quant_one, batch):
+                    out_f.write(blob)
+                    yield blob
+        try:
+            tmp_path.replace(cache_path)
+        except OSError:
+            pass
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def add_qfn_mtp(writer, plan: _QfnMtpPlan | _GgufNextnMtpPlan, dense: bytes) -> None:
     if not plan.dense or len(dense) != plan.dense[-1].offset + plan.dense[-1].nbytes:
         raise ValueError("QFN MTP native dense section size mismatch.")
     writer.add_bytes("mtp/dense", dense)
     writer.add_bytes("mtp/dense.index", plan.dense_index)
-    expert_size = writer.add_chunks("mtp/experts", _qfn_mtp_experts(plan))
-    if expert_size != 512 * 3 * (2560 * 640 * 18 // 64):
-        raise ValueError("QFN MTP native expert section size mismatch.")
-    writer.add_bytes("mtp/draft_vocab", plan.vocab)
+    if isinstance(plan, _GgufNextnMtpPlan):
+        expert_size = writer.add_chunks("mtp/experts", _gguf_nextn_mtp_experts(plan))
+        expected_size = plan.ne * 3 * (plan.h * plan.ff * 18 // 64)
+        if expert_size != expected_size:
+            raise ValueError("GGUF MTP native expert section size mismatch.")
+    else:
+        expert_size = writer.add_chunks("mtp/experts", _qfn_mtp_experts(plan))
+        if expert_size != 512 * 3 * (2560 * 640 * 18 // 64):
+            raise ValueError("QFN MTP native expert section size mismatch.")
+        writer.add_bytes("mtp/draft_vocab", plan.vocab)
     if _file_fingerprint(plan.path) != plan.fingerprint:
         raise ValueError("QFN MTP source changed while mounting it.")
 

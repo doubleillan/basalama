@@ -282,8 +282,9 @@ class ManagedWorker:
                         break
                 require(chosen is not None and chosen.is_file(), "requested mtp module not found")
                 head = read_gguf_header(str(chosen)) or {}
-                require(head.get("arch") == "qwen4exp-mtp" and head.get("mtp_expert_format") == "q2_0",
-                        "unsupported mtp module")
+                is_q2 = head.get("arch") == "qwen4exp-mtp" and head.get("mtp_expert_format") == "q2_0"
+                is_gguf_nextn = head.get("arch") == "qwen4exp" and int(head.get("mtp") or 0) >= 1
+                require(is_q2 or is_gguf_nextn, "unsupported mtp module")
                 mtp_path = chosen
             target = replace(s, model=model, cut=cut, context=context,
                              kv_cache=stage_model.parse_kv_cache(kv), segments=segments,

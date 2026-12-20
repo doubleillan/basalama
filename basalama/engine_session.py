@@ -1229,7 +1229,7 @@ class BasalamaEngineSession:
                     # header, not its filename or attachment directory, to choose the engine.
                     applied = apply_modules(self.catalog, model, {**opts, "mtp-module": mtp_sel}, allow_unchecked=False)
                     head = read_gguf_header(applied["mtp_path"]) or {}
-                    if head.get("arch") == "qwen4exp-mtp":
+                    if head.get("arch") == "qwen4exp-mtp" or (head.get("arch") == "qwen4exp" and int(head.get("mtp") or 0) >= 1):
                         eff_spec = "mtp"
                     elif head.get("dflash"):
                         eff_spec = "dflash"

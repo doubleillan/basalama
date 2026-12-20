@@ -122,9 +122,11 @@ def view(app, route):
                         if method_name == "mtp" and plan.arch == "qwen4exp":
                             r_arch = r.get("arch")
                             r_fmt = r.get("mtp_expert_format")
-                            if r_arch and (r_arch != "qwen4exp-mtp" or (r_fmt and r_fmt != "q2_0")):
+                            is_q2 = r_arch == "qwen4exp-mtp" and (not r_fmt or r_fmt == "q2_0")
+                            is_q8 = r_arch == "qwen4exp" and int(r.get("mtp", 1) or 0) >= 1
+                            if r_arch and not (is_q2 or is_q8):
                                 compat = "incompatible"
-                                reason = "Basalt Qwen4Exp MTP는 Q2_0 사이드카(qwen4exp-mtp)만 지원합니다"
+                                reason = "Basalt Qwen4Exp MTP는 qwen4exp-mtp(Q2_0) 또는 qwen4exp(Q8_0) MTP만 지원합니다"
                         out.append({
                             "id": r.get("filename") or r.get("id") or "",
                             "label": r.get("label") or r.get("filename") or "",

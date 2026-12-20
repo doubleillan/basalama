@@ -275,6 +275,8 @@ def library(catalog: ModelCatalog, *, refresh: bool = False) -> dict[str, list[d
                     extra["arch"] = head["arch"]
                 if head.get("mtp_expert_format"):
                     extra["mtp_expert_format"] = head["mtp_expert_format"]
+                if head.get("mtp"):
+                    extra["mtp"] = int(head["mtp"])
             except (OSError, ValueError, struct.error):
                 pass
             add("mtp", p, method, extra=extra or None)
@@ -424,16 +426,16 @@ def _cached_mtp_check(
         if model_arch != "museglimmer":
             return "incompatible", "Muse Glimmer DFlash2 모듈에는 Muse Glimmer 본체가 필요합니다."
         return "compatible", "Muse Glimmer DFlash2 외부 드래프터 GGUF 일치"
-    if head.get("arch") == "qwen4exp-mtp":
+    if head.get("arch") == "qwen4exp-mtp" or (head.get("arch") == "qwen4exp" and int(head.get("mtp") or 0) >= 1):
         if model_arch != "qwen4exp":
-            return "incompatible", "Qwen Flash Next MTP에는 Qwen4Exp 본체가 필요합니다."
+            return "incompatible", "Qwen4Exp MTP에는 Qwen4Exp 본체가 필요합니다."
         from .draft_reference import check_qfn_mtp
 
         try:
             check_qfn_mtp(p, Path(model_path))
         except (OSError, KeyError, ValueError, struct.error, SystemExit) as exc:
-            return "incompatible", f"Qwen Flash Next MTP 파일 확인 실패: {exc}"
-        return "compatible", "Qwen Flash Next MTP 단독 실행용: 48레이어·토크나이저·Q2_0 형식 일치"
+            return "incompatible", f"Qwen4Exp MTP 파일 확인 실패: {exc}"
+        return "compatible", "Qwen4Exp MTP 호환: 레이어·토크나이저·텐서 형식 일치"
     dflash = head.get("dflash") or {}
     d_embd = dflash.get("embedding_length")
     if d_embd and model_embd:

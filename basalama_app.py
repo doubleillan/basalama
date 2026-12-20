@@ -184,7 +184,7 @@ def _rank_assets(controller, *, public=False):
 
 def _module_assets(controller):
     lib = module_library(controller.catalog)
-    fields = ("id", "label", "method", "arch", "mtp_expert_format", "layers", "experts", "format", "ranked", "covered_layers", "bytes")
+    fields = ("id", "label", "method", "arch", "mtp", "mtp_expert_format", "layers", "experts", "format", "ranked", "covered_layers", "bytes")
     out = {}
     for kind in ("mtp", "mmproj", "engram", "rank"):
         items = []
