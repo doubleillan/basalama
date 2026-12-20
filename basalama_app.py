@@ -1051,14 +1051,28 @@ def main(argv: list[str] | None = None) -> int:
     chat.LOCAL_API_BASE = f"http://127.0.0.1:{api_server.server_port}"
     chat.ensure_store()
 
-    gui_server = ThreadingHTTPServer((args.host, args.port), make_unified_handler(chat, controller, native_split))
+    unified_handler = make_unified_handler(chat, controller, native_split)
+    gui_server = ThreadingHTTPServer((args.host, args.port), unified_handler)
     gui_server.daemon_threads = True
+    ts_gui_server = None
+    ts_gui_url = None
+    if args.host in ("127.0.0.1", "localhost"):
+        ts_ip = _local_tailscale_ip()
+        if ts_ip and ts_ip != args.host:
+            try:
+                ts_gui_server = ThreadingHTTPServer((ts_ip, gui_server.server_port), unified_handler)
+                ts_gui_server.daemon_threads = True
+                ts_gui_url = f"http://{ts_ip}:{ts_gui_server.server_port}/"
+            except OSError:
+                ts_gui_server = None
     status_server = _start_status_listener(controller)
 
     threads = [
         threading.Thread(target=api_server.serve_forever, daemon=True),
         threading.Thread(target=gui_server.serve_forever, daemon=True),
     ]
+    if ts_gui_server is not None:
+        threads.append(threading.Thread(target=ts_gui_server.serve_forever, daemon=True))
     if status_server is not None:
         threads.append(threading.Thread(target=status_server.serve_forever, daemon=True))
     for t in threads:
@@ -1067,6 +1081,8 @@ def main(argv: list[str] | None = None) -> int:
     gui_url = f"http://127.0.0.1:{gui_server.server_port}/"
     api_url = f"http://127.0.0.1:{api_server.server_port}/v1"
     print(f"basalama GUI:     {gui_url}", flush=True)
+    if ts_gui_url:
+        print(f"basalama Phone:   {ts_gui_url}", flush=True)
     print(f"basalama Manager: {gui_url}manager/", flush=True)
     print(f"basalama API:     {api_url}", flush=True)
     print(f"Models dir:       {controller.config.models_dir}", flush=True)
@@ -1089,7 +1105,7 @@ def main(argv: list[str] | None = None) -> int:
                     pass
             controller.native_worker = None
         controller.close()
-        for srv in (gui_server, api_server, status_server):
+        for srv in (gui_server, ts_gui_server, api_server, status_server):
             if srv is None:
                 continue
             try:
