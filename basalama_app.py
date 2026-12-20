@@ -434,7 +434,9 @@ def _pc_web_profile(controller: BasalamaController) -> dict[str, Any]:
         "models": models,
         "rank_root": str(controller.config.modules_dir / "rank"),
         "rank_modules": lib.get("rank", []),
-        "mtp_modules": lib.get("mtp", []),
+        "mtp_modules": [r for r in lib.get("mtp", []) if r.get("method") == "mtp"],
+        "dflash_modules": [r for r in lib.get("mtp", []) if r.get("method") == "dflash"],
+        "dspark_modules": [r for r in lib.get("mtp", []) if r.get("method") == "dspark"],
         "mmproj_modules": lib.get("mmproj", []),
         "presets": [{**preset, "base_model": preset["model_id"]} for preset in controller.presets.list_presets() if preset.get("model_id")],
         "active": bool(st.get("loaded")),
@@ -692,15 +694,19 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                             remote_mods = _peer_reports(controller, pc, MODULE_ASSETS_PATH)[0][1]
                             if isinstance(remote_mods, dict):
                                 remote_ranks = remote_mods.get("rank") or []
-                                remote_mtps = remote_mods.get("mtp") or []
+                                all_rmtp = remote_mods.get("mtp") or []
+                                remote_mtps = [r for r in all_rmtp if r.get("method") == "mtp"]
+                                remote_dflashes = [r for r in all_rmtp if r.get("method") == "dflash"]
+                                remote_dsparks = [r for r in all_rmtp if r.get("method") == "dspark"]
                                 remote_mmprojs = remote_mods.get("mmproj") or []
                             else:
                                 remote_ranks = _peer_reports(controller, pc, RANK_ASSETS_PATH)[0][1]
                                 remote_ranks = remote_ranks if isinstance(remote_ranks, list) else []
-                                remote_mtps, remote_mmprojs = [], []
+                                remote_mtps, remote_dflashes, remote_dsparks, remote_mmprojs = [], [], [], []
                             data = {"models": controller.cluster.node_catalog(pc, timeout=4.0),
                                     "rank_modules": remote_ranks,
-                                    "mtp_modules": remote_mtps, "mmproj_modules": remote_mmprojs}
+                                    "mtp_modules": remote_mtps, "dflash_modules": remote_dflashes,
+                                    "dspark_modules": remote_dsparks, "mmproj_modules": remote_mmprojs}
                         else:
                             raise ValueError("등록된 PC를 선택하십시오.")
                         self._send_manager_json(data)

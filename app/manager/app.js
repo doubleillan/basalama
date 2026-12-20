@@ -2895,11 +2895,12 @@ function moduleValue(row,key){
  const field=select.value.startsWith('module:')?'module':'model';
  return {[key]:previous?.[field]===ident?previous:{[field]:ident}};
 }
-function rowModule(field,owner,kind,value,eligible,revision,modelSelect){
- if(!eligible)return;
- const key=kind==='mtp'?'draft_model':'projector', select=el('select');
+function rowModule(field,owner,kind,value,eligible,revision,modelSelect,onExclusive){
+ if(!eligible)return null;
+ const key=kind==='mmproj'?'projector':kind==='mtp'?'draft_model':kind+'_model', select=el('select');
  select.className='layout-'+key;select.dataset.saved=JSON.stringify(value??null);
- const caption=kind==='mtp'?'MTP / draft':'mmproj (이미지 모듈)';
+ const captions={mtp:'MTP 모듈',dflash:'DFlash 모듈',dspark:'DSpark 모듈',mmproj:'mmproj (이미지 모듈)'};
+ const caption=captions[kind]||kind;
  const chosen=typeof value==='string'?value:value?.module?'module:'+value.module:value?.model?'model:'+value.model:'';
  const option=(id,label)=>{const o=el('option','',label);o.value=id;return o};
  let catalog=null;
@@ -2907,7 +2908,9 @@ function rowModule(field,owner,kind,value,eligible,revision,modelSelect){
   const items=[option('','자동'),option('none','사용 안 함')];
   if(eligible){
    const target=profile?.models?.find(m=>m.id===modelSelect.value);
-   for(const entry of profile?.[kind==='mtp'?'mtp_modules':'mmproj_modules']||[]){
+   const listKey=kind==='mmproj'?'mmproj_modules':kind==='mtp'?'mtp_modules':kind==='dflash'?'dflash_modules':'dspark_modules';
+   for(const entry of profile?.[listKey]||[]){
+    if(kind==='mtp' && entry.method && entry.method!=='mtp') continue;
     items.push(option('module:'+entry.id,entry.label||entry.id));
    }
    if(kind==='mtp'&&target?.mtp_layers>0)items.push(option('model:'+target.id,'현재 본체의 내장 MTP'));
@@ -2918,9 +2921,10 @@ function rowModule(field,owner,kind,value,eligible,revision,modelSelect){
   select.replaceChildren(...items);select.value=keep;
  }
  fill(null);field(caption,select);
- select.onchange=()=>{dirty();layoutSummary()};
+ select.onchange=()=>{if(select.value&&select.value!=='none'&&onExclusive)onExclusive(select);dirty();layoutSummary()};
  modelSelect.addEventListener('change',()=>{if(revision===rowRevision)fill(catalog,true)});
  pcModels(owner).then(data=>{if(revision===rowRevision){catalog=data;fill(data)}}).catch(()=>{});
+ return select;
 }
 function saveDraft(){if(!layerLayout||!$('layout-rows').querySelector('.layout-row'))return;try{localStorage.setItem(DRAFT_KEY,JSON.stringify({editingPreset,selectedModel,name:$('preset-name').value,rows:layoutValues(),dirty:profileDirty,list:$('preset-list').value}));}catch{}}
 function readDraft(){try{return JSON.parse(localStorage.getItem(DRAFT_KEY)||'null');}catch{return null;}}
@@ -3079,7 +3083,11 @@ function renderLayerLayout(rows){
   resDrawer.append(resources);box.append(resDrawer);
   function resourceField(label,input,cls=''){const wrap=el('label',cls?'res-field '+cls:'res-field');wrap.append(el('span','res-field-label',label),input);resources.append(wrap);return wrap;}
   rowModule(resourceField,r.pc,'mmproj',r.projector,index===0,revision,own);
-  rowModule(resourceField,r.pc,'mtp',r.draft_model,last,revision,own);
+  const draftSels=[];
+  const onExcl=(active)=>{for(const s of draftSels)if(s&&s!==active)s.value='none';};
+  draftSels.push(rowModule(resourceField,r.pc,'mtp',r.draft_model,last,revision,own,onExcl));
+  draftSels.push(rowModule(resourceField,r.pc,'dflash',r.dflash_model,last,revision,own,onExcl));
+  draftSels.push(rowModule(resourceField,r.pc,'dspark',r.dspark_model,last,revision,own,onExcl));
   const structure=el('select');structure.className='layout-structure';
   for(const [value,label] of [['auto','자동 판별'],['dense','Dense'],['moe','MoE']]){const o=el('option','',label);o.value=value;structure.append(o);}structure.value=r.structure||'auto';resourceField('모델 구조',structure);
   const expertsWrap=el('label','res-field res-check-field'),expertsTitle=el('span','res-field-label','전문가 티어 분산'),expertsPill=el('span','check-pill');
