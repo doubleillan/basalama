@@ -297,8 +297,13 @@ def save(app, route, settings):
 
     if "distributed_modules" in settings:
         groups = settings["distributed_modules"]
-        if not isinstance(groups, dict) or not groups or not set(groups) <= {"engram", "rank", "mtp", "dflash", "dspark"}:
+        if not isinstance(groups, dict) or not groups or not set(groups) <= {"engram", "rank", "mtp", "dflash", "dspark", "mmproj"}:
             raise ValueError("이 분산 프리셋에서는 지원되는 모듈만 변경할 수 있습니다.")
+        if "mmproj" in groups:
+            mm_val = groups["mmproj"]
+            if not isinstance(mm_val, str):
+                raise ValueError("앞단 이미지 모듈 선택을 확인하십시오.")
+            engine_settings["mmproj-module"] = "none" if mm_val in ("", "none", "auto") else mm_val
         for dk in ("mtp", "dflash", "dspark"):
             if dk in groups:
                 val = groups[dk]

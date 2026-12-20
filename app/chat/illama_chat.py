@@ -3052,7 +3052,7 @@ function renderRunSettings(view) {
       const t = view.modules.mmproj_target;
       const tag = `${t.pc_name} · ${t.layer_label}${t.offline ? ' · 오프라인' : ''}`;
       const c = makeDistSelect(view.modules.mmproj, view.modules.current_mmproj_id ?? view.modules.default_mmproj ?? 'none', "data-dist-mod", "mmproj");
-      if (t.offline) c.disabled = true;
+      if (t.offline || t.disabled) c.disabled = true;
       modSec.grid.append(row(`이미지 모듈 (${tag})`, c));
     }
     if (Array.isArray(view.modules.engram_targets)) {
