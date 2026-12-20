@@ -243,6 +243,10 @@ public:
     // One network-stage token. The caller owns the mapped handoff and has already filled its input.
     bool run_external(int T, const int32_t* tokens, int64_t pos, PoolMultiFn pool, void* user, int32_t* out,
                       std::string& err);
+    // Network-stage speculative verify window (does not commit yet; caller follows with commit_external(keep)).
+    bool run_external_uncommitted(int T, const int32_t* tokens, int64_t pos, PoolMultiFn pool, void* user, int32_t* out,
+                                  std::string& err);
+    bool commit_external(int n_keep, std::string& err);
     /// Row `t` of the last window's head logits (n_vocab floats) to the host, every one exact. Valid after run().
     bool copy_logits(int t, float* host) const;
     /// Rows t0..t0+n of the last window's head: picks[t]'s log probability and the row's `top` likeliest tokens,

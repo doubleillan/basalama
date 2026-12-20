@@ -393,7 +393,7 @@ int Engine::network_stage_loop() {
     for (size_t seg = 0; seg < n_seg; ++seg)
         max_prefill = std::min(max_prefill, network_ver(seg).solo_max_t());
     if (n_seg == 1) {
-        std::printf("STAGE_READY 1 %lld %lld %zu %lld caps=%d,%d\n",
+        std::printf("STAGE_READY 1 %lld %lld %zu %lld caps=%d,%d,1\n",
                     (long long) network_segments_[0].first, (long long) network_segments_[0].second,
                     network_hand_bytes_, (long long) o.max_context, (int) has_head_seg, max_prefill);
     } else {
@@ -402,7 +402,7 @@ int Engine::network_stage_loop() {
             if (i > 0) spec += ",";
             spec += std::to_string(network_segments_[i].first) + ":" + std::to_string(network_segments_[i].second);
         }
-        std::printf("STAGE_READY 2 %s %zu %lld caps=%d,%d\n",
+        std::printf("STAGE_READY 2 %s %zu %lld caps=%d,%d,1\n",
                     spec.c_str(), network_hand_bytes_, (long long) o.max_context, (int) has_head_seg, max_prefill);
     }
     if (g.n_expert > 0) std::puts("INFO expert_activity=1");
@@ -412,6 +412,9 @@ int Engine::network_stage_loop() {
         std::fflush(stdout);
     };
     std::vector<int64_t> next_pos(n_seg, 0);
+    std::vector<int> pending_rows(n_seg, 0);
+    std::vector<int64_t> pending_pos(n_seg, 0);
+    std::vector<std::array<int32_t, basalt::kernels::kVerifySegMaxT>> pending_tokens(n_seg);
     bool slot_zeroed = false;
     bool poisoned = false;
     constexpr int history_cap = basalt::program::serve::Runtime::kPenaltyWindowCap;
@@ -454,6 +457,7 @@ int Engine::network_stage_loop() {
             }
             if (ok && zero_slot(0, e)) {
                 std::fill(next_pos.begin(), next_pos.end(), 0);
+                std::fill(pending_rows.begin(), pending_rows.end(), 0);
                 slot_zeroed = false;
                 sampling = default_sampling();
                 keep_sampling = false;
@@ -486,14 +490,45 @@ int Engine::network_stage_loop() {
         int64_t seg_idx = 0, pos = -1;
         int rows = 1;
         in >> op;
+        if (op == "COMMIT") {
+            int keep = 0;
+            if (!(in >> seg_idx >> keep) || (in >> extra) || seg_idx < 0 || (size_t) seg_idx >= n_seg ||
+                pending_rows[(size_t) seg_idx] <= 0 || keep < 1 || keep > pending_rows[(size_t) seg_idx]) {
+                reject("invalid COMMIT segment or keep count");
+                continue;
+            }
+            std::string e;
+            auto& active_ver = network_ver((size_t) seg_idx);
+            if (!active_ver.commit_external(keep, e)) {
+                poisoned = true;
+                if (!e.empty()) basalt::log::error("basalt stage", "%s", e.c_str());
+                reject("stage commit failed; restart the process");
+                continue;
+            }
+            const bool emits_token = network_segments_[(size_t) seg_idx].second == g.n_layers;
+            if (emits_token) {
+                for (int t = 0; t < keep; ++t) {
+                    (void) basalt::model::network_sample_history(
+                        history.data(), history_cap, pending_pos[(size_t) seg_idx] + t,
+                        pending_tokens[(size_t) seg_idx][(size_t) t], 0, hist_stage.data());
+                }
+            }
+            next_pos[(size_t) seg_idx] += keep;
+            pending_rows[(size_t) seg_idx] = 0;
+            std::printf("STAGE_COMMIT %lld\n", (long long) next_pos[(size_t) seg_idx]);
+            std::fflush(stdout);
+            continue;
+        }
         const bool prefill = op == "PREFILL";
-        bool parsed = (op == "STEP" || op == "STEP_SEG" || prefill);
+        const bool verify = op == "VERIFY";
+        bool parsed = (op == "STEP" || op == "STEP_SEG" || prefill || verify);
         if (parsed && op != "STEP") parsed = bool(in >> seg_idx);
         parsed = parsed && bool(in >> pos);
-        if (parsed && prefill) parsed = bool(in >> rows) && rows >= 1 && rows <= max_prefill;
+        if (parsed && (prefill || verify)) parsed = bool(in >> rows) && rows >= 1 && rows <= max_prefill;
         for (int t = 0; parsed && t < rows; ++t)
             parsed = bool(in >> tokens[t]) && tokens[t] >= 0 && tokens[t] < n_vocab;
         if (!parsed || !(in >> data) || (in >> extra) || seg_idx < 0 || (size_t) seg_idx >= n_seg ||
+            pending_rows[(size_t) seg_idx] != 0 ||
             pos != next_pos[(size_t) seg_idx] || pos > o.max_context - rows) {
             reject("stage expects a valid segment, the next position and in-range tokens");
             continue;
@@ -534,10 +569,15 @@ int Engine::network_stage_loop() {
             continue;
         }
         int hn = 0;
-        if (emits_token) {
+        if (emits_token && !verify) {
             for (int t = 0; t < rows; ++t)
                 hn = basalt::model::network_sample_history(history.data(), history_cap, pos + t, tokens[t],
                                             prefill ? 0 : sampling.penalty_last_n, hist_stage.data());
+        } else if (emits_token && verify && sampling.penalty_last_n > 0) {
+            const int64_t avail = std::min<int64_t>(pos, std::min<int64_t>(sampling.penalty_last_n, history_cap));
+            for (int64_t i = 0; i < avail; ++i)
+                hist_stage[(size_t) i] = history[(size_t) ((pos - avail + i) % history_cap)];
+            hn = (int) avail;
         }
         if (hn > 0) {
             const basalt::core::OnDevice on_h(hist_dev);
@@ -549,17 +589,37 @@ int Engine::network_stage_loop() {
             }
         }
         active_ver.set_history(hn > 0 ? d_hist : nullptr, hn);
-        if ((!slot_zeroed && !zero_slot(0, e)) ||
-            !active_ver.run_external(rows, tokens.data(), pos, win_pool_fn, win_pool_user,
-                                     emits_token ? picks.data() : nullptr, e) ||
-            drive.d.failed || (emits_token && !prefill && (picks[0] < 0 || picks[0] >= n_vocab))) {
+        bool run_ok = (!slot_zeroed && !zero_slot(0, e)) ? false : true;
+        if (run_ok) {
+            if (verify) {
+                run_ok = active_ver.run_external_uncommitted(rows, tokens.data(), pos, win_pool_fn, win_pool_user,
+                                                             emits_token ? picks.data() : nullptr, e);
+            } else {
+                run_ok = active_ver.run_external(rows, tokens.data(), pos, win_pool_fn, win_pool_user,
+                                                 emits_token ? picks.data() : nullptr, e);
+            }
+        }
+        bool picks_ok = true;
+        if (emits_token && !prefill) {
+            const int check_n = verify ? rows : 1;
+            for (int t = 0; t < check_n; ++t) {
+                if (picks[t] < 0 || picks[t] >= n_vocab) { picks_ok = false; break; }
+            }
+        }
+        if (!run_ok || drive.d.failed || !picks_ok) {
             poisoned = true;
             if (!e.empty()) basalt::log::error("basalt stage", "%s", e.c_str());
             reject("stage execution failed; restart the process");
             continue;
         }
         slot_zeroed = true;
-        next_pos[(size_t) seg_idx] += rows;
+        if (verify) {
+            pending_rows[(size_t) seg_idx] = rows;
+            pending_pos[(size_t) seg_idx] = pos;
+            for (int t = 0; t < rows; ++t) pending_tokens[(size_t) seg_idx][(size_t) t] = tokens[t];
+        } else {
+            next_pos[(size_t) seg_idx] += rows;
+        }
         if (emits_token && !prefill && !keep_sampling) sampling = default_sampling();
         if (!emits_token) {
             constexpr char hex[] = "0123456789abcdef";
@@ -571,7 +631,15 @@ int Engine::network_stage_loop() {
         } else {
             data = "-";
         }
-        if (prefill) {
+        if (verify) {
+            if (!emits_token) {
+                std::printf("STAGE_VERIFY %lld %d %s\n", (long long) pos, rows, data.c_str());
+            } else {
+                std::printf("STAGE_VERIFY_TOKENS %lld %d", (long long) pos, rows);
+                for (int t = 0; t < rows; ++t) std::printf(" %d", (int) picks[t]);
+                std::printf("\n");
+            }
+        } else if (prefill) {
             std::printf("STAGE_PREFILL %lld %d %s\n", (long long) pos, rows, data.c_str());
         } else if (!emits_token) {
             std::printf("STAGE_HAND %lld %s\n", (long long) pos, data.c_str());

@@ -2962,12 +2962,12 @@ function renderRunSettings(view) {
 
   if (view.draft || view.dspark) {
     const specSec = makeSection("추측 디코딩 (Speculative 가속)");
-    if (view.draft && !view.native) specSec.grid.append(row(view.dflash_embedded ? "내장 DFlash 2" : view.mtp ? "추측 (MTP·초안 모델 + lookup)" : "추측 (lookup)", onOff("draft", own.draft, "기본값 (켜기)")));
+    if (view.draft && (!view.native || view.preset_settings?.distributed)) specSec.grid.append(row(view.dflash_embedded ? "내장 DFlash 2" : view.mtp ? "추측 (MTP·초안 모델 + lookup)" : "추측 (lookup)", onOff("draft", own.draft, "기본값 (켜기)")));
     if (view.dspark) specSec.grid.append(row("DSpark (lookup과 자동 선택)", onOff("dspark", own.dspark, "기본값 (끄기)")));
     if (view.draft || view.dspark) {
       const draft = document.createElement("input"); draft.type = "number"; draft.dataset.k = "draft-max"; Object.assign(draft, {min: view.dspark || view.dflash_embedded ? 2 : 1, max: view.draft_max || 16, step: 1});
-      draft.placeholder = "기본값"; draft.value = own["draft-max"] ?? "";
-      specSec.grid.append(row("추측 토큰 수", draft));
+      draft.placeholder = "기본값 (4)"; draft.value = own["draft-max"] ?? "";
+      specSec.grid.append(row(view.preset_settings?.distributed ? "추측 목표치 (초기값 · 동적 조절)" : "추측 토큰 수", draft));
     }
     parts.push(specSec.sec);
   }

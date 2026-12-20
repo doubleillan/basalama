@@ -166,11 +166,15 @@ class NativeStage:
                 caps = fields.pop() if fields[-1].startswith("caps=") else ""
                 self.sampler = False
                 self.prefill = 1
+                self.verify = False
                 if caps:
                     try:
-                        sampler, prefill = map(int, caps[5:].split(","))
-                        self.sampler = bool(exact_int(sampler, 0, 1))
-                        self.prefill = exact_int(prefill, 1, MAX_PREFILL)
+                        cap_parts = [int(x) for x in caps[5:].split(",")]
+                        require(len(cap_parts) in (2, 3), "invalid native capabilities")
+                        self.sampler = bool(exact_int(cap_parts[0], 0, 1))
+                        self.prefill = exact_int(cap_parts[1], 1, MAX_PREFILL)
+                        if len(cap_parts) == 3:
+                            self.verify = bool(exact_int(cap_parts[2], 0, 1))
                     except ValueError:
                         raise StageError("invalid native capabilities") from None
                 if len(fields) == 6 and fields[1] == "1":
@@ -314,6 +318,28 @@ class NativeStage:
             return "-"
         return valid_hidden(fields[3], len(tokens) * self.shape["width"])
 
+    def verify_segment(self, seg_idx, pos, tokens, hidden="-", *, emits_token=False):
+        require(0 <= seg_idx < len(self.segments), "invalid native segment")
+        require(self.verify, "native stage does not support speculative verify")
+        _prefill_rows(pos, tokens, self.shape["context"], _prefill_limit(self.shape["width"], self.prefill))
+        encoded = " ".join(map(str, tokens))
+        expected_tag = "STAGE_VERIFY_TOKENS" if emits_token else "STAGE_VERIFY"
+        fields = self._call(f"VERIFY {seg_idx} {pos} {len(tokens)} {encoded} {hidden}", expected_tag).split()
+        if emits_token:
+            require(len(fields) == 3 + len(tokens) and fields[1:3] == [str(pos), str(len(tokens))],
+                    "native verify token reply mismatch")
+            return [exact_int(int(tok), 0, MAX_TOKEN) for tok in fields[3:]]
+        require(len(fields) == 4 and fields[1:3] == [str(pos), str(len(tokens))], "native verify handoff mismatch")
+        return valid_hidden(fields[3], len(tokens) * self.shape["width"])
+
+    def commit_segment(self, seg_idx, keep):
+        require(0 <= seg_idx < len(self.segments), "invalid native segment")
+        require(self.verify, "native stage does not support speculative commit")
+        exact_int(keep, 1, MAX_PREFILL)
+        fields = self._call(f"COMMIT {seg_idx} {keep}", "STAGE_COMMIT").split()
+        require(len(fields) == 2, "invalid native commit reply")
+        return exact_int(int(fields[1]), 0, self.shape["context"])
+
     def reset(self):
         require(self._call("RESET", "STAGE_RESET") == "STAGE_RESET", "invalid reset reply")
 
@@ -411,6 +437,8 @@ class StageWorker:
         prefill = getattr(native, "prefill", 1)
         if type(prefill) is int and 1 < prefill <= MAX_PREFILL:
             self.identity["prefill"] = prefill
+        if getattr(native, "verify", False) is True:
+            self.identity["verify"] = True
         if lease_seconds is None:
             # Leave room for a peer doing its own bounded pipe write/read and
             # retrying the transport between two rear-stage operations.
@@ -427,6 +455,7 @@ class StageWorker:
         self.last_request = self.last_response = None
         self.pos = 0
         self.seg_pos = [0] * len(self.segments)
+        self.pending_verify = [0] * len(self.segments)
         self.poisoned = False
         self.recovery_failed = False
 
@@ -451,6 +480,7 @@ class StageWorker:
             return False
         self.pos = 0
         self.seg_pos = [0] * len(self.segments)
+        self.pending_verify = [0] * len(self.segments)
         self.poisoned = False
         return True
 
@@ -510,6 +540,24 @@ class StageWorker:
                 hidden = "-"
             else:
                 hidden = valid_hidden(req["hidden"], len(tokens) * width)
+        elif op == "verify":
+            require(req.keys() == common | {"id", "seg", "pos", "tokens", "hidden"} and self.identity.get("verify") is True,
+                    "invalid verify request")
+            seg = exact_int(req["seg"], 0, len(self.segments) - 1)
+            pos, tokens = req["pos"], req["tokens"]
+            width = self.identity["width"]
+            _prefill_rows(pos, tokens, self.identity["context"], _prefill_limit(width, self.identity.get("prefill", 1)))
+            seg_lo, seg_hi = self.segments[seg]
+            if seg_lo == 0:
+                require(req["hidden"] == "-", "invalid hidden-state encoding")
+                hidden = "-"
+            else:
+                hidden = valid_hidden(req["hidden"], len(tokens) * width)
+        elif op == "commit":
+            require(req.keys() == common | {"id", "seg", "keep"} and self.identity.get("verify") is True,
+                    "invalid commit request")
+            seg = exact_int(req["seg"], 0, len(self.segments) - 1)
+            keep = exact_int(req["keep"], 1, MAX_PREFILL)
         else:
             require(op in ("reset", "release"), "unknown operation")
             require(req.keys() == common | {"id"}, "invalid reset or release request")
@@ -529,7 +577,7 @@ class StageWorker:
                         if not self.recovery_failed:
                             self._renew()
                         return self.last_response
-                    if op in ("step", "step_seg", "prefill", "sampler"):
+                    if op in ("step", "step_seg", "prefill", "verify", "commit", "sampler"):
                         # The step already consumed this sequence. Let the
                         # old coordinator release it without reviving the lease.
                         return {"error": "worker lease expired", "consumed": True}
@@ -550,6 +598,7 @@ class StageWorker:
                 self.owner = sid
                 self.pos = 0
                 self.seg_pos = [0] * len(self.segments)
+                self.pending_verify = [0] * len(self.segments)
                 response = {"opened": True}
             else:
                 require(sid == self.owner, "session does not own worker")
@@ -596,7 +645,8 @@ class StageWorker:
                     else:
                         response = {"configured": True}
                 elif op == "prefill":
-                    require(not self.poisoned and pos == self.seg_pos[seg], "wrong prefill position")
+                    require(not self.poisoned and pos == self.seg_pos[seg] and self.pending_verify[seg] == 0,
+                            "wrong prefill position")
                     try:
                         out = self.native.prefill_segment(seg, pos, tokens, hidden, emits_token=seg_hi == self.layers)
                         if seg_hi == self.layers:
@@ -611,6 +661,34 @@ class StageWorker:
                         self.seg_pos[seg] += len(tokens)
                         if seg == 0:
                             self.pos = self.seg_pos[0]
+                elif op == "verify":
+                    require(not self.poisoned and pos == self.seg_pos[seg] and self.pending_verify[seg] == 0,
+                            "wrong verify position")
+                    emits_token = (seg_hi == self.layers)
+                    try:
+                        out = self.native.verify_segment(seg, pos, tokens, hidden, emits_token=emits_token)
+                        if emits_token:
+                            response = {"tokens": [exact_int(t, 0, MAX_TOKEN) for t in out]}
+                        else:
+                            response = {"hidden": valid_hidden(out, len(tokens) * self.identity["width"])}
+                    except (StageError, ValueError):
+                        self.poisoned = True
+                        response = {"error": "native verify failed; reset or restart required", "consumed": True}
+                    else:
+                        self.pending_verify[seg] = len(tokens)
+                elif op == "commit":
+                    require(not self.poisoned and 1 <= keep <= self.pending_verify[seg], "wrong commit count")
+                    try:
+                        new_pos = self.native.commit_segment(seg, keep)
+                    except (StageError, ValueError):
+                        self.poisoned = True
+                        response = {"error": "native commit failed; reset or restart required", "consumed": True}
+                    else:
+                        self.seg_pos[seg] = new_pos
+                        self.pending_verify[seg] = 0
+                        if seg == 0:
+                            self.pos = self.seg_pos[0]
+                        response = {"pos": new_pos}
                 elif op in ("reset", "release"):
                     if not self._reset_native():
                         response = {"error": "worker reset failed; worker restart required", "consumed": True}
@@ -815,13 +893,14 @@ class Peer:
 
 def _peer_shape(row, expected, width):
     require(type(row) is dict and set(expected) | {"width"} <= row.keys()
-            and row.keys() <= set(expected) | {"width", "sampler", "prefill"}
+            and row.keys() <= set(expected) | {"width", "sampler", "prefill", "verify"}
             and all(type(row[k]) is type(v) and row[k] == v for k, v in expected.items()),
             "model or topology mismatch")
     peer_width = row["width"]
     require(type(peer_width) is int and 1 <= peer_width <= MAX_ROW and (width is None or peer_width == width),
             "model or topology mismatch")
     require("sampler" not in row or row["sampler"] is True, "invalid peer sampler capability")
+    require("verify" not in row or row["verify"] is True, "invalid peer verify capability")
     if "prefill" in row:
         exact_int(row["prefill"], 2, MAX_PREFILL)
 
@@ -851,6 +930,7 @@ class PipelinePeer:
         self.context = expected["context"]
         self.sampler = expected.get("sampler", False)
         self.prefill = expected.get("prefill", 1)
+        self.verify = expected.get("verify", False)
         self.session = secrets.token_hex(16)
         self.sequence = 0
         self.pending = None
@@ -902,6 +982,22 @@ class PipelinePeer:
         value = self._op("prefill", seg=seg_idx, pos=pos, tokens=tokens, hidden=hidden)
         return _prefill_reply(value, len(tokens), self.width, emits_token)
 
+    def verify_segment(self, seg_idx, pos, tokens, hidden="-", *, emits_token=False):
+        require(self.verify, "worker does not support speculative verify")
+        value = self._op("verify", seg=seg_idx, pos=pos, tokens=tokens, hidden=hidden)
+        if emits_token:
+            require(value.keys() == {"tokens"} and type(value["tokens"]) is list
+                    and len(value["tokens"]) == len(tokens), "invalid worker verify reply")
+            return [exact_int(t, 0, MAX_TOKEN) for t in value["tokens"]]
+        require(value.keys() == {"hidden"}, "invalid worker verify reply")
+        return valid_hidden(value["hidden"], len(tokens) * self.width)
+
+    def commit_segment(self, seg_idx, keep):
+        require(self.verify, "worker does not support speculative commit")
+        value = self._op("commit", seg=seg_idx, keep=keep)
+        require(value.keys() == {"pos"}, "invalid worker commit reply")
+        return exact_int(value["pos"], 0, self.context)
+
     def reset(self, release=False):
         if self.closed:
             return
@@ -930,7 +1026,29 @@ def _prefill_reply(value, count, width, emits_token):
     return valid_hidden(value["hidden"], count * width)
 
 
-def _generate(coordinator, prompt, count, stop, check_cancel, sampling):
+def _lookup_draft(history, k):
+    """Suffix n-gram lookup drafter: match longest suffix (4 down to 2) in token history and propose up to k tokens."""
+    n = len(history)
+    if k <= 0 or n < 3:
+        return []
+    for ngram in (4, 3, 2):
+        if n < ngram + 1:
+            continue
+        needle = history[n - ngram :]
+        # Search backwards for the most recent occurrence before the tail.
+        limit = n - ngram - 1
+        start = max(0, limit - 4096)
+        for i in range(limit, start - 1, -1):
+            if history[i : i + ngram] == needle:
+                draft_start = i + ngram
+                draft_end = min(draft_start + k, n - 1)
+                if draft_end > draft_start:
+                    return list(history[draft_start:draft_end])
+    return []
+
+
+def _generate(coordinator, prompt, count, stop, check_cancel, sampling, *,
+              spec_lookup=False, draft_target=4, draft_stats=None):
     require(bool(prompt) and coordinator.pos == 0, "reset required before new prompt")
     exact_int(count, 1, coordinator.context - len(prompt) + 1)
     if sampling is not None:
@@ -950,13 +1068,113 @@ def _generate(coordinator, prompt, count, stop, check_cancel, sampling):
     if sampling is not None:
         coordinator.configure_sampler(sampling)
     predicted = coordinator.step(prompt[-1])
-    for index in range(count):
-        yield predicted
-        if predicted in stop or index + 1 == count:
-            break
+    use_spec = bool(spec_lookup and getattr(coordinator, "verify_capable", False) and coordinator.prefill_limit >= 2)
+    if not use_spec:
+        for index in range(count):
+            yield predicted
+            if predicted in stop or index + 1 == count:
+                break
+            if check_cancel:
+                check_cancel()
+            predicted = coordinator.step(predicted)
+        return
+
+    # Dynamic speculative target: starts at draft_target (initial setting) and adapts up/down based on acceptance.
+    max_cap = min(max(1, int(draft_target or 4)), coordinator.prefill_limit - 1, 15)
+    cur_target = max_cap
+    low_streak = 0
+    history = list(prompt) + [predicted]
+    emitted = 1
+    yield predicted
+    if predicted in stop or emitted >= count:
+        return
+
+    total_offered = 0
+    total_accepted = 0
+    total_windows = 0
+    pos_counts = []  # [[accepted, offered], ...]
+
+    while emitted < count:
         if check_cancel:
             check_cancel()
-        predicted = coordinator.step(predicted)
+        rem_ctx = coordinator.context - coordinator.pos
+        rem_out = count - emitted
+        k = min(cur_target, rem_ctx - 1, rem_out - 1)
+        drafts = _lookup_draft(history, k) if k >= 1 else []
+        if not drafts:
+            predicted = coordinator.step(predicted)
+            history.append(predicted)
+            emitted += 1
+            yield predicted
+            if predicted in stop or emitted >= count:
+                break
+            continue
+
+        window = [predicted] + drafts
+        picks = coordinator.verify(window)
+        acc = 0
+        for i, d_tok in enumerate(drafts):
+            if picks[i] == d_tok:
+                acc += 1
+            else:
+                break
+        keep = acc + 1
+        coordinator.commit(keep)
+
+        offered_now = len(drafts)
+        total_offered += offered_now
+        total_accepted += acc
+        total_windows += 1
+        while len(pos_counts) < offered_now:
+            pos_counts.append([0, 0])
+        for j in range(offered_now):
+            pos_counts[j][1] += 1
+            if j < acc:
+                pos_counts[j][0] += 1
+
+        # Adaptive target adjustment (grow on full accept, shrink on consecutive zero-accept misses)
+        if acc == offered_now:
+            low_streak = 0
+            cur_target = min(max_cap, cur_target + 1)
+        elif acc == 0:
+            low_streak += 1
+            if low_streak >= 2:
+                cur_target = max(1, cur_target - 1)
+                low_streak = 0
+        else:
+            low_streak = 0
+            if cur_target < max_cap and acc * 2 >= offered_now:
+                cur_target = min(max_cap, cur_target + 1)
+
+        if draft_stats is not None and total_offered > 0:
+            verified_counts = [{"accepted": a, "offered": o} for a, o in pos_counts if o > 0]
+            draft_stats.clear()
+            draft_stats.update(
+                draft_n=total_offered,
+                draft_n_accepted=total_accepted,
+                draft_n_rejected=total_offered - total_accepted,
+                draft_verif_steps=total_windows,
+                draft_decode_windows=total_windows,
+                draft_mean_len=total_accepted / total_windows,
+                draft_proposed_per_window=total_offered / total_windows,
+                draft_accepted_per_window=total_accepted / total_windows,
+                draft_metric_scope="aggregate",
+                draft_position_counts=verified_counts,
+                draft_acc_per_pos=[p["accepted"] / p["offered"] for p in verified_counts],
+            )
+
+        out_tokens = picks[:keep]
+        stopped = False
+        for tok in out_tokens:
+            history.append(tok)
+            emitted += 1
+            predicted = tok
+            yield tok
+            if tok in stop or emitted >= count:
+                stopped = True
+                break
+        if stopped:
+            break
 
 
 class PipelineCoordinator:
@@ -984,9 +1202,38 @@ class PipelineCoordinator:
         self.sampler = getattr(self.steps[-1][0], "sampler", False) is True
         caps = (getattr(ep, "prefill", 1) for ep in self._unique_endpoints)
         self.prefill_limit = _prefill_limit(width, min(cap if type(cap) is int else 1 for cap in caps))
+        self.verify_capable = all(getattr(ep, "verify", False) is True for ep in self._unique_endpoints)
 
     def configure_sampler(self, settings):
         self.steps[-1][0].configure_sampler(self.pos, settings)
+
+    def verify(self, tokens):
+        require(not self.closed and not self.poisoned and self.verify_capable, "session closed, poisoned, or verify unsupported")
+        _prefill_rows(self.pos, tokens, self.context, self.prefill_limit)
+        hidden = "-"
+        try:
+            for ep, seg_idx, _, hi in self.steps:
+                emits_token = (hi == self.layers)
+                out = ep.verify_segment(seg_idx, self.pos, tokens, hidden, emits_token=emits_token)
+                if emits_token:
+                    result = [exact_int(t, 0, MAX_TOKEN) for t in out]
+                else:
+                    hidden = valid_hidden(out, len(tokens) * self.width)
+        except BaseException:
+            self.poisoned = True
+            raise
+        return result
+
+    def commit(self, keep):
+        require(not self.closed and not self.poisoned and self.verify_capable, "session closed, poisoned, or commit unsupported")
+        exact_int(keep, 1, self.prefill_limit)
+        try:
+            for ep, seg_idx, _, _ in self.steps:
+                ep.commit_segment(seg_idx, keep)
+        except BaseException:
+            self.poisoned = True
+            raise
+        self.pos += keep
 
     def prefill(self, tokens):
         require(not self.closed and not self.poisoned, "session closed or poisoned")
@@ -1037,8 +1284,10 @@ class PipelineCoordinator:
         self.pos = 0
         self.poisoned = False
 
-    def generate(self, prompt, count, stop=(), *, check_cancel=None, sampling=None):
-        yield from _generate(self, prompt, count, stop, check_cancel, sampling)
+    def generate(self, prompt, count, stop=(), *, check_cancel=None, sampling=None,
+                 spec_lookup=False, draft_target=4, draft_stats=None):
+        yield from _generate(self, prompt, count, stop, check_cancel, sampling,
+                             spec_lookup=spec_lookup, draft_target=draft_target, draft_stats=draft_stats)
 
 
 class Coordinator:
@@ -1056,6 +1305,7 @@ class Coordinator:
         local_prefill = getattr(native, "prefill", 1)
         self.prefill_limit = _prefill_limit(local["width"], min(
             local_prefill if type(local_prefill) is int else 1, expected.get("prefill", 1)))
+        self.verify_capable = bool(getattr(native, "verify", False) is True and expected.get("verify", False) is True)
         self.session = secrets.token_hex(16)
         self.sequence = 0
         self.pos = 0
@@ -1113,6 +1363,32 @@ class Coordinator:
             raise
         self.pos += len(tokens)
 
+    def verify(self, tokens):
+        require(not self.closed and not self.poisoned and self.verify_capable, "session closed, poisoned, or verify unsupported")
+        _prefill_rows(self.pos, tokens, self.context, self.prefill_limit)
+        width = self.native.shape["width"]
+        try:
+            hidden = valid_hidden(self.native.verify_segment(0, self.pos, tokens), len(tokens) * width)
+            reply = self._op("verify", seg=0, pos=self.pos, tokens=tokens, hidden=hidden)
+            require(reply.keys() == {"tokens"} and type(reply["tokens"]) is list
+                    and len(reply["tokens"]) == len(tokens), "invalid worker verify reply")
+            return [exact_int(t, 0, MAX_TOKEN) for t in reply["tokens"]]
+        except BaseException:
+            self.poisoned = True
+            raise
+
+    def commit(self, keep):
+        require(not self.closed and not self.poisoned and self.verify_capable, "session closed, poisoned, or commit unsupported")
+        exact_int(keep, 1, self.prefill_limit)
+        try:
+            self.native.commit_segment(0, keep)
+            reply = self._op("commit", seg=0, keep=keep)
+            require(reply.keys() == {"pos"}, "invalid worker commit reply")
+        except BaseException:
+            self.poisoned = True
+            raise
+        self.pos += keep
+
     def step(self, token):
         require(not self.closed and not self.poisoned, "session closed or poisoned")
         exact_int(self.pos, 0, self.context - 1)
@@ -1163,8 +1439,10 @@ class Coordinator:
         self.pos = 0
         self.poisoned = False
 
-    def generate(self, prompt, count, stop=(), *, check_cancel=None, sampling=None):
-        yield from _generate(self, prompt, count, stop, check_cancel, sampling)
+    def generate(self, prompt, count, stop=(), *, check_cancel=None, sampling=None,
+                 spec_lookup=False, draft_target=4, draft_stats=None):
+        yield from _generate(self, prompt, count, stop, check_cancel, sampling,
+                             spec_lookup=spec_lookup, draft_target=draft_target, draft_stats=draft_stats)
 
 
 def main():

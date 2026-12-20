@@ -407,7 +407,15 @@ class ManagerNativeSplit:
             prompt_len = len(tokens)
             t_start = time.perf_counter_ns()
             t_first = None
-            for tid in _paced_tokens(coordinator.generate(tokens, count, stop, check_cancel=cancel, sampling=sampling), getattr(plan, "tps_limit", None), cancel, count):
+            draft_stats: dict = {}
+            gen_kwargs: dict = dict(check_cancel=cancel, sampling=sampling)
+            if getattr(coordinator, "verify_capable", False) and getattr(plan, "spec_lookup", False):
+                gen_kwargs.update(
+                    spec_lookup=True,
+                    draft_target=getattr(plan, "draft_target", 4),
+                    draft_stats=draft_stats,
+                )
+            for tid in _paced_tokens(coordinator.generate(tokens, count, stop, **gen_kwargs), getattr(plan, "tps_limit", None), cancel, count):
                 now_ns = time.perf_counter_ns()
                 if t_first is None:
                     t_first = now_ns
@@ -424,6 +432,7 @@ class ManagerNativeSplit:
                         "prompt_eval_duration": max(0, t_first - t_start),
                         "eval_count": generated,
                         "eval_duration": max(0, now_ns - t_first),
+                        **draft_stats,
                     }
             t_end = time.perf_counter_ns()
             reason, content = splitter.feed(decoder.decode(b"", final=True))
@@ -439,11 +448,13 @@ class ManagerNativeSplit:
                     "prompt_eval_duration": prompt_ns,
                     "eval_count": generated,
                     "eval_duration": eval_ns,
+                    **draft_stats,
                 }
         # A terminal event also confirms RESET/release and child cleanup.
         yield {"done": True, "load_duration": load_ns, "prompt_eval_count": prompt_len, "eval_count": generated,
                "prompt_eval_duration": prompt_ns, "eval_duration": eval_ns,
-               "done_reason": "length" if generated == count else "stop"}
+               "done_reason": "length" if generated == count else "stop",
+               **draft_stats}
 
     def _kick_segment_peer(self, peer, model, segments, context, kv_cache, *, cancel=None):
         if cancel:
@@ -601,7 +612,7 @@ class ManagerNativeSplit:
                         ref_obj = front_stack.enter_context(ref)
                         manifest = ref_obj.manifest_path
                         cmd = stage_model.command(engine, manifest, s, not needs_engram, count,
-                                                  legacy=True, segments=local_segs) + engine_options
+                                                  legacy=True, segments=local_segs, spec_window=8) + engine_options
                         if cancel:
                             cancel()
                         local_native = front_stack.enter_context(
@@ -832,7 +843,8 @@ class ManagerNativeSplit:
                         open_model_reference({**applied, "stage_segments": [(0, s.cut)]}, engram, cache)
                     )
                     manifest = ref_obj.manifest_path
-                cmd = stage_model.command(engine, manifest, s, False, count, legacy=spec is None)
+                cmd = stage_model.command(engine, manifest, s, False, count, legacy=spec is None,
+                                          spec_window=8 if spec is None else 1)
                 cmd += engine_options
                 if cancel:
                     cancel()

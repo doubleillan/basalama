@@ -32,6 +32,8 @@ class Layout:
     remote_ranks: tuple[tuple[str, str], ...] = ()
     expert_prediction: bool = False
     tps_limit: float | None = None
+    spec_lookup: bool = True
+    draft_target: int = 4
 
     def segments_by_pc(self):
         return dict(self.pc_segments)
@@ -139,9 +141,16 @@ def layout(app, preset):
                 raise PresetError("같은 작업기에 속한 구간에는 같은 전문가 순위를 지정하십시오.")
     eng_cfg = preset.get("engine_settings") or {}
     exp_pred = bool(eng_cfg.get("expert-prediction") is True and arch == "qwen4exp")
+    spec_lookup = bool(arch == "qwen4exp" and eng_cfg.get("draft") is not False)
+    raw_target = eng_cfg.get("draft-max")
+    try:
+        draft_target = max(1, min(15, int(raw_target))) if raw_target not in (None, "") else 4
+    except (TypeError, ValueError):
+        draft_target = 4
     return Layout(mid, arch, layers, cut, context, remote_pcs[0], think, flash, engram_id, rank_id, kv_cache,
                   steps=tuple(steps), pc_segments=pc_segments, is_pipeline=not classic_two,
-                  remote_ranks=tuple(remote_ranks_map.items()), expert_prediction=exp_pred, tps_limit=rate)
+                  remote_ranks=tuple(remote_ranks_map.items()), expert_prediction=exp_pred, tps_limit=rate,
+                  spec_lookup=spec_lookup, draft_target=draft_target)
 
 
 def resolve(app, route):

@@ -5,6 +5,7 @@ _ALLOWED_ENGINE_KEYS = {
     "kv-cache", "kv-cache-v", "batch", "ubatch", "batch-auto", "prefill-mode", "moe-tier",
     "threads", "expert-prediction", "mmproj-device", "mmproj-load-mode",
     "mtp-module", "mmproj-module", "engram-module", "rank-module",
+    "draft", "draft-max",
 }
 
 
@@ -146,6 +147,8 @@ def view(app, route):
         "route_model": route,
         "model": plan.model,
         "native": True,
+        "draft": model.get("arch") == "qwen4exp",
+        "draft_max": 15,
         "kv_v": stage_model.supports_split_kv(model),
         "expert_prediction": model.get("arch") == "qwen4exp",
         "kv_types": kv_types,

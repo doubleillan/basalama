@@ -100,8 +100,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     return true;
 }
 
-bool Verifier::run_external(int T, const int32_t* tokens, int64_t pos, PoolMultiFn pool, void* user, int32_t* out,
-                            std::string& err) {
+bool Verifier::run_external_uncommitted(int T, const int32_t* tokens, int64_t pos, PoolMultiFn pool, void* user,
+                                        int32_t* out, std::string& err) {
     if (next_ || (lb_ == 0 && le_ >= g_->n_layers) || !h_flag_) {
         err = "verify: external run requires one partitioned stage";
         return false;
@@ -118,8 +118,17 @@ bool Verifier::run_external(int T, const int32_t* tokens, int64_t pos, PoolMulti
         (void) peer_released();
         return false;
     }
-    if (!run_end(out, err)) return false;
-    return commit(T, err) && wait_commit(err);
+    return run_end(out, err);
+}
+
+bool Verifier::commit_external(int n_keep, std::string& err) {
+    return commit(n_keep, err) && wait_commit(err);
+}
+
+bool Verifier::run_external(int T, const int32_t* tokens, int64_t pos, PoolMultiFn pool, void* user, int32_t* out,
+                            std::string& err) {
+    if (!run_external_uncommitted(T, tokens, pos, pool, user, out, err)) return false;
+    return commit_external(T, err);
 }
 
 // The window's staging and launch, and the flags that need no host service.
