@@ -1029,7 +1029,8 @@ class BasalamaEngineSession:
             return native if entry.get("key") == key else None
 
     def set_resident_split(self, key: tuple[Any, ...], native, stack: ExitStack, *,
-                           model_id: str, arch: str, context: int, kv: str) -> None:
+                           model_id: str, arch: str, context: int, kv: str,
+                           remote_peers: tuple[tuple[str, int, bytes], ...] = ()) -> None:
         with self._lock:
             old = self._split_resident
             self._split_resident = {
@@ -1040,6 +1041,7 @@ class BasalamaEngineSession:
                 "arch": arch,
                 "context": context,
                 "kv": kv,
+                "remote_peers": tuple(remote_peers or ()),
             }
         if old is not None and old.get("stack") is not stack:
             try:
@@ -1047,7 +1049,7 @@ class BasalamaEngineSession:
             except Exception:
                 pass
 
-    def unload_split(self) -> None:
+    def unload_split(self, *, remote: bool = True) -> None:
         with self._lock:
             entry = self._split_resident
             self._split_resident = None
@@ -1056,6 +1058,21 @@ class BasalamaEngineSession:
                 entry["stack"].close()
             except Exception:
                 pass
+            if remote and entry.get("remote_peers"):
+                from .native_stage import Peer
+                for host, port, key in entry["remote_peers"]:
+                    peer = None
+                    try:
+                        peer = Peer((host, port), key, timeout=25)
+                        peer.call({"op": "unload"})
+                    except Exception:
+                        pass
+                    finally:
+                        if peer is not None:
+                            try:
+                                peer.close()
+                            except Exception:
+                                pass
 
     def status(self) -> dict[str, Any]:
         if not self._lock.acquire(timeout=0.02):

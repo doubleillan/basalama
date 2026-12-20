@@ -589,6 +589,8 @@ class StageWorker:
         if op == "describe":
             require(req.keys() == {"op"}, "invalid description request")
             return self.identity
+        if op in ("prepare", "unload"):
+            return {"error": "remote preparation is disabled"}
         sid = req.get("session")
         require(isinstance(sid, str) and len(sid) == 32 and
                 all(c in "0123456789abcdef" for c in sid), "invalid session")

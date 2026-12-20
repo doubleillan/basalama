@@ -70,10 +70,11 @@ def rear_config(path: Path, key: str):
 
 class ManagedLink(WorkerLink):
     """Detach and finish any pending frame before closing its native child."""
-    def __init__(self, prepare_request):
+    def __init__(self, prepare_request, unload_request=None):
         super().__init__()
         self.lock = RLock()
         self.prepare_request = prepare_request
+        self.unload_request = unload_request
 
     def replace(self, adapter):
         with self.lock:
@@ -82,6 +83,8 @@ class ManagedLink(WorkerLink):
     def handle(self, request):
         if request.get("op") == "prepare":
             return self.prepare_request(request)
+        if request.get("op") == "unload" and self.unload_request is not None:
+            return self.unload_request(request)
         with self.lock:
             return super().handle(request)
 
@@ -99,7 +102,7 @@ class ManagedWorker:
         self.pending_settings = None
         self.retry_at = 0.0
         self._running = False
-        self.link = ManagedLink(self._prepare_request)
+        self.link = ManagedLink(self._prepare_request, self._unload_request)
         self.phase = "configured"
 
     def status(self):
@@ -175,6 +178,27 @@ class ManagedWorker:
         until = getattr(adapter, "lease_until", None)
         clock = getattr(adapter, "clock", time.monotonic)
         return until is None or clock() < until
+
+    def _unload_request(self, request):
+        require(self.allow_prepare, "remote preparation is disabled")
+        require(request.keys() == {"op"}, "invalid unload request")
+        with self.guard:
+            if self._adapter_owned(self.link.adapter):
+                return {"status": "worker_busy"}
+            self.pending_settings = None
+            self.active_settings = None
+            self.prepared.clear()
+            loader = self.loader
+            if loader is not None and loader.is_alive():
+                self.wake.set()
+            elif not self.stop.is_set():
+                self.phase = "listening"
+        if loader is not None and loader.is_alive():
+            loader.join(timeout=20)
+        with self.guard:
+            if self.link.adapter is None and not self.stop.is_set() and self.active_settings is None:
+                self.phase = "listening"
+        return {"status": "unloaded"}
 
     def _prepare_request(self, request):
         require(self.allow_prepare, "remote preparation is disabled")

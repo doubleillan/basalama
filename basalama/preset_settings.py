@@ -368,4 +368,14 @@ def save(app, route, settings):
     else:
         updated.pop("engine_settings", None)
     app.presets.save(updated)
-    return {"reload": False, "reload_pending": False}
+    _RELOAD_ENG_KEYS = ("expert-prediction", "mtp-module", "dflash-module", "dspark-module", "mmproj-module")
+    old_eng = preset.get("engine_settings") or {}
+    new_eng = updated.get("engine_settings") or {}
+    needs_reload = (
+        preset.get("kv", "fp16") != new_kv
+        or preset.get("layout_rows") != rows
+        or any(old_eng.get(k) != new_eng.get(k) for k in _RELOAD_ENG_KEYS)
+    )
+    split_res = getattr(getattr(app, "session", None), "_split_resident", None)
+    is_loaded = isinstance(split_res, dict) and split_res.get("model_id") == plan.model
+    return {"reload": False, "reload_pending": bool(is_loaded and needs_reload)}

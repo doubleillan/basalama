@@ -342,21 +342,27 @@ class ManagerNativeSplit:
         # A v1 describe also works on workers predating hello. Do this before
         # refreshing the catalog, fingerprinting the GGUF or reading the PLE.
         row = peer.call({"op": "describe"})
-        if prepare_worker and self.settings.allow_prepare and (
-                row == {"error": "model not ready"} or self.settings.rear_rank or self.settings.rear_mtp):
+        if prepare_worker and self.settings.allow_prepare:
             # A ready rear may be probed without a local reservation. But never
             # ask it to load a model while this PC cannot run the front stage.
+            was_ready = row != {"error": "model not ready"}
             if cancel:
                 cancel()
             if before_prepare is not None:
                 before_prepare()
-            if not wait_for_prepare:
-                status, ready_row = self._kick_prepare_peer(peer, cancel=cancel)
-                if status == "loading":
-                    return peer, None
-                row = ready_row
-            else:
-                row = self._prepare_peer(peer, cancel=cancel)
+            try:
+                if not wait_for_prepare:
+                    status, ready_row = self._kick_prepare_peer(peer, cancel=cancel)
+                    if status == "loading":
+                        return peer, None
+                    row = ready_row
+                else:
+                    row = self._prepare_peer(peer, cancel=cancel)
+            except StageError as prep_err:
+                if was_ready and str(prep_err) == "후단이 이 프리셋의 원격 준비를 허용하지 않습니다.":
+                    pass
+                else:
+                    raise
         if row == {"error": "model not ready"}:
             raise StageError("작업기 연결 및 인증 성공 · 모델 미준비")
         if type(row.get("protocol")) is not int or row["protocol"] != 1:
@@ -605,11 +611,12 @@ class ManagerNativeSplit:
                     rank_path = split_rank.resolve(catalog, model, selected_rank)
                     rank_settings = replace(s, expert_profile=rank_path)
                 local_key = ("v2", model_id, tuple(local_segs), s.context, s.kv_cache,
-                             str(engram or ""), str(rank_settings.expert_profile or ""))
+                             str(engram or ""), str(rank_settings.expert_profile or ""),
+                             bool(s.expert_prediction))
                 local_native = self.session.get_resident_split(local_key) if can_cache_local else None
                 if local_native is None:
                     if can_cache_local:
-                        self.session.unload_split()
+                        self.session.unload_split(remote=False)
                     front_stack = ExitStack()
                     try:
                         if needs_engram:
@@ -635,9 +642,15 @@ class ManagerNativeSplit:
                         front_stack.close()
                         raise
                     if can_cache_local:
+                        remote_eps = tuple(
+                            (peer.address[0], peer.address[1], peer.key)
+                            for peer, _ in remote_peers.values()
+                            if hasattr(peer, "address") and hasattr(peer, "key")
+                        )
                         self.session.set_resident_split(
                             local_key, local_native, front_stack,
                             model_id=s.model, arch=arch, context=s.context, kv=s.kv_cache,
+                            remote_peers=remote_eps,
                         )
                     else:
                         resources.callback(front_stack.close)
@@ -839,12 +852,12 @@ class ManagerNativeSplit:
                                and hasattr(self.session, "set_resident_split"))
             front_key = ("v1", model_id, s.cut, s.context, s.kv_cache,
                          str(engram or ""), str(rank_settings.expert_profile or ""),
-                         spec.identity if spec else "")
+                         bool(s.expert_prediction), spec.identity if spec else "")
             native = self.session.get_resident_split(front_key) if can_cache_front else None
             candidate = None
             if native is None:
                 if can_cache_front:
-                    self.session.unload_split()
+                    self.session.unload_split(remote=False)
                 front_stack = resources.enter_context(ExitStack())
                 ref_obj = None
                 if arch == "deepseek41":
@@ -877,6 +890,7 @@ class ManagerNativeSplit:
                 self.session.set_resident_split(
                     front_key, native, candidate.pop_all(),
                     model_id=s.model, arch=arch, context=s.context, kv=s.kv_cache,
+                    remote_peers=((s.host, s.port, s.key),),
                 )
             if messages is None:
                 yield ready, None, None, (), set(), False

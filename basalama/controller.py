@@ -382,7 +382,10 @@ class BasalamaController:
 
         st = self.session.status()
         reload = False
-        if st.get("model") == mid and (st.get("loaded") or st.get("phase") == "loading"):
+        _RUNTIME_ONLY_KEYS = frozenset({"tps-limit"})
+        prev_reload = {k: v for k, v in previous.items() if k not in _RUNTIME_ONLY_KEYS}
+        curr_reload = {k: v for k, v in merged.items() if k not in _RUNTIME_ONLY_KEYS}
+        if prev_reload != curr_reload and st.get("model") == mid and (st.get("loaded") or st.get("phase") == "loading"):
             reload = self.session.settings_changed(mid, payload.get("defer_reload"))
         result = self.local_model_view(mid)
         result.update(reload=reload, reload_pending=mid in self.session.pending_settings)
