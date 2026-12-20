@@ -383,7 +383,7 @@ def stream(app, payload, cancel=None):
             reason = detail
         elif "모델 미준비" in detail:
             reason = "작업기는 연결됐지만 후단 모델이 준비되지 않았습니다."
-        elif detail in ("후단 모델 준비 실패", "후단 모델 준비 시간 초과",
+        elif "MTP" in detail or detail in ("후단 모델 준비 실패", "후단 모델 준비 시간 초과",
                         "후단이 이 프리셋의 원격 준비를 허용하지 않습니다.", "후단 PC에서 다른 모델을 사용 중입니다.",
                         "분산 작업 종료를 확인하지 못했습니다."):
             reason = detail
