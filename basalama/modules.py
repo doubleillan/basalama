@@ -268,7 +268,16 @@ def library(catalog: ModelCatalog, *, refresh: bool = False) -> dict[str, list[d
     # Speculative / draft modules (mtp, dflash, dspark)
     for sub, method in (("mtp", "mtp"), ("dflash", "dflash"), ("dspark", "dspark")):
         for p in _walk_attachments(attachments / sub, (".gguf",)):
-            add("mtp", p, method)
+            extra: dict[str, Any] = {}
+            try:
+                head = _module_header(p) or {}
+                if head.get("arch"):
+                    extra["arch"] = head["arch"]
+                if head.get("mtp_expert_format"):
+                    extra["mtp_expert_format"] = head["mtp_expert_format"]
+            except (OSError, ValueError, struct.error):
+                pass
+            add("mtp", p, method, extra=extra or None)
 
     # Expert placement ranks: attachments/rank, shallow model folders (e.g. DeepSeek-1214/*.prof), and shipped data/profiles.
     from .config import REPO_ROOT

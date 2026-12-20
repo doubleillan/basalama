@@ -201,6 +201,7 @@ def read_gguf_header(path: str | Path) -> Optional[dict[str, Any]]:
         "embedding_length": meta.get(f"{arch}.embedding_length") if arch else None,
         "context_length": meta.get(f"{arch}.context_length") if arch else None,
         "mtp": meta.get(f"{arch}.nextn_predict_layers", 0) if arch else 0,
+        "mtp_expert_format": meta.get("illama.mtp.expert_format"),
         "stage": stage,
         "engram_embedded": engram_embedded,
         "ple_tensor": engram_tensor,

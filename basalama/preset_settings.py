@@ -113,11 +113,25 @@ def view(app, route):
             rmods = _remote_mods(last_pc_id)
             if isinstance(rmods, dict) and isinstance(rmods.get("mtp"), list):
                 def _pick_draft(method_name: str):
-                    return [
-                        {"id": r.get("filename") or r.get("id") or "", "label": r.get("label") or r.get("filename") or "",
-                         "compatibility": "compatible", "reason": f"{last_pc} 보유"}
-                        for r in rmods["mtp"] if r.get("method") == method_name and (r.get("filename") or r.get("id"))
-                    ]
+                    out = []
+                    for r in rmods["mtp"]:
+                        if r.get("method") != method_name or not (r.get("filename") or r.get("id")):
+                            continue
+                        compat = "compatible"
+                        reason = f"{last_pc} 보유"
+                        if method_name == "mtp" and plan.arch == "qwen4exp":
+                            r_arch = r.get("arch")
+                            r_fmt = r.get("mtp_expert_format")
+                            if r_arch and (r_arch != "qwen4exp-mtp" or (r_fmt and r_fmt != "q2_0")):
+                                compat = "incompatible"
+                                reason = "Basalt Qwen4Exp MTP는 Q2_0 사이드카(qwen4exp-mtp)만 지원합니다"
+                        out.append({
+                            "id": r.get("filename") or r.get("id") or "",
+                            "label": r.get("label") or r.get("filename") or "",
+                            "compatibility": compat,
+                            "reason": reason,
+                        })
+                    return out
                 mtp_rows = _pick_draft("mtp")
                 dflash_rows = _pick_draft("dflash")
                 dspark_rows = _pick_draft("dspark")

@@ -256,10 +256,11 @@ class ManagedWorker:
                     if req_mtp in (row.get("id"), row.get("label"), p.name, p.stem):
                         chosen = p
                         break
-                if chosen is not None and chosen.is_file():
-                    head = read_gguf_header(str(chosen)) or {}
-                    if head.get("arch") == "qwen4exp-mtp":
-                        mtp_path = chosen
+                require(chosen is not None and chosen.is_file(), "requested mtp module not found")
+                head = read_gguf_header(str(chosen)) or {}
+                require(head.get("arch") == "qwen4exp-mtp" and head.get("mtp_expert_format") == "q2_0",
+                        "unsupported mtp module")
+                mtp_path = chosen
             target = replace(s, model=model, cut=cut, context=context,
                              kv_cache=stage_model.parse_kv_cache(kv), segments=segments,
                              expert_prediction=exp_pred, expert_profile=rank_path, mtp_path=mtp_path)

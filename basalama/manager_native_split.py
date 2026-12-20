@@ -282,8 +282,13 @@ class ManagerNativeSplit:
     @staticmethod
     def _check_prepare_reply(reply):
         status = reply.get("status")
-        if reply.get("error") == "model or topology mismatch":
+        err = reply.get("error")
+        if err == "model or topology mismatch":
             raise StageError("후단의 허용 모델·레이어 범위·컨텍스트가 일치하지 않습니다.")
+        if err == "requested mtp module not found":
+            raise StageError("요청한 MTP 모듈 파일을 후단 PC에서 찾을 수 없습니다.")
+        if err == "unsupported mtp module":
+            raise StageError("선택한 MTP 모듈은 Basalt에서 지원하지 않습니다. Qwen4Exp는 Q2_0 사이드카(예: qwen3.8-flash-next-q2.gguf)만 지원합니다.")
         if status == "model_failed":
             raise StageError("후단 모델 준비 실패")
         if status == "worker_busy":
@@ -366,6 +371,8 @@ class ManagerNativeSplit:
             validate_peer_description(row, model=model_id, layers=layers, cut=s.cut, context=s.context, width=spec.width if spec else None)
         except StageError as exc:
             raise StageError("후단 모델·레이어 범위·컨텍스트가 일치하지 않습니다.") from exc
+        if s.rear_mtp and s.rear_mtp not in ("none", "auto") and not (isinstance(row.get("mtp_draft_max"), int) and row["mtp_draft_max"] > 0):
+            raise StageError("후단 PC에 신경망 MTP가 적재되지 않았습니다. Basalt Qwen4Exp MTP는 Q2_0 사이드카(예: qwen3.8-flash-next-q2.gguf)만 지원합니다.")
         # Return only fields checked above; do not echo arbitrary worker data
         # or the stage authentication key to the Manager.
         return {"rear_ready": True, "model": s.model, "front": [0, s.cut],
