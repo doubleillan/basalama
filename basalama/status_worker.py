@@ -27,7 +27,12 @@ from .stage_link import private_host
 STATUS_KEY = "BASALAMA_STATUS_KEY"
 STATUS_PATH = "/worker/health"
 CATALOG_PATH = "/worker/catalog"
+EXPERT_ACTIVITY_PATH = "/worker/expert-activity"
+EXPERT_RANKS_PATH = "/worker/expert-ranks"
+RANK_ASSETS_PATH = "/worker/rank-assets"
+REPORT_PATHS = (EXPERT_ACTIVITY_PATH, EXPERT_RANKS_PATH, RANK_ASSETS_PATH)
 MAX_BODY = 256 * 1024
+MAX_REPORT_BODY = 32 * 1024 * 1024
 MAX_SKEW = 300
 NONCE_HEADER = "X-Basalama-Status-Nonce"
 TIME_HEADER = "X-Basalama-Status-Time"
@@ -105,14 +110,26 @@ def read_catalog(url: str, key: bytes, timeout: float = 2.0) -> list[dict[str, A
     return _public_models(rows)
 
 
+def read_expert_report(url: str, path: str, key: bytes, timeout: float = 2.0) -> Any:
+    host, _ = _base_url(url)
+    private_host(host)
+    if path not in REPORT_PATHS:
+        raise ValueError("Unsupported worker expert report.")
+    data = _read_response(url, path, key, timeout)
+    if not isinstance(data, dict) or data.get("service") != "basalama-status" or "report" not in data:
+        raise ValueError("Unsupported worker expert response.")
+    return data["report"]
+
+
 def _read_response(url: str, path: str, key: bytes, timeout: float) -> Any:
     nonce, stamp = secrets.token_hex(32), str(int(time.time()))
     req = urllib.request.Request(url + path, headers={
         NONCE_HEADER: nonce, TIME_HEADER: stamp, MAC_HEADER: _mac(key, path, nonce, stamp),
     })
+    cap = MAX_REPORT_BODY if path in REPORT_PATHS else MAX_BODY
     try:
         with closing(_OPENER.open(req, timeout=timeout)) as resp:
-            raw = resp.read(MAX_BODY + 1)
+            raw = resp.read(cap + 1)
             signature = _one_header(resp.headers, MAC_HEADER)
     except urllib.error.HTTPError as exc:
         code = exc.code
@@ -120,7 +137,7 @@ def _read_response(url: str, path: str, key: bytes, timeout: float) -> Any:
         if code in (401, 403):
             raise ValueError("상태 조회 인증이 거부됐습니다 (키·허용 IP·시각 확인).") from None
         raise ValueError(f"상태 조회 서비스가 응답하지 않습니다 (HTTP {code}).") from None
-    if len(raw) > MAX_BODY or not re.fullmatch(r"[0-9a-f]{64}", signature):
+    if len(raw) > cap or not re.fullmatch(r"[0-9a-f]{64}", signature):
         raise ValueError("서명된 상태 응답이 아닙니다.")
     if not hmac.compare_digest(signature, _mac(key, path, nonce, stamp, body=raw)):
         raise ValueError("상태 응답 서명 불일치.")
@@ -236,11 +253,16 @@ class _StatusServer(ThreadingHTTPServer):
 
 
 def _make_server(host: str, port: int, allowed_host: str, key: bytes,
-                 name: str, telemetry=_local_status, catalog_provider=None, residency_provider=None) -> _StatusServer:
+                 name: str, telemetry=_local_status, catalog_provider=None, residency_provider=None,
+                 report_providers=None) -> _StatusServer:
     # Internal factory permits loopback only for in-process tests; production
     # must enter through make_status_server's strict LAN validation.
     nonce_lock = threading.Lock()
-    cache_locks = {path: threading.Lock() for path in (STATUS_PATH, CATALOG_PATH)}
+    providers = {path: provider for path, provider in (report_providers or {}).items() if path in REPORT_PATHS}
+    paths = {STATUS_PATH, *providers}
+    if catalog_provider is not None:
+        paths.add(CATALOG_PATH)
+    cache_locks = {path: threading.Lock() for path in paths}
     nonces: dict[str, float] = {}
     cached: dict[str, tuple[float, bytes]] = {}
 
@@ -272,7 +294,7 @@ def _make_server(host: str, port: int, allowed_host: str, key: bytes,
 
         def do_GET(self):
             path = self.path
-            if path != STATUS_PATH and (path != CATALOG_PATH or catalog_provider is None):
+            if path not in paths:
                 self._reply(404)
                 return
             if ("Transfer-Encoding" in self.headers
@@ -295,19 +317,19 @@ def _make_server(host: str, port: int, allowed_host: str, key: bytes,
                 if nonce in nonces:
                     self._reply(401)
                     return
-                if len(nonces) >= 1024:
+                if len(nonces) >= 4096:
                     now = time.monotonic()
                     for old, expiry in list(nonces.items()):
                         if expiry < now:
                             del nonces[old]
-                    if len(nonces) >= 1024:
+                    if len(nonces) >= 4096:
                         self._reply(503)
                         return
                 nonces[nonce] = time.monotonic() + 2 * MAX_SKEW + 1
             # Slow catalog refresh must not hold up independent status polling.
             with cache_locks[path]:
                 saved = cached.get(path)
-                max_age = 1.0 if path == STATUS_PATH else 5.0
+                max_age = 0.5 if path == EXPERT_ACTIVITY_PATH else 1.0 if path == STATUS_PATH else 5.0
                 if saved is None or time.monotonic() - saved[0] > max_age:
                     try:
                         if path == STATUS_PATH:
@@ -320,13 +342,23 @@ def _make_server(host: str, port: int, allowed_host: str, key: bytes,
                                     row["residency"] = residency_provider()
                                 except Exception:
                                     pass
-                        else:
+                        elif path == CATALOG_PATH:
                             row = {"service": "basalama-status", "models": _public_models(catalog_provider())}
+                        else:
+                            row = {"service": "basalama-status", "report": providers[path]()}
                         body = json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                     except Exception:
                         self._reply(503)
                         return
-                    if len(body) > MAX_BODY:
+                    if len(body) > MAX_BODY and path == STATUS_PATH and isinstance(row.get("residency"), dict):
+                        # Leave full expert samples available through the dedicated report.
+                        res = row["residency"]
+                        row["residency"] = {**res, "processes": [
+                            {key: value for key, value in process.items() if key != "placement"}
+                            for process in res.get("processes", [])
+                        ]}
+                        body = json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    if len(body) > (MAX_REPORT_BODY if path in REPORT_PATHS else MAX_BODY):
                         self._reply(503)
                         return
                     saved = cached[path] = (time.monotonic(), body)
@@ -337,7 +369,7 @@ def _make_server(host: str, port: int, allowed_host: str, key: bytes,
 
 
 def make_status_server(name: str | None, host: str, port: int, allow_host: str, key: bytes,
-                       catalog_provider=None, residency_provider=None) -> _StatusServer:
+                       catalog_provider=None, residency_provider=None, report_providers=None) -> _StatusServer:
     host = private_host(host)
     if isinstance(allow_host, str) and "," in allow_host:
         parts = [p.strip() for p in allow_host.split(",") if p.strip()]
@@ -354,7 +386,8 @@ def make_status_server(name: str | None, host: str, port: int, allow_host: str, 
     if len(name) > 100 or any(ord(ch) < 32 for ch in name):
         raise ValueError("잘못된 PC 이름입니다.")
     return _make_server(host, port, allowed_host, key, name,
-                        catalog_provider=catalog_provider, residency_provider=residency_provider)
+                        catalog_provider=catalog_provider, residency_provider=residency_provider,
+                        report_providers=report_providers)
 
 
 def main(argv=None) -> int:

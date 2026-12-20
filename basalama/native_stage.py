@@ -3,7 +3,7 @@
 Frames are length-prefixed and authenticated, not encrypted; use a private LAN
 or tunnel. Worker sessions own all KV state until released or until their idle
 lease expires and a new session successfully resets the native state. This is
-sequential greedy decoding, not speculative decoding.
+sequential decoding, not speculative decoding.
 """
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from collections import deque
 import hashlib
 import hmac
 import ipaddress
+import math
 import json
 import os
 import queue
@@ -35,6 +36,9 @@ LINK_PROTOCOL = 1
 MAX_FRAME = 2 * 1024 * 1024
 MAX_ROW = 512 * 1024
 MAX_TOKEN = 2**31 - 1
+MAX_PREFILL = 32
+PENALTY_WINDOW = 64
+SAMPLER_UNAVAILABLE = "샘플링 설정을 적용하려면 출력 구간의 분산 엔진을 업데이트하세요."
 MAX_LEASE_SECONDS = 86400
 RETIRED_SESSIONS = 256
 
@@ -69,6 +73,42 @@ def require(condition, message):
 def exact_int(value, low, high):
     require(type(value) is int and low <= value <= high, "invalid integer")
     return value
+
+
+def split_sampling(options):
+    """Normalize the sampler settings used by both Chat and the signed worker."""
+    require(type(options) is dict, "잘못된 분산 샘플링 옵션입니다.")
+    ranges = {
+        "temperature": (0, 100, 1.0), "top_p": (0, 1, 0.95),
+        "min_p": (0, 1, 0.0), "repeat_penalty": (0, 100, 1.0),
+        "presence_penalty": (-100, 100, 0.0), "frequency_penalty": (-100, 100, 0.0),
+        "dry_multiplier": (0, 5, 0.0), "dry_base": (1, 5, 1.75),
+    }
+    result = {}
+    for key, (lo, hi, default) in ranges.items():
+        value = options.get(key, default)
+        require(type(value) in (int, float) and lo <= value <= hi and math.isfinite(value)
+                and (key not in ("top_p", "repeat_penalty") or value > 0), f"잘못된 {key} 값입니다.")
+        result[key] = float(value)
+    top_k, seed = options.get("top_k", 20), options.get("seed")
+    dry_length = options.get("dry_allowed_length", 2)
+    require(type(top_k) is int and 0 <= top_k <= MAX_TOKEN, "잘못된 top_k 값입니다.")
+    require(type(dry_length) is int and 0 <= dry_length <= 64, "잘못된 dry_allowed_length 값입니다.")
+    require(seed is None or (type(seed) is int and 0 <= seed < 2**64), "잘못된 seed 값입니다.")
+    result.update(top_k=top_k, dry_allowed_length=dry_length,
+                  seed=secrets.randbits(64) if seed is None else seed)
+    return result
+
+
+def _prefill_limit(width, rows):
+    return min(rows, MAX_PREFILL, (MAX_FRAME - 4096) // (2 * width))
+
+
+def _prefill_rows(pos, tokens, context, limit):
+    require(type(tokens) is list and 1 <= len(tokens) <= limit, "invalid prefill size")
+    exact_int(pos, 0, context - len(tokens))
+    for token in tokens:
+        exact_int(token, 0, MAX_TOKEN)
 
 
 def _stage_process_env(command):
@@ -123,6 +163,16 @@ class NativeStage:
         try:
             with phase("STAGE_READY"):
                 fields = self._expect("STAGE_READY").split()
+                caps = fields.pop() if fields[-1].startswith("caps=") else ""
+                self.sampler = False
+                self.prefill = 1
+                if caps:
+                    try:
+                        sampler, prefill = map(int, caps[5:].split(","))
+                        self.sampler = bool(exact_int(sampler, 0, 1))
+                        self.prefill = exact_int(prefill, 1, MAX_PREFILL)
+                    except ValueError:
+                        raise StageError("invalid native capabilities") from None
                 if len(fields) == 6 and fields[1] == "1":
                     try:
                         lo, hi, width, context = map(int, fields[2:])
@@ -158,7 +208,7 @@ class NativeStage:
         # have a deadline even if the child stalls halfway through a line.
         try:
             while True:
-                raw = self.process.stdout.readline(2 * MAX_ROW + 128)
+                raw = self.process.stdout.readline(MAX_FRAME)
                 if not raw or not raw.endswith(b"\n"):
                     break
                 if raw.startswith(b"STAGE_"):
@@ -241,6 +291,28 @@ class NativeStage:
         except (ValueError, StageError):
             self.broken = True
             raise
+
+    def configure_sampler(self, pos, settings):
+        require(self.sampler, SAMPLER_UNAVAILABLE)
+        keys = ("temperature", "top_k", "top_p", "min_p", "repeat_penalty")
+        window = PENALTY_WINDOW if (settings["repeat_penalty"] != 1 or settings["presence_penalty"]
+                                    or settings["frequency_penalty"] or settings["dry_multiplier"]) else 0
+        penalties = ("presence_penalty", "frequency_penalty", "dry_multiplier", "dry_base", "dry_allowed_length")
+        values = [settings[key] for key in keys] + [window, settings["seed"], 0]
+        values.extend(settings[key] for key in penalties)
+        fields = self._call("SAMPLE_RUN " + " ".join(map(str, values)), "STAGE_SAMPLER").split()
+        require(fields == ["STAGE_SAMPLER", str(pos)], "native sampler position mismatch")
+
+    def prefill_segment(self, seg_idx, pos, tokens, hidden="-", *, emits_token=False):
+        require(0 <= seg_idx < len(self.segments), "invalid native segment")
+        _prefill_rows(pos, tokens, self.shape["context"], _prefill_limit(self.shape["width"], self.prefill))
+        encoded = " ".join(map(str, tokens))
+        fields = self._call(f"PREFILL {seg_idx} {pos} {len(tokens)} {encoded} {hidden}", "STAGE_PREFILL").split()
+        require(len(fields) == 4 and fields[1:3] == [str(pos), str(len(tokens))], "native prefill position mismatch")
+        if emits_token:
+            require(fields[3] == "-", "invalid native prefill reply")
+            return "-"
+        return valid_hidden(fields[3], len(tokens) * self.shape["width"])
 
     def reset(self):
         require(self._call("RESET", "STAGE_RESET") == "STAGE_RESET", "invalid reset reply")
@@ -334,6 +406,11 @@ class StageWorker:
             self.identity = {"protocol": 2, "model": model, "layers": layers,
                              "segments": [[lo, hi] for lo, hi in segs],
                              "width": native.shape["width"], "context": native.shape["context"]}
+        if getattr(native, "sampler", False) is True and self.segments[-1][1] == layers:
+            self.identity["sampler"] = True
+        prefill = getattr(native, "prefill", 1)
+        if type(prefill) is int and 1 < prefill <= MAX_PREFILL:
+            self.identity["prefill"] = prefill
         if lease_seconds is None:
             # Leave room for a peer doing its own bounded pipe write/read and
             # retrying the transport between two rear-stage operations.
@@ -412,6 +489,27 @@ class StageWorker:
                 hidden = "-"
             else:
                 hidden = valid_hidden(req["hidden"], self.identity["width"])
+        elif op == "sampler":
+            require(req.keys() == common | {"id", "pos", "settings"} and self.identity.get("sampler") is True,
+                    SAMPLER_UNAVAILABLE)
+            pos = exact_int(req["pos"], 0, self.identity["context"] - 1)
+            raw = req["settings"]
+            require(type(raw) is dict and type(raw.get("seed")) is int, "invalid sampler request")
+            settings = split_sampling(raw)
+            require(raw.keys() == settings.keys(), "invalid sampler request")
+        elif op == "prefill":
+            require(req.keys() == common | {"id", "seg", "pos", "tokens", "hidden"} and "prefill" in self.identity,
+                    "invalid prefill request")
+            seg = exact_int(req["seg"], 0, len(self.segments) - 1)
+            pos, tokens = req["pos"], req["tokens"]
+            width = self.identity["width"]
+            _prefill_rows(pos, tokens, self.identity["context"], _prefill_limit(width, self.identity["prefill"]))
+            seg_lo, seg_hi = self.segments[seg]
+            if seg_lo == 0:
+                require(req["hidden"] == "-", "invalid hidden-state encoding")
+                hidden = "-"
+            else:
+                hidden = valid_hidden(req["hidden"], len(tokens) * width)
         else:
             require(op in ("reset", "release"), "unknown operation")
             require(req.keys() == common | {"id"}, "invalid reset or release request")
@@ -431,7 +529,7 @@ class StageWorker:
                         if not self.recovery_failed:
                             self._renew()
                         return self.last_response
-                    if op == "step":
+                    if op in ("step", "step_seg", "prefill", "sampler"):
                         # The step already consumed this sequence. Let the
                         # old coordinator release it without reviving the lease.
                         return {"error": "worker lease expired", "consumed": True}
@@ -486,6 +584,31 @@ class StageWorker:
                         response = {"error": "native step failed; reset or restart required", "consumed": True}
                     else:
                         self.seg_pos[seg] += 1
+                        if seg == 0:
+                            self.pos = self.seg_pos[0]
+                elif op == "sampler":
+                    require(not self.poisoned and pos == self.seg_pos[-1], "wrong sampler position")
+                    try:
+                        self.native.configure_sampler(pos, settings)
+                    except (StageError, ValueError):
+                        self.poisoned = True
+                        response = {"error": "native sampler failed; reset or restart required", "consumed": True}
+                    else:
+                        response = {"configured": True}
+                elif op == "prefill":
+                    require(not self.poisoned and pos == self.seg_pos[seg], "wrong prefill position")
+                    try:
+                        out = self.native.prefill_segment(seg, pos, tokens, hidden, emits_token=seg_hi == self.layers)
+                        if seg_hi == self.layers:
+                            require(out == "-", "invalid native prefill reply")
+                        else:
+                            out = valid_hidden(out, len(tokens) * self.identity["width"])
+                    except (StageError, ValueError):
+                        self.poisoned = True
+                        response = {"error": "native prefill failed; reset or restart required", "consumed": True}
+                    else:
+                        response = {"hidden": out}
+                        self.seg_pos[seg] += len(tokens)
                         if seg == 0:
                             self.pos = self.seg_pos[0]
                 elif op in ("reset", "release"):
@@ -690,27 +813,30 @@ class Peer:
         return value
 
 
-def validate_peer_description(row, *, model, layers, cut, context, width=None):
-    """Check the signed v1 contract, optionally against the live front width."""
-    expected = dict(protocol=1, model=model, layers=layers, cut=cut, lo=cut, hi=layers, context=context)
-    require(type(row) is dict and row.keys() == expected.keys() | {"width"}
+def _peer_shape(row, expected, width):
+    require(type(row) is dict and set(expected) | {"width"} <= row.keys()
+            and row.keys() <= set(expected) | {"width", "sampler", "prefill"}
             and all(type(row[k]) is type(v) and row[k] == v for k, v in expected.items()),
             "model or topology mismatch")
     peer_width = row["width"]
     require(type(peer_width) is int and 1 <= peer_width <= MAX_ROW and (width is None or peer_width == width),
             "model or topology mismatch")
+    require("sampler" not in row or row["sampler"] is True, "invalid peer sampler capability")
+    if "prefill" in row:
+        exact_int(row["prefill"], 2, MAX_PREFILL)
+
+
+def validate_peer_description(row, *, model, layers, cut, context, width=None):
+    """Check the signed v1 contract, optionally against the live front width."""
+    expected = dict(protocol=1, model=model, layers=layers, cut=cut, lo=cut, hi=layers, context=context)
+    _peer_shape(row, expected, width)
 
 
 def validate_peer_segments(row, *, model, layers, segments, context, width=None):
     """Check a v2 multi-segment (or arbitrary-range) worker description."""
     expected_segs = [[int(lo), int(hi)] for lo, hi in segments]
     expected = dict(protocol=2, model=model, layers=layers, segments=expected_segs, context=context)
-    require(type(row) is dict and row.keys() == expected.keys() | {"width"}
-            and all(type(row[k]) is type(v) and row[k] == v for k, v in expected.items()),
-            "model or topology mismatch")
-    peer_width = row["width"]
-    require(type(peer_width) is int and 1 <= peer_width <= MAX_ROW and (width is None or peer_width == width),
-            "model or topology mismatch")
+    _peer_shape(row, expected, width)
 
 
 class PipelinePeer:
@@ -723,6 +849,8 @@ class PipelinePeer:
                                context=context, width=width)
         self.width = expected["width"]
         self.context = expected["context"]
+        self.sampler = expected.get("sampler", False)
+        self.prefill = expected.get("prefill", 1)
         self.session = secrets.token_hex(16)
         self.sequence = 0
         self.pending = None
@@ -766,6 +894,14 @@ class PipelinePeer:
         require(value.keys() == {"hidden"}, "invalid worker step reply")
         return valid_hidden(value["hidden"], self.width)
 
+    def configure_sampler(self, pos, settings):
+        require(self.sampler, SAMPLER_UNAVAILABLE)
+        require(self._op("sampler", pos=pos, settings=settings) == {"configured": True}, "invalid sampler reply")
+
+    def prefill_segment(self, seg_idx, pos, tokens, hidden="-", *, emits_token=False):
+        value = self._op("prefill", seg=seg_idx, pos=pos, tokens=tokens, hidden=hidden)
+        return _prefill_reply(value, len(tokens), self.width, emits_token)
+
     def reset(self, release=False):
         if self.closed:
             return
@@ -784,6 +920,43 @@ class PipelinePeer:
         ack_op, reply = recovered if recovered is not None else (target, self._op(target))
         require(reply.keys() == {"reset"} and reply["reset"] is True, "invalid worker reset reply")
         self.closed = ack_op == "release"
+
+
+def _prefill_reply(value, count, width, emits_token):
+    require(value.keys() == {"hidden"}, "invalid worker prefill reply")
+    if emits_token:
+        require(value["hidden"] == "-", "invalid worker prefill reply")
+        return "-"
+    return valid_hidden(value["hidden"], count * width)
+
+
+def _generate(coordinator, prompt, count, stop, check_cancel, sampling):
+    require(bool(prompt) and coordinator.pos == 0, "reset required before new prompt")
+    exact_int(count, 1, coordinator.context - len(prompt) + 1)
+    if sampling is not None:
+        require(coordinator.sampler, SAMPLER_UNAVAILABLE)
+    pos, end = 0, len(prompt) - 1
+    while pos < end:
+        if check_cancel:
+            check_cancel()
+        n = min(coordinator.prefill_limit, end - pos)
+        if n <= 1:
+            coordinator.step(prompt[pos])
+        else:
+            coordinator.prefill(prompt[pos:pos + n])
+        pos += n
+    if check_cancel:
+        check_cancel()
+    if sampling is not None:
+        coordinator.configure_sampler(sampling)
+    predicted = coordinator.step(prompt[-1])
+    for index in range(count):
+        yield predicted
+        if predicted in stop or index + 1 == count:
+            break
+        if check_cancel:
+            check_cancel()
+        predicted = coordinator.step(predicted)
 
 
 class PipelineCoordinator:
@@ -808,6 +981,24 @@ class PipelineCoordinator:
             if id(ep) not in seen:
                 seen.add(id(ep))
                 self._unique_endpoints.append(ep)
+        self.sampler = getattr(self.steps[-1][0], "sampler", False) is True
+        caps = (getattr(ep, "prefill", 1) for ep in self._unique_endpoints)
+        self.prefill_limit = _prefill_limit(width, min(cap if type(cap) is int else 1 for cap in caps))
+
+    def configure_sampler(self, settings):
+        self.steps[-1][0].configure_sampler(self.pos, settings)
+
+    def prefill(self, tokens):
+        require(not self.closed and not self.poisoned, "session closed or poisoned")
+        _prefill_rows(self.pos, tokens, self.context, self.prefill_limit)
+        hidden = "-"
+        try:
+            for ep, seg_idx, _, hi in self.steps:
+                hidden = ep.prefill_segment(seg_idx, self.pos, tokens, hidden, emits_token=hi == self.layers)
+        except BaseException:
+            self.poisoned = True
+            raise
+        self.pos += len(tokens)
 
     def step(self, token):
         require(not self.closed and not self.poisoned, "session closed or poisoned")
@@ -846,20 +1037,8 @@ class PipelineCoordinator:
         self.pos = 0
         self.poisoned = False
 
-    def generate(self, prompt, count, stop=(), *, check_cancel=None):
-        require(bool(prompt) and self.pos == 0, "reset required before new prompt")
-        exact_int(count, 1, self.context - len(prompt) + 1)
-        for token in prompt:
-            if check_cancel:
-                check_cancel()
-            predicted = self.step(token)
-        for index in range(count):
-            yield predicted
-            if predicted in stop or index + 1 == count:
-                break
-            if check_cancel:
-                check_cancel()
-            predicted = self.step(predicted)
+    def generate(self, prompt, count, stop=(), *, check_cancel=None, sampling=None):
+        yield from _generate(self, prompt, count, stop, check_cancel, sampling)
 
 
 class Coordinator:
@@ -872,6 +1051,11 @@ class Coordinator:
             expected = peer.call({"op": "describe"})
             validate_peer_description(expected, model=model, layers=layers, cut=cut,
                                       context=local["context"], width=local["width"])
+        self.context = local["context"]
+        self.sampler = expected.get("sampler", False)
+        local_prefill = getattr(native, "prefill", 1)
+        self.prefill_limit = _prefill_limit(local["width"], min(
+            local_prefill if type(local_prefill) is int else 1, expected.get("prefill", 1)))
         self.session = secrets.token_hex(16)
         self.sequence = 0
         self.pos = 0
@@ -913,9 +1097,25 @@ class Coordinator:
             raise StageError(value["error"])
         return value
 
+    def configure_sampler(self, settings):
+        require(self._op("sampler", pos=self.pos, settings=settings) == {"configured": True}, "invalid sampler reply")
+
+    def prefill(self, tokens):
+        require(not self.closed and not self.poisoned, "session closed or poisoned")
+        _prefill_rows(self.pos, tokens, self.context, self.prefill_limit)
+        width = self.native.shape["width"]
+        try:
+            hidden = valid_hidden(self.native.prefill_segment(0, self.pos, tokens), len(tokens) * width)
+            reply = self._op("prefill", seg=0, pos=self.pos, tokens=tokens, hidden=hidden)
+            _prefill_reply(reply, len(tokens), width, True)
+        except BaseException:
+            self.poisoned = True
+            raise
+        self.pos += len(tokens)
+
     def step(self, token):
         require(not self.closed and not self.poisoned, "session closed or poisoned")
-        exact_int(self.pos, 0, self.native.shape["context"] - 1)
+        exact_int(self.pos, 0, self.context - 1)
         exact_int(token, 0, MAX_TOKEN)
         try:
             hidden = valid_hidden(self.native.step(self.pos, token), self.native.shape["width"])
@@ -963,20 +1163,8 @@ class Coordinator:
         self.pos = 0
         self.poisoned = False
 
-    def generate(self, prompt, count, stop=(), *, check_cancel=None):
-        require(bool(prompt) and self.pos == 0, "reset required before new prompt")
-        exact_int(count, 1, self.native.shape["context"] - len(prompt) + 1)
-        for token in prompt:
-            if check_cancel:
-                check_cancel()
-            predicted = self.step(token)
-        for index in range(count):
-            yield predicted
-            if predicted in stop or index + 1 == count:
-                break
-            if check_cancel:
-                check_cancel()
-            predicted = self.step(predicted)
+    def generate(self, prompt, count, stop=(), *, check_cancel=None, sampling=None):
+        yield from _generate(self, prompt, count, stop, check_cancel, sampling)
 
 
 def main():

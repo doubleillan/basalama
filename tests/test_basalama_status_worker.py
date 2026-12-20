@@ -93,6 +93,20 @@ class StatusWorkerTests(unittest.TestCase):
                  "file_layers": [20, 48], "embedding_length": 5120, "structure": "moe", "expert_count": 16}
             ])
 
+    def test_expert_report_requires_authentication_and_does_not_change_worker(self):
+        report = Mock(return_value={"supported": True, "layers": [{"layer": 31, "tier": [0], "freq": [7]}]})
+        path = worker.EXPERT_ACTIVITY_PATH
+        server = worker._make_server("127.0.0.1", 0, "127.0.0.1", self.key, "rear",
+                                     self.telemetry, report_providers={path: report})
+        with _listener(server) as url:
+            self.assertEqual(self._response_code(url + path), 401)
+            self.assertEqual(self._response_code(self._request(url, path, method="POST")), 405)
+            report.assert_not_called()
+            result = worker._read_response(url, path, self.key, 2)
+            self.assertEqual(result["report"]["layers"][0]["layer"], 31)
+            report.assert_called_once_with()
+            self.telemetry.assert_not_called()
+
     def test_signature_is_scoped_to_route_and_payload(self):
         with _listener(self._server()) as url:
             nonce, stamp = secrets.token_hex(32), str(int(time.time()))

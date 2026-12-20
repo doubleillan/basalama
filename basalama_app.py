@@ -1047,7 +1047,7 @@ def main(argv: list[str] | None = None) -> int:
         reload_native_worker(worker_config, strict=args.native_worker_config is not None)
     chat.UNIFIED_CONTROLLER = controller
 
-    api_server = make_api_server(controller.session, "127.0.0.1", args.api_port, controller=controller)
+    api_server = make_api_server(controller.session, "127.0.0.1", args.api_port)
     chat.LOCAL_API_BASE = f"http://127.0.0.1:{api_server.server_port}"
     chat.ensure_store()
 
