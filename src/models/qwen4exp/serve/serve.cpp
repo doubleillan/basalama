@@ -325,8 +325,8 @@ bool Engine::init_network_stage() {
     if (raw_role == 0 && !has_segments) return true;
     const double raw_cut = basalt::core::exp_flag("network-cut", 0);
     if (!o.serve || o.batch > 0 || !split_devs.empty() || multi_gpu ||
-        peer.valid() || !xpeers.empty() || mtp_on || df_on || dm_on || o.vram_elastic || o.adapt_every > 0) {
-        basalt::log::error("basalt stage", "needs single GPU, no draft or adaptive/elastic mode");
+        peer.valid() || !xpeers.empty() || mtp_on || df_on || dm_on || o.vram_elastic) {
+        basalt::log::error("basalt stage", "needs single GPU, no draft or elastic mode");
         return false;
     }
     network_segments_.clear();
@@ -431,6 +431,82 @@ int Engine::network_stage_loop() {
     std::array<int32_t, basalt::kernels::kVerifySegMaxT> tokens{}, picks{};
     bool activity_on = false;
     auto last_activity = std::chrono::steady_clock::time_point{};
+    int64_t adapt_win = 0;
+    auto maybe_adapt = [&] {
+        if (o.adapt_every <= 0 || drive.d.usage.empty()) return;
+        apply_pending(false);
+        if (++adapt_win % o.adapt_every == 0 && pending.empty()) {
+            if (adapt() && !pending.empty()) res_upload();
+        }
+    };
+    auto b64_encode_bf16 = [](const float* src, size_t n_floats, std::string& out) {
+        static constexpr char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const size_t n_bytes = n_floats * 2;
+        out.clear();
+        out.reserve(2 + ((n_bytes + 2) / 3) * 4);
+        out.append("b:");
+        auto byte_at = [&](size_t idx) -> uint8_t {
+            uint32_t u = 0;
+            std::memcpy(&u, src + (idx >> 1), 4);
+            // Round-to-nearest-even FP32 -> BF16 (upper 16 bits)
+            const uint32_t rounding = 0x7FFFu + ((u >> 16) & 1u);
+            const uint16_t bf = (uint16_t) ((u + rounding) >> 16);
+            return (idx & 1) == 0 ? (uint8_t) (bf & 0xFFu) : (uint8_t) (bf >> 8);
+        };
+        for (size_t i = 0; i < n_bytes; i += 3) {
+            const uint32_t b0 = byte_at(i);
+            const bool has1 = i + 1 < n_bytes;
+            const bool has2 = i + 2 < n_bytes;
+            const uint32_t b1 = has1 ? byte_at(i + 1) : 0;
+            const uint32_t b2 = has2 ? byte_at(i + 2) : 0;
+            const uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push_back(kTab[(triple >> 18) & 63]);
+            out.push_back(kTab[(triple >> 12) & 63]);
+            out.push_back(has1 ? kTab[(triple >> 6) & 63] : '=');
+            out.push_back(has2 ? kTab[triple & 63] : '=');
+        }
+    };
+    auto b64_decode_bf16 = [](const std::string& in, float* dst, size_t n_floats) -> bool {
+        if (in.size() < 2 || in[0] != 'b' || in[1] != ':') return false;
+        const size_t slen = in.size() - 2;
+        if (slen % 4 != 0) return false;
+        const size_t expected_bytes = n_floats * 2;
+        auto val = [](char c) -> int {
+            if (c >= 'A' && c <= 'Z') return c - 'A';
+            if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+            if (c >= '0' && c <= '9') return c - '0' + 52;
+            if (c == '+') return 62;
+            if (c == '/') return 63;
+            return -1;
+        };
+        size_t pad = 0;
+        if (slen >= 1 && in[in.size() - 1] == '=') ++pad;
+        if (slen >= 2 && in[in.size() - 2] == '=') ++pad;
+        if ((slen / 4) * 3 - pad != expected_bytes) return false;
+        size_t out_i = 0;
+        uint8_t lo_byte = 0;
+        auto push_byte = [&](uint8_t b) {
+            if ((out_i & 1) == 0) {
+                lo_byte = b;
+            } else {
+                const uint32_t u = (uint32_t) ((uint16_t) lo_byte | ((uint16_t) b << 8)) << 16;
+                std::memcpy(dst + (out_i >> 1), &u, 4);
+            }
+            ++out_i;
+        };
+        for (size_t p = 2; p < in.size(); p += 4) {
+            const int v0 = val(in[p]), v1 = val(in[p + 1]);
+            const bool p2 = in[p + 2] == '=', p3 = in[p + 3] == '=';
+            const int v2 = p2 ? 0 : val(in[p + 2]);
+            const int v3 = p3 ? 0 : val(in[p + 3]);
+            if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return false;
+            const uint32_t t = ((uint32_t) v0 << 18) | ((uint32_t) v1 << 12) | ((uint32_t) v2 << 6) | (uint32_t) v3;
+            push_byte((uint8_t) ((t >> 16) & 0xFFu));
+            if (!p2) push_byte((uint8_t) ((t >> 8) & 0xFFu));
+            if (!p3) push_byte((uint8_t) (t & 0xFFu));
+        }
+        return out_i == expected_bytes;
+    };
     auto report_activity = [&] {
         std::vector<uint8_t> homes;
         std::vector<uint32_t> counts;
@@ -451,6 +527,7 @@ int Engine::network_stage_loop() {
         }
         if (line == "RESET") {
             std::string e;
+            apply_pending(true);
             bool ok = !poisoned;
             for (size_t seg = 0; ok && seg < n_seg; ++seg) {
                 ok = network_ver(seg).wait_commit(e);
@@ -515,6 +592,7 @@ int Engine::network_stage_loop() {
             }
             next_pos[(size_t) seg_idx] += keep;
             pending_rows[(size_t) seg_idx] = 0;
+            maybe_adapt();
             std::printf("STAGE_COMMIT %lld\n", (long long) next_pos[(size_t) seg_idx]);
             std::fflush(stdout);
             continue;
@@ -539,11 +617,22 @@ int Engine::network_stage_loop() {
         const bool emits_token = seg_hi == g.n_layers;
         auto* raw_in = reinterpret_cast<uint8_t*>(network_hand_in_host_);
         auto* raw_out = reinterpret_cast<uint8_t*>(network_hand_out_host_);
-        if (!needs_in ? data != "-" : data.size() != hand_bytes * 2) {
-            reject("handoff byte count mismatch");
-            continue;
-        }
-        if (needs_in) {
+        if (!needs_in) {
+            if (data != "-") {
+                reject("handoff byte count mismatch");
+                continue;
+            }
+        } else if (data.rfind("b:", 0) == 0) {
+            const size_t n_floats = hand_bytes / sizeof(float);
+            bool valid = b64_decode_bf16(data, network_hand_in_host_, n_floats);
+            for (size_t i = 0; valid && i < n_floats; ++i)
+                valid = std::isfinite(network_hand_in_host_[i]);
+            if (!valid) { reject("invalid handoff values"); continue; }
+        } else {
+            if (data.size() != hand_bytes * 2) {
+                reject("handoff byte count mismatch");
+                continue;
+            }
             auto digit = [](char c) -> int { return c >= '0' && c <= '9' ? c - '0' :
                                                    c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
             bool valid = true;
@@ -619,15 +708,11 @@ int Engine::network_stage_loop() {
             for (int t = 0; t < rows; ++t) pending_tokens[(size_t) seg_idx][(size_t) t] = tokens[t];
         } else {
             next_pos[(size_t) seg_idx] += rows;
+            if (!prefill) maybe_adapt();
         }
         if (emits_token && !prefill && !keep_sampling) sampling = default_sampling();
         if (!emits_token) {
-            constexpr char hex[] = "0123456789abcdef";
-            data.resize(hand_bytes * 2);
-            for (size_t i = 0; i < hand_bytes; ++i) {
-                data[2*i] = hex[raw_out[i] >> 4];
-                data[2*i+1] = hex[raw_out[i] & 15];
-            }
+            b64_encode_bf16(network_hand_out_host_, hand_bytes / sizeof(float), data);
         } else {
             data = "-";
         }

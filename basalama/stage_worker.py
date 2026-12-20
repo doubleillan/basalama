@@ -43,7 +43,7 @@ def prepare(config, settings, catalog):
             ref_obj = resources.enter_context(ref)
             manifest = ref_obj.manifest_path
             command = stage_model.command(engine, manifest, settings, True, 128, legacy=True, segments=segments,
-                                          spec_window=8)
+                                          spec_window=16)
             stage_engine_options(command, model, settings, layers, cache, legacy=True, rear=not needs_engram)
             native = NativeStage(command, 3, timeout=900)
             if hasattr(ref_obj, "release_ram_mappings"):
@@ -60,7 +60,7 @@ def prepare(config, settings, catalog):
             ref_obj = resources.enter_context(ref)
             manifest = ref_obj.manifest_path
         command = stage_model.command(engine, manifest, settings, True, 128, legacy=spec is None,
-                                      spec_window=8 if spec is None else 1)
+                                      spec_window=16 if spec is None else 1)
         stage_engine_options(command, model, settings, layers, cache, legacy=spec is None, rear=True)
         native = NativeStage(command, 2, timeout=900)
         if ref_obj is not None and hasattr(ref_obj, "release_ram_mappings"):

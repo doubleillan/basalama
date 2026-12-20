@@ -8,6 +8,7 @@ sequential decoding, not speculative decoding.
 from __future__ import annotations
 
 import argparse
+import base64
 import binascii
 from collections import deque
 import hashlib
@@ -33,7 +34,7 @@ else:
     from stage_trace import phase, mark
 
 LINK_PROTOCOL = 1
-MAX_FRAME = 2 * 1024 * 1024
+MAX_FRAME = 8 * 1024 * 1024
 MAX_ROW = 512 * 1024
 MAX_TOKEN = 2**31 - 1
 MAX_PREFILL = 32
@@ -356,7 +357,19 @@ class NativeStage:
 
 
 def valid_hidden(value, width):
-    require(isinstance(value, str) and len(value) == width * 2, "hidden-state size mismatch")
+    require(isinstance(value, str), "hidden-state size mismatch")
+    if value.startswith("b:"):
+        b64 = value[2:]
+        expected_bytes = width // 2
+        expected_len = ((expected_bytes + 2) // 3) * 4
+        require(len(b64) == expected_len, "hidden-state size mismatch")
+        try:
+            raw = base64.b64decode(b64, validate=True)
+        except (binascii.Error, ValueError):
+            raise StageError("invalid hidden-state encoding") from None
+        require(len(raw) == expected_bytes, "hidden-state size mismatch")
+        return value
+    require(len(value) == width * 2, "hidden-state size mismatch")
     try:
         binascii.unhexlify(value)
     except ValueError:

@@ -612,7 +612,7 @@ class ManagerNativeSplit:
                         ref_obj = front_stack.enter_context(ref)
                         manifest = ref_obj.manifest_path
                         cmd = stage_model.command(engine, manifest, s, not needs_engram, count,
-                                                  legacy=True, segments=local_segs, spec_window=8) + engine_options
+                                                  legacy=True, segments=local_segs, spec_window=16) + engine_options
                         if cancel:
                             cancel()
                         local_native = front_stack.enter_context(
@@ -844,7 +844,7 @@ class ManagerNativeSplit:
                     )
                     manifest = ref_obj.manifest_path
                 cmd = stage_model.command(engine, manifest, s, False, count, legacy=spec is None,
-                                          spec_window=8 if spec is None else 1)
+                                          spec_window=16 if spec is None else 1)
                 cmd += engine_options
                 if cancel:
                     cancel()
