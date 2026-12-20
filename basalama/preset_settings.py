@@ -250,9 +250,12 @@ def view(app, route):
     kv_fields = {"kv-cache": kv_k}
     if kv_v:
         kv_fields["kv-cache-v"] = kv_v
+    split_res = getattr(getattr(app, "session", None), "_split_resident", None)
+    is_loaded = isinstance(split_res, dict) and split_res.get("model_id") == plan.model
     return {
         "route_model": route,
         "model": plan.model,
+        "loaded": bool(is_loaded),
         "native": True,
         "draft": model.get("arch") == "qwen4exp",
         "draft_max": 15,

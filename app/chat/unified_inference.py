@@ -111,9 +111,16 @@ class UnifiedNodes(InferenceNodes):
         model = self.resolve_model(node_id, model)
         name = model.removeprefix("illama/")
         if model.startswith(preset_chat.PREFIX):
-            # No model load on selection. Resolve again at send time against the current saved rows.
             try:
-                preset_chat.resolve(controller(), model)
+                app = controller()
+                plan = preset_chat.resolve(app, model)
+                ctx = chat_context(options)
+                if ctx is not None:
+                    from dataclasses import replace
+                    plan = replace(plan, context=ctx)
+                if not plan.is_pipeline:
+                    self.report(progress, "loading", engine="basalama-split", runtime_model=plan.model)
+                    preset_chat.prepare(app, plan)
             except preset_chat.PresetError as exc:
                 raise self.Error(str(exc)) from None
             return {"reused": False}
@@ -164,7 +171,8 @@ class UnifiedNodes(InferenceNodes):
     def call(self, node_id, payload, timeout=600, progress=None):
         payload = {**payload, "model": self.resolve_model(node_id, payload["model"])}
         with reservation(self):
-            self.ensure_model(node_id, payload["model"], progress, payload.get("options"))
+            if not payload["model"].startswith(preset_chat.PREFIX):
+                self.ensure_model(node_id, payload["model"], progress, payload.get("options"))
             return self.provider("/api/chat", payload, timeout)
 
 
@@ -183,7 +191,8 @@ class UnifiedRuntime:
             }
             for m in sorted(models_dict.values(), key=lambda x: x["id"].casefold())
         ]
-        loaded = [st["model"]] if st.get("loaded") and st.get("model") else []
+        active_id = st.get("split_route") or st.get("model") or ""
+        loaded = [active_id] if st.get("loaded") and active_id else []
         return {
             "managed": True,
             "configured": True,

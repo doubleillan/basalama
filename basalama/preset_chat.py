@@ -35,6 +35,7 @@ class Layout:
     spec_lookup: bool = True
     draft_target: int | None = None
     mtp_module: str | None = None
+    route: str = ""
 
     def segments_by_pc(self):
         return dict(self.pc_segments)
@@ -171,7 +172,25 @@ def resolve(app, route):
         raise PresetError("저장된 분산 프리셋을 찾을 수 없습니다. 모델 목록을 새로 고치세요.")
     pid = route.removeprefix(PREFIX)
     preset = next((p for p in app.presets.list_presets() if isinstance(p, dict) and p.get("id") == pid), None)
-    return layout(app, preset)
+    return replace(layout(app, preset), route=route)
+
+
+def prepare(app, plan):
+    """Preload a classic two-PC distributed preset (front + rear in parallel)."""
+    if plan.is_pipeline:
+        return None
+    split = runtime(app, plan)
+    try:
+        if plan.engram_id:
+            split_engram.apply(app.catalog, app.catalog.get(plan.model) or {}, plan.engram_id, plan.cut)
+        if plan.rank_id:
+            split_rank.resolve(app.catalog, app.catalog.get(plan.model) or {}, plan.rank_id)
+    except (split_engram.SplitEngramError, split_rank.SplitRankError) as exc:
+        raise PresetError(str(exc)) from None
+    try:
+        return split.prepare(plan)
+    except StageError as exc:
+        raise PresetError(str(exc)) from None
 
 
 def _peer_hosts(app, plan, stage_port):

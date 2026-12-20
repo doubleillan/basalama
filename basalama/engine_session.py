@@ -1028,9 +1028,42 @@ class BasalamaEngineSession:
                 return None
             return native if entry.get("key") == key else None
 
+    def unload_solo_if_idle(self) -> bool:
+        """Unload an idle standalone engine without touching split residency."""
+        if not self._gen_lock.acquire(blocking=False):
+            return False
+        try:
+            with self._lock:
+                proc, stack = self._proc, self._stack
+                if proc is None or proc.poll() is not None:
+                    return False
+                self._vision = self._vision_config = None
+                self._proc = self._stack = self._messages = self._tokenizer = self.state = None
+                self.phase = "idle"
+                self._expert_activity = None
+                self.active_modules = {}
+                self.last_error = self.last_request_error = ""
+                self._pause_event.set()
+                self._clear_live_job()
+                self._exact_record = None
+                with self._control_lock:
+                    self._native_live_control = False
+                    self._native_exact_continue = False
+                    self._native_literal_input = False
+                    self._input_last = None
+                try:
+                    self._close_process(proc)
+                finally:
+                    if stack is not None:
+                        stack.close()
+                return True
+        finally:
+            self._gen_lock.release()
+
     def set_resident_split(self, key: tuple[Any, ...], native, stack: ExitStack, *,
                            model_id: str, arch: str, context: int, kv: str,
-                           remote_peers: tuple[tuple[str, int, bytes], ...] = ()) -> None:
+                           remote_peers: tuple[tuple[str, int, bytes], ...] = (),
+                           route: str = "") -> None:
         with self._lock:
             old = self._split_resident
             self._split_resident = {
@@ -1042,6 +1075,7 @@ class BasalamaEngineSession:
                 "context": context,
                 "kv": kv,
                 "remote_peers": tuple(remote_peers or ()),
+                "route": route,
             }
         if old is not None and old.get("stack") is not stack:
             try:
@@ -1113,6 +1147,7 @@ class BasalamaEngineSession:
                 "loaded": solo_loaded or split_alive,
                 "phase": self.phase if solo_loaded else ("ready" if split_alive else self.phase),
                 "model": self.state.model_id if solo_loaded else (split_entry["model_id"] if split_alive else ""),
+                "split_route": split_entry.get("route", "") if split_alive else "",
                 "engram": Path(self.state.engram_path).name if solo_loaded else "",
                 "context": self.state.context if solo_loaded else (split_entry["context"] if split_alive else 0),
                 "kv": self.state.kv if solo_loaded else (split_entry["kv"] if split_alive else ""),

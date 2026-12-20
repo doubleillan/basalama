@@ -2802,7 +2802,7 @@ mathToolsToggle.addEventListener("change", saveCurrentChat);
 themeSelect.addEventListener("change", () => applyTheme(themeSelect.value));
 let chatCtxDirty = false;
 function markChatCtxDirty() {
-  if (!(modelSelect.value || "").startsWith("illama/")) return;
+  if (!(modelSelect.value || "").startsWith("illama/") && !(modelSelect.value || "").startsWith("saved-preset/")) return;
   chatCtxDirty = true;
   if (typeof window.__markRunSettingsDirty === "function") window.__markRunSettingsDirty("컨텍스트 변경됨 · 적용을 눌러 반영");
   else setStatus("컨텍스트 저장됨 · 실행 설정의 적용 버튼을 누르면 반영됩니다");
@@ -2853,7 +2853,7 @@ const runSettingsBox = document.getElementById("modelRunSettings");
 let runSettingsTicket = 0;
 async function applyChatContext() {
   const model=modelSelect.value;
-  if(!model.startsWith('illama/'))return;
+  if(!model.startsWith('illama/') && !model.startsWith('saved-preset/'))return;
   try {
     const view=await runSettingsRequest({model});
     if(!view.loaded)return;
@@ -3152,7 +3152,7 @@ function renderRunSettings(view) {
       }
       if (ctxWasDirty) {
         chatCtxDirty = false;
-        if (!result.reload && !result.reload_pending && !route.startsWith("saved-preset/")) await applyChatContext();
+        if (!result.reload && !result.reload_pending) await applyChatContext();
       }
       formDirty = false;
       if(modelSelect.value!==route)return;

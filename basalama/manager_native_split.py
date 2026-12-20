@@ -530,6 +530,8 @@ class ManagerNativeSplit:
         s = self.settings
         t_load_start = time.perf_counter_ns()
         with ExitStack() as resources:
+            if hasattr(self.session, "unload_solo_if_idle"):
+                self.session.unload_solo_if_idle()
             config, catalog = resources.enter_context(self.session.reserve_idle_engine())
             engine = config.default_engine_exe
             if engine is None or not engine.is_file():
@@ -650,7 +652,7 @@ class ManagerNativeSplit:
                         self.session.set_resident_split(
                             local_key, local_native, front_stack,
                             model_id=s.model, arch=arch, context=s.context, kv=s.kv_cache,
-                            remote_peers=remote_eps,
+                            remote_peers=remote_eps, route=getattr(plan, "route", ""),
                         )
                     else:
                         resources.callback(front_stack.close)
@@ -746,6 +748,8 @@ class ManagerNativeSplit:
                 nonlocal local
                 if cancel:
                     cancel()
+                if hasattr(self.session, "unload_solo_if_idle"):
+                    self.session.unload_solo_if_idle()
                 config, catalog = resources.enter_context(self.session.reserve_idle_engine())
                 engine = config.default_engine_exe
                 if engine is None or not engine.is_file():
@@ -891,6 +895,7 @@ class ManagerNativeSplit:
                     front_key, native, candidate.pop_all(),
                     model_id=s.model, arch=arch, context=s.context, kv=s.kv_cache,
                     remote_peers=((s.host, s.port, s.key),),
+                    route=getattr(plan, "route", ""),
                 )
             if messages is None:
                 yield ready, None, None, (), set(), False
