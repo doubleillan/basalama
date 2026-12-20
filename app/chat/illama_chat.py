@@ -2979,7 +2979,6 @@ function renderRunSettings(view) {
       if(kind==='mmproj' && view.modules?.mmproj_supported===false)continue;
       if(!Array.isArray(view.modules?.[kind]))continue;
       const list=view.modules[kind];
-      if((kind==='dflash'||kind==='dspark') && list.length===0)continue;
       const control=choice(kind+'-module',list.map(x=>x.id),own[kind+'-module']??view.modules['default_'+kind]??'none');
       control.prepend(new Option('없음','none'));for(const opt of control.options){const m=list.find(x=>x.id===opt.value);if(m)opt.textContent=m.label;}
       if(kind==='mmproj' && view.modules.mmproj_registration_supported) {
@@ -3026,12 +3025,28 @@ function renderRunSettings(view) {
       c.value = currentVal || "none";
       return c;
     };
-    if (view.modules.mtp_target) {
-      const t = view.modules.mtp_target;
+    const distDraftSelects = [];
+    for (const [kind, targetKey, curKey, defKey, title] of [
+      ['mtp', 'mtp_target', 'current_mtp_id', 'default_mtp', 'MTP 모듈'],
+      ['dflash', 'dflash_target', 'current_dflash_id', 'default_dflash', 'DFlash 모듈'],
+      ['dspark', 'dspark_target', 'current_dspark_id', 'default_dspark', 'DSpark 모듈'],
+    ]) {
+      const t = view.modules[targetKey];
+      if (!t) continue;
       const tag = `${t.pc_name} · ${t.layer_label}${t.offline ? ' · 오프라인' : ''}`;
-      const c = makeDistSelect(view.modules.mtp, view.modules.current_mtp_id ?? view.modules.default_mtp ?? 'none', "data-dist-mod", "mtp", !t.disabled);
+      const c = makeDistSelect(view.modules[kind], view.modules[curKey] ?? view.modules[defKey] ?? 'none', "data-dist-mod", kind, !t.disabled);
       if (t.offline || t.disabled) c.disabled = true;
-      modSec.grid.append(row(`MTP 모듈 (${tag})`, c));
+      distDraftSelects.push(c);
+      modSec.grid.append(row(`${title} (${tag})`, c));
+    }
+    for (const sel of distDraftSelects) {
+      sel.addEventListener('change', () => {
+        if (sel.value && sel.value !== 'none') {
+          for (const other of distDraftSelects) {
+            if (other !== sel && !other.disabled) other.value = 'none';
+          }
+        }
+      });
     }
     if (view.modules.mmproj_target) {
       const t = view.modules.mmproj_target;

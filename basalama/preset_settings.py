@@ -99,25 +99,37 @@ def view(app, route):
     if hasattr(app, "local_model_view") and callable(app.local_model_view):
         solo = app.local_model_view(plan.model)
         solo_mods = dict(solo.get("modules") or {})
-        saved_mtp = (preset.get("engine_settings") or {}).get("mtp-module") or "none"
+        saved_eng = preset.get("engine_settings") or {}
+        saved_mtp = saved_eng.get("mtp-module") or "none"
+        saved_dflash = saved_eng.get("dflash-module") or "none"
+        saved_dspark = saved_eng.get("dspark-module") or "none"
         mtp_enabled = plan.arch == "qwen4exp"
         mtp_offline = False
         if last_pc_id == "local":
             mtp_rows = _strip_paths(solo_mods.get("mtp") or [])
+            dflash_rows = _strip_paths(solo_mods.get("dflash") or [])
+            dspark_rows = _strip_paths(solo_mods.get("dspark") or [])
         else:
             rmods = _remote_mods(last_pc_id)
             if isinstance(rmods, dict) and isinstance(rmods.get("mtp"), list):
-                raw_mtp = [r for r in rmods["mtp"] if r.get("method") == "mtp"]
-                mtp_rows = [
-                    {"id": r.get("filename") or r.get("id") or "", "label": r.get("label") or r.get("filename") or "",
-                     "compatibility": "compatible", "reason": f"{last_pc} 보유"}
-                    for r in raw_mtp if (r.get("filename") or r.get("id"))
-                ]
+                def _pick_draft(method_name: str):
+                    return [
+                        {"id": r.get("filename") or r.get("id") or "", "label": r.get("label") or r.get("filename") or "",
+                         "compatibility": "compatible", "reason": f"{last_pc} 보유"}
+                        for r in rmods["mtp"] if r.get("method") == method_name and (r.get("filename") or r.get("id"))
+                    ]
+                mtp_rows = _pick_draft("mtp")
+                dflash_rows = _pick_draft("dflash")
+                dspark_rows = _pick_draft("dspark")
             else:
                 mtp_offline = True
-                mtp_rows = []
+                mtp_rows, dflash_rows, dspark_rows = [], [], []
         if saved_mtp not in ("none", "", "auto") and not any(r.get("id") == saved_mtp for r in mtp_rows):
             mtp_rows = [*mtp_rows, {"id": saved_mtp, "label": saved_mtp, "compatibility": "compatible", "reason": ""}]
+        if saved_dflash not in ("none", "", "auto") and not any(r.get("id") == saved_dflash for r in dflash_rows):
+            dflash_rows = [*dflash_rows, {"id": saved_dflash, "label": saved_dflash, "compatibility": "compatible", "reason": ""}]
+        if saved_dspark not in ("none", "", "auto") and not any(r.get("id") == saved_dspark for r in dspark_rows):
+            dspark_rows = [*dspark_rows, {"id": saved_dspark, "label": saved_dspark, "compatibility": "compatible", "reason": ""}]
 
         mmproj_offline = False
         if first_pc_id == "local":
@@ -136,11 +148,17 @@ def view(app, route):
 
         public = {
             "mtp": mtp_rows,
+            "dflash": dflash_rows,
+            "dspark": dspark_rows,
             "mmproj": mmproj_rows,
             "engram": _strip_paths(solo_mods.get("engram") or []),
             "rank": _strip_paths(solo_mods.get("rank") or []),
             "current_mtp_id": saved_mtp,
+            "current_dflash_id": saved_dflash,
+            "current_dspark_id": saved_dspark,
             "default_mtp": solo_mods.get("default_mtp", "none"),
+            "default_dflash": "none",
+            "default_dspark": "none",
             "default_mmproj": solo_mods.get("default_mmproj", "none"),
             "default_engram": chosen_engram or solo_mods.get("default_engram", "none"),
             "default_rank": chosen_rank or solo_mods.get("default_rank", "auto"),
@@ -149,11 +167,11 @@ def view(app, route):
             "mmproj_load_modes": solo_mods.get("mmproj_load_modes", ["sequential", "resident"]),
             "default_mmproj_load_mode": solo_mods.get("default_mmproj_load_mode", "sequential"),
         }
+        last_target_base = {"pc_name": last_pc, "layer_label": f"{last_row['start']}–{last_row['end'] - 1}층", "offline": mtp_offline}
         if mtp_enabled:
-            public["mtp_target"] = {
-                "pc_name": last_pc, "layer_label": f"{last_row['start']}–{last_row['end'] - 1}층",
-                "disabled": False, "offline": mtp_offline,
-            }
+            public["mtp_target"] = {**last_target_base, "disabled": False}
+        public["dflash_target"] = {**last_target_base, "disabled": True}
+        public["dspark_target"] = {**last_target_base, "disabled": True}
         if mmproj_rows and not model.get("vision_embedded"):
             public["mmproj_target"] = {
                 "pc_name": first_pc, "layer_label": f"{first_row['start']}–{first_row['end'] - 1}층",
@@ -279,16 +297,20 @@ def save(app, route, settings):
 
     if "distributed_modules" in settings:
         groups = settings["distributed_modules"]
-        if not isinstance(groups, dict) or not groups or not set(groups) <= {"engram", "rank", "mtp"}:
+        if not isinstance(groups, dict) or not groups or not set(groups) <= {"engram", "rank", "mtp", "dflash", "dspark"}:
             raise ValueError("이 분산 프리셋에서는 지원되는 모듈만 변경할 수 있습니다.")
-        if "mtp" in groups:
-            mtp_val = groups["mtp"]
-            if not isinstance(mtp_val, str):
-                raise ValueError("후단 MTP 선택을 확인하십시오.")
-            if mtp_val in ("", "none", "auto"):
-                engine_settings["mtp-module"] = "none"
-            else:
-                engine_settings["mtp-module"] = mtp_val
+        for dk in ("mtp", "dflash", "dspark"):
+            if dk in groups:
+                val = groups[dk]
+                if not isinstance(val, str):
+                    raise ValueError(f"후단 {dk.upper()} 선택을 확인하십시오.")
+                if val in ("", "none", "auto"):
+                    engine_settings[f"{dk}-module"] = "none"
+                else:
+                    engine_settings[f"{dk}-module"] = val
+                    for other in ("mtp", "dflash", "dspark"):
+                        if other != dk:
+                            engine_settings[f"{other}-module"] = "none"
         if "engram" in groups:
             choices = groups["engram"]
             if (not _has_front_engram(app, plan) or not isinstance(choices, dict) or set(choices) != {"local"}
