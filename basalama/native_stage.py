@@ -1264,7 +1264,7 @@ def _generate(coordinator, prompt, count, stop, check_cancel, sampling, *,
         if check_cancel:
             check_cancel()
         rem = end - pos
-        if bp_limit >= 32 and rem >= 32:
+        if bp_limit >= 32 and rem >= 256:
             n = min(bp_limit, rem)
             coordinator.batch_prefill(prompt[pos:pos + n])
             pos += n

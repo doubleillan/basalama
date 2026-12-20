@@ -80,11 +80,14 @@ def view(app, route):
     if hasattr(app, "local_model_view") and callable(app.local_model_view):
         solo = app.local_model_view(plan.model)
         solo_mods = dict(solo.get("modules") or {})
+        saved_mtp = (preset.get("engine_settings") or {}).get("mtp-module") or "none"
+        mtp_enabled = plan.arch == "qwen4exp"
         public = {
             "mtp": _strip_paths(solo_mods.get("mtp") or []),
             "mmproj": _strip_paths(solo_mods.get("mmproj") or []),
             "engram": _strip_paths(solo_mods.get("engram") or []),
             "rank": _strip_paths(solo_mods.get("rank") or []),
+            "current_mtp_id": saved_mtp,
             "default_mtp": solo_mods.get("default_mtp", "none"),
             "default_mmproj": solo_mods.get("default_mmproj", "none"),
             "default_engram": chosen_engram or solo_mods.get("default_engram", "none"),
@@ -93,7 +96,7 @@ def view(app, route):
             "default_mmproj_device": solo_mods.get("default_mmproj_device", "cuda"),
             "mmproj_load_modes": solo_mods.get("mmproj_load_modes", ["sequential", "resident"]),
             "default_mmproj_load_mode": solo_mods.get("default_mmproj_load_mode", "sequential"),
-            "mtp_target": {"pc_name": last_pc, "layer_label": f"{last_row['start']}–{last_row['end'] - 1}층", "disabled": True},
+            "mtp_target": {"pc_name": last_pc, "layer_label": f"{last_row['start']}–{last_row['end'] - 1}층", "disabled": not mtp_enabled},
         }
         unified_modules = True
     else:
@@ -204,8 +207,16 @@ def save(app, route, settings):
 
     if "distributed_modules" in settings:
         groups = settings["distributed_modules"]
-        if not isinstance(groups, dict) or not groups or not set(groups) <= {"engram", "rank"}:
-            raise ValueError("이 분산 프리셋에서는 지원되는 앞단 모듈만 변경할 수 있습니다.")
+        if not isinstance(groups, dict) or not groups or not set(groups) <= {"engram", "rank", "mtp"}:
+            raise ValueError("이 분산 프리셋에서는 지원되는 모듈만 변경할 수 있습니다.")
+        if "mtp" in groups:
+            mtp_val = groups["mtp"]
+            if not isinstance(mtp_val, str):
+                raise ValueError("후단 MTP 선택을 확인하십시오.")
+            if mtp_val in ("", "none", "auto"):
+                engine_settings["mtp-module"] = "none"
+            else:
+                engine_settings["mtp-module"] = mtp_val
         if "engram" in groups:
             choices = groups["engram"]
             if (not _has_front_engram(app, plan) or not isinstance(choices, dict) or set(choices) != {"local"}
