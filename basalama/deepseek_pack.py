@@ -110,7 +110,15 @@ def open_deepseek_pack(path):
 
 
 def load_pack_tokenizer(path):
+    from serve.engine.modelfile import ModelFile
     from serve.server import tokenizer_of
+    pack = ModelFile(str(path))
+    meta = json.loads(pack.read("meta")) if "meta" in pack.sections else {}
+    if isinstance(meta, dict) and meta.get("arch") == "museglimmer" and "external_sources" in meta:
+        tok = tokenizer_of({name: pack.read("tokenizer/" + name) for name in _TOKENS})
+        from serve.models.museglimmer import MuseGlimmer
+        tok.muse_template = MuseGlimmer().template(pack.read("tokenizer/chat_template.jinja").decode("utf-8"))
+        return tok
     pack, info = open_native_pack(path)
     tok = tokenizer_of({name: pack.read("tokenizer/" + name) for name in _TOKENS})
     if info["arch"] == "museglimmer":

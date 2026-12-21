@@ -1335,23 +1335,30 @@ class BasalamaEngineSession:
             proc = reader = None
             try:
                 t0 = time.monotonic()
-                if native_deepseek or native_muse:
+                if native_muse:
+                    self._stage("Muse Glimmer 참조 매니페스트 준비")
+                    ref = stack.enter_context(open_model_reference(applied, engram_path or None, self.config.cache_dir))
+                    manifest_path = ref.manifest_path.resolve()
                     from .deepseek_pack import load_pack_tokenizer
-                    tok = load_pack_tokenizer(Path(applied["path"]))
+                    tok = load_pack_tokenizer(manifest_path)
                 else:
-                    tok = _load_basalt_tokenizer(Path(applied["path"]))
-                if use_template and not native_muse:
-                    from serve.frontend import ChatTemplate
-                    if native_deepseek or not getattr(tok, "gguf_template", None):
-                        raise ValueError("이 모델에는 사용할 GGUF 채팅 템플릿이 없습니다.")
-                    tok.selected_template = ChatTemplate(tok.gguf_template)
-                if vision and vision["resident"]:
-                    from .chat_vision import Vision
-                    self._vision = Vision(vision)
-                    stack.callback(self._vision.close)
-                self._stage("Muse Glimmer .basalt 팩 준비" if native_muse else "가중치 변환 및 참조 데이터 준비")
-                ref = stack.enter_context(open_model_reference(applied, engram_path or None, self.config.cache_dir))
-                manifest_path = ref.manifest_path.resolve()
+                    if native_deepseek:
+                        from .deepseek_pack import load_pack_tokenizer
+                        tok = load_pack_tokenizer(Path(applied["path"]))
+                    else:
+                        tok = _load_basalt_tokenizer(Path(applied["path"]))
+                    if use_template:
+                        from serve.frontend import ChatTemplate
+                        if native_deepseek or not getattr(tok, "gguf_template", None):
+                            raise ValueError("이 모델에는 사용할 GGUF 채팅 템플릿이 없습니다.")
+                        tok.selected_template = ChatTemplate(tok.gguf_template)
+                    if vision and vision["resident"]:
+                        from .chat_vision import Vision
+                        self._vision = Vision(vision)
+                        stack.callback(self._vision.close)
+                    self._stage("가중치 변환 및 참조 데이터 준비")
+                    ref = stack.enter_context(open_model_reference(applied, engram_path or None, self.config.cache_dir))
+                    manifest_path = ref.manifest_path.resolve()
                 if native_muse and eff_spec == "dflash" and not ref.dflash2_mounted:
                     raise ValueError("Muse Glimmer 내장 DFlash 2를 확인할 수 없습니다.")
 
