@@ -109,18 +109,34 @@ def open_deepseek_pack(path):
     return pack, info
 
 
+def _tokenizer_of(files: dict):
+    import sys
+    tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import tokenizer as ST
+
+    vocab = json.loads(files["vocab.json"].decode("utf-8"))
+    tokens = [None] * len(vocab)
+    for t, i in vocab.items():
+        tokens[i] = t
+    merges = [line for line in files["merges.txt"].decode("utf-8").splitlines() if line]
+    types = json.loads(files["token_type.json"])
+    pre = json.loads(files["tokenizer.json"].decode("utf-8")).get("pre", "qwen35") if "tokenizer.json" in files else "qwen35"
+    return ST.Tokenizer(tokens, merges, types, pre=pre)
+
+
 def load_pack_tokenizer(path):
     from serve.engine.modelfile import ModelFile
-    from serve.server import tokenizer_of
     pack = ModelFile(str(path))
     meta = json.loads(pack.read("meta")) if "meta" in pack.sections else {}
     if isinstance(meta, dict) and meta.get("arch") == "museglimmer" and "external_sources" in meta:
-        tok = tokenizer_of({name: pack.read("tokenizer/" + name) for name in _TOKENS})
+        tok = _tokenizer_of({name: pack.read("tokenizer/" + name) for name in _TOKENS})
         from serve.models.museglimmer import MuseGlimmer
         tok.muse_template = MuseGlimmer().template(pack.read("tokenizer/chat_template.jinja").decode("utf-8"))
         return tok
     pack, info = open_native_pack(path)
-    tok = tokenizer_of({name: pack.read("tokenizer/" + name) for name in _TOKENS})
+    tok = _tokenizer_of({name: pack.read("tokenizer/" + name) for name in _TOKENS})
     if info["arch"] == "museglimmer":
         from serve.models.museglimmer import MuseGlimmer
         tok.muse_template = MuseGlimmer().template(pack.read("tokenizer/chat_template.jinja").decode("utf-8"))
