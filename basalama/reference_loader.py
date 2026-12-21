@@ -1082,7 +1082,7 @@ def open_museglimmer_reference(
     meta_kv = {}
     for k, v in kv.items():
         if k == "tokenizer.ggml.tokens" and isinstance(v, list):
-            meta_kv[k] = {"_array": True, "count": len(v)}
+            meta_kv[k] = [0] * len(v)
         elif k in ("tokenizer.ggml.merges", "tokenizer.ggml.token_type", "tokenizer.ggml.scores"):
             continue
         else:
@@ -1101,6 +1101,7 @@ def open_museglimmer_reference(
             "gguf_kv": meta_kv,
             "tensors": tensors,
             "external_sources": external_sources,
+            "illama_reference": {**external_sources, "model": str(base)},
         }
         wr.add_bytes("meta", json.dumps(meta, separators=(",", ":")).encode("utf-8"))
         wr.close()
