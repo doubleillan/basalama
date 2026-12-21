@@ -1029,7 +1029,7 @@ def open_museglimmer_reference(
             "type_id": int(t.type_id),
             "shape": [int(d) for d in t.shape],
             "offset": int(base_gg.data_start + t.offset),
-            "bytes": int(t.nbytes),
+            "bytes": int(t.expected_bytes()),
             "section": "gguf",
         }
 
@@ -1046,7 +1046,7 @@ def open_museglimmer_reference(
                 "type_id": int(t.type_id),
                 "shape": [int(d) for d in t.shape],
                 "offset": int(dgg.data_start + t.offset),
-                "bytes": int(t.nbytes),
+                "bytes": int(t.expected_bytes()),
                 "section": "dflash",
             }
         dflash_mounted = bool(kv.get("museglimmer.dflash.block_count"))
@@ -1063,7 +1063,7 @@ def open_museglimmer_reference(
                 "type_id": int(t.type_id),
                 "shape": [int(d) for d in t.shape],
                 "offset": int(vgg.data_start + t.offset),
-                "bytes": int(t.nbytes),
+                "bytes": int(t.expected_bytes()),
                 "section": "vision",
             }
 
@@ -1113,8 +1113,8 @@ def open_museglimmer_reference(
         msize = manifest_path.stat().st_size
         yield ReferenceSession(
             manifest_path=manifest_path,
-            dense_path=base,
-            hc8_path=base,
+            model_path=base,
+            engram_path=None,
             dense_bytes=0,
             hc8_bytes=0,
             manifest_bytes=msize,
