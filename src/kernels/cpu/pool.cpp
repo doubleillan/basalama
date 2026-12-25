@@ -184,10 +184,15 @@ void ExpertPool::worker(int id) {
             basalt::platform::cpu_relax();
             if ((++spins & 63u) != 0) continue;
             const auto now = std::chrono::steady_clock::now();
-            if (now - parked_at < spin_before_sleep_) {
+            const auto spin_limit = std::chrono::microseconds{spin_before_sleep_us_.load(std::memory_order_relaxed)};
+            if (now - parked_at < spin_limit) {
                 if (now >= yield_at) {
                     std::this_thread::yield();
-                    yield_at = now + kYieldEvery;
+                    // Relax yield cadence once past intra-layer gap so long peer-stage waits avoid syscall churn.
+                    const auto step = (now - parked_at > std::chrono::milliseconds(2))
+                                          ? std::chrono::microseconds(200)
+                                          : kYieldEvery;
+                    yield_at = now + step;
                 }
                 continue;
             }

@@ -190,11 +190,11 @@ int resident_plan(Context& context) {
         if (!ok) return fatal_start_error("out of host memory for the prompt path's and the checkpoints' buffers");
     }
     // the GPU cache's last slots are lent to the prompt path (and the elastic KV): their experts are kept in RAM too.
-    // Network stages prefill through Verifier::prefill (not the standalone Prefill chunker), so they do not lend
-    // cache slots and should not duplicate VRAM-resident experts in RAM.
+    // Network stages also use BATCH_PREFILL (PromptRead::lend), so they must retain lent-slot experts in RAM to avoid
+    // synchronous GGUF disk reads during prefill and loan return.
     int64_t lend_from = -1;
     int64_t lend_chunk = o.prefill_chunk;
-    if (!context.expert_layers.restricted() && o.prefill_chunk > 0 && d_res != nullptr && xcache.slots() > 0) {
+    if (o.prefill_chunk > 0 && d_res != nullptr && xcache.slots() > 0) {
         int64_t chunk = o.prefill_chunk;
         const int64_t k = serve_loans::plan_lend(chunk, xcache, g, ss, o.prefill_auto, auto_ceiling,
                                                 (int) auto_lend_pct);

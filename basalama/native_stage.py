@@ -34,7 +34,7 @@ else:
     from stage_trace import phase, mark
 
 LINK_PROTOCOL = 1
-MAX_FRAME = 8 * 1024 * 1024
+MAX_FRAME = 32 * 1024 * 1024
 MAX_ROW = 512 * 1024
 MAX_TOKEN = 2**31 - 1
 MAX_PREFILL = 32
@@ -185,7 +185,7 @@ class NativeStage:
                         if len(cap_parts) >= 3:
                             self.verify = bool(exact_int(cap_parts[2], 0, 1))
                         if len(cap_parts) >= 4:
-                            self.batch_prefill = exact_int(cap_parts[3], 0, 256)
+                            self.batch_prefill = exact_int(cap_parts[3], 0, 2048)
                         if len(cap_parts) >= 5:
                             self.mtp_draft_max = exact_int(cap_parts[4], 0, MAX_PREFILL)
                         if len(cap_parts) >= 6:
@@ -1077,7 +1077,7 @@ def _peer_shape(row, expected, width):
     if "prefill" in row:
         exact_int(row["prefill"], 2, MAX_PREFILL)
     if "batch_prefill" in row:
-        exact_int(row["batch_prefill"], 32, 256)
+        exact_int(row["batch_prefill"], 32, 2048)
     if "mtp_draft_max" in row:
         exact_int(row["mtp_draft_max"], 1, MAX_PREFILL)
 
@@ -1268,7 +1268,7 @@ def _generate(coordinator, prompt, count, stop, check_cancel, sampling, *,
         if check_cancel:
             check_cancel()
         rem = end - pos
-        if bp_limit >= 32 and rem >= 256:
+        if bp_limit >= 32 and rem >= 32:
             n = min(bp_limit, rem)
             coordinator.batch_prefill(prompt[pos:pos + n])
             pos += n

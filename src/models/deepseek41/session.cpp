@@ -163,6 +163,9 @@ public:
         const auto shape = stage_handoff::Layout::make(0, 1, m_.context(), cut);
         if (!m_.network_stage() || split_ || drafter_ || !shape || g_.n_embd != stage_handoff::kWidth ||
             (lo != 0 && hi != stage_handoff::kStageLayers)) return 2;
+        // Keep CPU expert-pool workers awake across the peer PC's stage latency so they do not sleep every token.
+        if (m_.shared_tier(0).tier && m_.shared_tier(0).tier->pool())
+            m_.shared_tier(0).tier->pool()->set_spin_before_sleep(std::chrono::milliseconds(250));
         auto reset = [&] {
             if (cudaStreamSynchronize(stream_) != cudaSuccess) return false;
             ops_->reset();

@@ -94,6 +94,14 @@ public:
     /// created.  Host thread only, between batches: it waits for every worker to park first.  Work is split by the
     /// active count, so a given count always cuts the same tasks, and outputs do not depend on the count.
     int set_active_workers(int k);
+    /// Adjusts how long parked workers spin before entering OS kernel sleep. Network-stage pipelines raise this while
+    /// a request is active so workers do not sleep and park cores during the peer PC's stage latency.
+    void set_spin_before_sleep(std::chrono::microseconds d) {
+        spin_before_sleep_us_.store(d.count() > 0 ? d.count() : 0, std::memory_order_relaxed);
+    }
+    std::chrono::microseconds spin_before_sleep() const {
+        return std::chrono::microseconds{spin_before_sleep_us_.load(std::memory_order_relaxed)};
+    }
     bool is_hybrid() const { return topo_.is_hybrid; }
     int p_cores() const { return topo_.p_cores; }
     int p_threads() const { return topo_.p_threads; }
@@ -246,7 +254,8 @@ private:
     alignas(64) std::atomic<uint32_t> sleepers_{0};
     std::mutex sleep_mu_;
     std::condition_variable sleep_cv_;
-    std::chrono::microseconds spin_before_sleep_{kSpinBeforeSleep};
+    std::atomic<int64_t> spin_before_sleep_us_{
+        std::chrono::duration_cast<std::chrono::microseconds>(kSpinBeforeSleep).count()};
     std::vector<std::thread> threads_;
     // idle work (mode 7): one job per worker index
     IdleFn idle_fn_ = nullptr;

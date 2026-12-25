@@ -218,7 +218,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // that slice's size; share the machine's whole expert RAM room proportionally across the slices so split tiers do
     // not each claim the whole host RAM and falsely switch from VRAM homes to copies-only.
     const uint64_t whole_room = core::ram_tier_room(total > host_bytes_ ? total - host_bytes_ : 0, tier_reserve, true);
-    const uint64_t slice_room = core::policy::split_ram_share(whole_room, n_layers_, s_.profile_layers);
+    const uint64_t slice_room = (s_.network_stage && s_.shared_pool == nullptr)
+                                    ? whole_room
+                                    : core::policy::split_ram_share(whole_room, n_layers_, s_.profile_layers);
     const uint64_t cap_places =
         (any_per_expert && slice_room >= compact_ram_total)
             ? (uint64_t) n_expert_ + 1 + (slice_room - compact_ram_total) / one_each_ram

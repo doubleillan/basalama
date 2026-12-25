@@ -696,7 +696,15 @@ class ManagerNativeSplit:
                 generated = 0
                 t_start = time.perf_counter_ns()
                 t_first = None
-                for tid in _paced_tokens(coordinator.generate(tokens, count, stop, check_cancel=cancel, sampling=sampling), getattr(plan, "tps_limit", None), cancel, count):
+                draft_stats: dict = {}
+                gen_kwargs: dict = dict(check_cancel=cancel, sampling=sampling)
+                if getattr(coordinator, "verify_capable", False) and getattr(plan, "spec_lookup", False):
+                    gen_kwargs.update(
+                        spec_lookup=True,
+                        draft_target=getattr(plan, "draft_target", 4),
+                        draft_stats=draft_stats,
+                    )
+                for tid in _paced_tokens(coordinator.generate(tokens, count, stop, **gen_kwargs), getattr(plan, "tps_limit", None), cancel, count):
                     now_ns = time.perf_counter_ns()
                     if t_first is None:
                         t_first = now_ns
@@ -713,6 +721,7 @@ class ManagerNativeSplit:
                             "prompt_eval_duration": max(0, t_first - t_start),
                             "eval_count": generated,
                             "eval_duration": max(0, now_ns - t_first),
+                            **draft_stats,
                         }
                 t_end = time.perf_counter_ns()
                 reason, content = splitter.feed(decoder.decode(b"", final=True))
@@ -728,6 +737,7 @@ class ManagerNativeSplit:
                         "prompt_eval_duration": prompt_ns,
                         "eval_count": generated,
                         "eval_duration": eval_ns,
+                        **draft_stats,
                     }
             except BaseException:
                 try:
@@ -743,7 +753,8 @@ class ManagerNativeSplit:
                     self.session.unload_split()
         yield {"done": True, "load_duration": load_ns, "prompt_eval_count": prompt_len, "eval_count": generated,
                "prompt_eval_duration": prompt_ns, "eval_duration": eval_ns,
-               "done_reason": "length" if generated == count else "stop"}
+               "done_reason": "length" if generated == count else "stop",
+               **draft_stats}
 
     @contextmanager
     def _running(self, messages, count, think, plan=None, cancel=None, budget=None, *, keep_resident=False):

@@ -135,6 +135,9 @@ struct ExpertTierSpec {
     /// table of the experts the GPUs hold that the model's decode windows route with (ExpertTier::publish_held).
     int route_tail_skip = 0;
     float route_prior = 0.0f;
+    /// True when this tier runs as a standalone network stage on its own physical host (profile_layers is used to
+    /// slice the global routing profile, not to divide this machine's host RAM across other local cards).
+    bool network_stage = false;
 };
 
 // The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the

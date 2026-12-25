@@ -393,6 +393,9 @@ bool Engine::init_network_stage() {
 
 int Engine::network_stage_loop() {
     // Private child-process stdin/stdout protocol. Only accept fixed-size frames; never rerun a committed position.
+    // Keep CPU expert-pool workers awake across the peer PC's stage latency (~50-80 ms) so they do not enter OS kernel
+    // sleep and park cores on every decode window. Workers still sleep 250 ms after a request finishes.
+    if (!o.no_pool) pool.set_spin_before_sleep(std::chrono::milliseconds(250));
     const size_t n_seg = network_segments_.size();
     bool has_head_seg = false;
     size_t head_seg_idx = 0;
@@ -405,7 +408,7 @@ int Engine::network_stage_loop() {
     int max_prefill = basalt::kernels::kVerifySegMaxT;
     for (size_t seg = 0; seg < n_seg; ++seg)
         max_prefill = std::min(max_prefill, network_ver(seg).solo_max_t());
-    const int max_batch_prefill = (o.prefill_chunk >= 32) ? (int) std::min<int64_t>(o.prefill_chunk, 128) : 0;
+    const int max_batch_prefill = (o.prefill_chunk >= 32) ? (int) std::min<int64_t>(o.prefill_chunk, 1024) : 0;
     const size_t batch_D = (size_t) (g.hc * g.n_embd);
     bool net_mtp_ready = false;
     int mtp_max_drafts = 0;
@@ -515,8 +518,15 @@ int Engine::network_stage_loop() {
     auto finish_net_pf = [&](std::string& e) -> bool {
         if (!net_pf_active) return true;
         if (!o.no_pool) sp.set_cpu_pool(nullptr);
-        bool ok = net_pf->finish({}, e, /*release_own=*/false);
+        std::vector<uint32_t> rhist;
+        int64_t rtoks = 0;
+        const bool have_hist = !drive.d.usage.empty() && sp.route_hist_take(rhist, rtoks);
+        bool ok = net_pf->finish(rhist, e, /*release_own=*/false);
         if (ok) ok = finish_loan_return(true, e);
+        if (ok && have_hist && rtoks > 0) {
+            seed_usage_from_prompt(drive.d.usage, rhist, rtoks, host_res,
+                                   loan_return_.state.protected_experts, g.n_expert, peer);
+        }
         net_pf.reset();
         net_pf_active = false;
         return ok;
@@ -524,8 +534,36 @@ int Engine::network_stage_loop() {
     bool activity_on = false;
     auto last_activity = std::chrono::steady_clock::time_point{};
     int64_t adapt_win = 0;
+    auto drain_adapt = [&] {
+        if (adapt_fast) (void) xq_drain();
+        apply_pending(true);
+    };
+    // Promote any H2D swaps that were queued during the peer PC's idle window before the next VERIFY/STEP begins,
+    // so no swapped-in hot expert stays marked kNotResident during the window.
+    auto settle_adapt_before_run = [&] {
+        if (o.adapt_every <= 0 || drive.d.usage.empty()) return;
+        if (adapt_fast) {
+            if (xq_stage == 2) (void) xq_advance(true);
+            else if (xq_stage == 1) (void) xq_drain();
+        } else {
+            apply_pending(false);
+        }
+    };
+    // Runs right after flushing stdout so D2H eviction + H2D promotion copies overlap the peer PC's stage (~50-80 ms).
     auto maybe_adapt = [&] {
         if (o.adapt_every <= 0 || drive.d.usage.empty()) return;
+        if (adapt_fast) {
+            if (xq_stage == 2) (void) xq_advance(true);
+            if (++adapt_win % o.adapt_every == 0 && xq_stage == 0) {
+                if (xq_round() && xq_stage == 1) {
+                    if (xq_advance(true) && xq_stage == 2) {
+                        // Queue the H2D incoming copies immediately while the peer PC executes its stage.
+                        ver.flush_post_launch();
+                    }
+                }
+            }
+            return;
+        }
         apply_pending(false);
         if (++adapt_win % o.adapt_every == 0 && pending.empty()) {
             if (adapt() && !pending.empty()) res_upload();
@@ -612,6 +650,7 @@ int Engine::network_stage_loop() {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line == "EXIT") {
             std::string e;
+            drain_adapt();
             (void) finish_net_pf(e);
             return 0;
         }
@@ -623,7 +662,7 @@ int Engine::network_stage_loop() {
         }
         if (line == "RESET") {
             std::string e;
-            apply_pending(true);
+            drain_adapt();
             bool ok = !poisoned && finish_net_pf(e);
             for (size_t seg = 0; ok && seg < n_seg; ++seg) {
                 ok = network_ver(seg).wait_commit(e);
@@ -704,13 +743,14 @@ int Engine::network_stage_loop() {
             std::string e;
             bool ok = true;
             if (!net_pf_active) {
-                apply_pending(true);
+                drain_adapt();
                 for (size_t s = 0; ok && s < n_seg; ++s) ok = network_ver(s).wait_commit(e);
                 if (ok && !slot_zeroed) { ok = zero_slot(0, e); slot_zeroed = ok; }
                 if (ok) {
                     net_pf.emplace(*this, nullptr, nullptr, 0);
                     ok = net_pf->lend(o.prefill_chunk, e, o.prefill_chunk, 0);
                     if (ok && !o.no_pool) { sp.set_cpu_pool(&pool); sp.set_cpu_share(o.prefill_cpu_share); }
+                    if (ok && !drive.d.usage.empty()) sp.route_hist_reset();
                     net_pf_active = ok;
                 }
             }
@@ -919,6 +959,8 @@ int Engine::network_stage_loop() {
             }
         }
         active_ver.set_history(hn > 0 ? d_hist : nullptr, hn);
+        drive.d.plan = active_ver.plan_sink();
+        settle_adapt_before_run();
         bool run_ok = (!slot_zeroed && !zero_slot(0, e)) ? false : true;
         if (run_ok) {
             if (verify) {
