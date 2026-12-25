@@ -355,6 +355,8 @@ class ManagedWorker:
                     return
                 with ExitStack() as engine:
                     try:
+                        if hasattr(self.session, "unload_solo_if_idle"):
+                            self.session.unload_solo_if_idle()
                         config, catalog = engine.enter_context(self.session.reserve_idle_engine())
                     except RuntimeError:
                         # The local engine is in use. Do not queue or repeat a remote
