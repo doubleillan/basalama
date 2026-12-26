@@ -443,6 +443,8 @@ public:
     virtual int64_t kv_bytes() const { return -1; }
     /// The server's expert map (core/expert_map.hpp): the 576 cells over `total` pairs (core/expert_map.hpp), each one's home (core::ExpertHome) and its
     /// decode lookups since the last call; the first call starts the counting. False without routed experts.
+    virtual bool placement_supported() const { return false; }
+    virtual std::string placement_control(const std::string&) { return "unsupported model"; }
     virtual bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
         (void) total; (void) homes; (void) routed;
         return false;

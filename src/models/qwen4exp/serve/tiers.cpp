@@ -299,12 +299,10 @@ void Engine::rank_ahead() {
     }
 }
 
-bool Engine::adapt() {
+// Both the frequency ranker and explicit placement policy use the same DMA
+// queue. An upload becomes visible only after apply_pending has seen its event.
+bool Engine::queue_swaps(std::vector<Swap>& swaps) {
     const bool timing = basalt::core::diagnostics().decode_timing;
-    if (!pending.empty()) return true;   // the previous swaps are still in flight
-    const size_t cap = (size_t) o.adapt_swaps;
-    rank_swaps(rank_input(), false, cap, cap, 0, ranked_swaps_);
-    auto& swaps = ranked_swaps_;
     std::vector<int> staged_on;   // the devices whose adapt streams hold copies back (-1: CUDA0)
     {
         const auto& lay_sw = basalt::kernels::cpu::expert_layout();
@@ -377,13 +375,24 @@ bool Engine::adapt() {
         pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
         if (peer.valid() && peer.has(s.layer, s.in)) promoted.push_back({s.layer, s.in, s.out});
     }
-    if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
-    (void) main_live;
+    if (!swaps.empty() && cudaEventRecord(adapt_ev, adapt_stream) != cudaSuccess) {
+        (void) cudaStreamSynchronize(adapt_stream);
+        basalt::log::error("basalt serve", "could not record the adaptive transfer event");
+        return false;
+    }
     for (auto& st : stages)
         if (st->adapt_live) {
             const basalt::core::OnDevice on(st->dev);
             cudaEventRecord(st->adapt_ev, st->adapt_stream);
         }
+    return true;
+}
+
+bool Engine::adapt() {
+    if (!pending.empty()) return true;   // the previous swaps are still in flight
+    const size_t cap = (size_t) o.adapt_swaps;
+    rank_swaps(rank_input(), false, cap, cap, 0, ranked_swaps_);
+    if (!queue_swaps(ranked_swaps_)) return false;
     // the routing counted since the start (each count adds up to 1 / (1 - --adapt-decay) over its decays: the
     // sum is proportional to the routing itself) - only with --expert-profile-save, else `heat` is empty
     for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];

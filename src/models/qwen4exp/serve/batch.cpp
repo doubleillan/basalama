@@ -83,6 +83,7 @@ bool Engine::round_begin(int running, std::string& e) {
     Host::mark(-1);
     apply_pending(o.reproducible);   // --reproducible: swaps take their next phase at each round
     Host::mark(Host::kApplyPending);
+    if (!placement_flush(e)) return false;
     if (batch_adapt) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
@@ -139,7 +140,7 @@ bool Engine::round_begin(int running, std::string& e) {
                          (long long) (ba_ahead - ba_ahead_l));
             ba_swaps_l = ba_swaps; ba_rounds_l = ba_rounds; ba_h_l = h; ba_m_l = m; ba_ahead_l = ba_ahead;
         }
-    } else if (multi_gpu && !drive.d.usage.empty() && o.adapt_every > 0) {
+    } else if (!placement.active && multi_gpu && !drive.d.usage.empty() && o.adapt_every > 0) {
         // a layer split: the plain round; each swap stays inside its layer's own stage cache
         const Clock::time_point ta = Clock::now();
         if (++ba_win % o.adapt_every == 0 && pending.empty()) {

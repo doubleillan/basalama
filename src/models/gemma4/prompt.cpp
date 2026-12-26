@@ -17,6 +17,7 @@
 #include "models/gemma4/experts.hpp"
 #include "models/gemma4/model.hpp"
 
+#include <stdexcept>
 #include <algorithm>
 
 namespace basalt::models::gemma4 {
@@ -163,12 +164,8 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
         for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
         most = std::max(most, n);
     }
-    if (most > m.stage_experts()) {
-        if (m.stage_experts() > 0) tier->grow();
-        err = "the prompt's staging holds " + std::to_string(m.stage_experts()) + " experts a layer, a layer has " +
-              std::to_string(most) + " off the card";
-        return false;
-    }
+    // Manual moves can leave more experts off the card than at startup.
+    // Size the temporary prompt buffer from the current layer counts.
     if (most > 0) {
         stage_n_ = most;
         // zeroed bytes after the last blob: the products' last loads read past it
@@ -192,7 +189,7 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
                 continue;
             }
             tab[(size_t) l * NE + e] = (unsigned long long) (staging_ + ((size_t) (l & 1) * stage_n_ + k) * m.stage_slot());
-            ram_[(size_t) l].push_back({k++, tier->host_blob(l, e), m.layer(l).blob_bytes});
+            ram_[(size_t) l].push_back({k++, e, tier->host_blob(l, e), m.layer(l).blob_bytes});
         }
     }
     if (cudaMemcpyAsync(tabs_, tab.data(), tab.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice, st) != cudaSuccess ||
@@ -219,8 +216,12 @@ void PromptPath::end() {
 void PromptPath::issue(int l) {
     const int b = l & 1;
     cudaStreamWaitEvent(copy_, done_[b], 0);
-    for (const Staged& x : ram_[(size_t) l])
-        cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * m_->stage_slot(), x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+    for (const Staged& x : ram_[(size_t) l]) {
+        uint8_t* dst = staging_ + ((size_t) b * stage_n_ + x.k) * m_->stage_slot();
+        const bool ok = x.host ? cudaMemcpyAsync(dst, x.host, x.bytes, cudaMemcpyHostToDevice, copy_) == cudaSuccess
+                               : m_->tier()->copy_external(l, x.expert, dst, &copy_);
+        if (!ok) throw std::runtime_error("cannot stage Gemma 4 expert weights");
+    }
     cudaEventRecord(copied_[b], copy_);
 }
 

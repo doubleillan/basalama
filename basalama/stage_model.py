@@ -293,6 +293,8 @@ def deepseek_manifest(model, cache, rear, *, spec=None):
             meta = {"format": "basalt", "version": 2, "arch": "deepseek41",
                     "gguf_kv": {"general.architecture": "deepseek41", "deepseek41.context_length": model["context_length"]},
                     "geometry": {"expert_used_count": 6}, "stage_source": str(plan.shards[0][0])}
+            if external := getattr(plan, "external_engram", None):
+                meta["stage_engram_source"] = str(external)
             writer.add_bytes("meta", json.dumps(meta).encode())
             writer.add_bytes("stage.recipe", json.dumps(plan.native_descriptor(), separators=(",", ":")).encode())
             if plan.engram:

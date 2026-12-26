@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/core/expert_placement.hpp"
 #include "basalt/core/logit_bias.hpp"
 #include "basalt/core/window_parts.hpp"
 #include "basalt/program/grammar/guard.hpp"
@@ -171,6 +172,13 @@ public:
     std::string peer_slots_sent;
     void at_exit();
     basalt::program::serve::LookupCounts lookup_counts();
+    bool placement_supported() const;
+    std::string placement_control(const std::string& command);
+    using Placement = basalt::core::ExpertPlacement;
+    Placement placement;
+    void placement_routes(int layer, const int32_t* ids, int rows, int k);
+    bool placement_flush(std::string& error, bool after_stage = false);
+    std::string placement_apply(int layer, const std::string& pattern, Placement::Layer caps, bool automatic);
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed);
     bool expert_activity(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups);
     std::vector<uint32_t> tally_now_, tally_prev_;   ///< expert_map: the zero-doorbell windows' routed counts, now and at the last map
@@ -590,6 +598,7 @@ private:
                     std::vector<Swap>& swaps);
     void rank_ahead();
     bool adapt();
+    bool queue_swaps(std::vector<Swap>& swaps);
     void xq_settle();
     bool xq_round();
     bool xq_advance(bool wait);

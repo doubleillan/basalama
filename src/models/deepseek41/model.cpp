@@ -954,10 +954,21 @@ model::Result DsModel::plan_network(const model::LoadRequest& req, const GgufMod
     if (role == StageEnd::Front) {
         size_t ei = 0, pi = 0;
         const auto* emb = file.find("token_embd.weight", &ei);
-        const auto* ple = file.find("per_layer_token_embd.weight", &pi);
+        std::optional<GgufModel> external;
+        if (req.paths.size() == 2) {
+            try {
+                external.emplace(GgufModel::open(req.paths[1]));
+            } catch (const std::exception& ex) {
+                return {model::Status::Error, ex.what()};
+            }
+            if (external->size() != 1 || external->shard(0).tensors().size() != 1)
+                return {model::Status::Error, "invalid external Engram GGUF"};
+        }
+        const auto& table = external ? *external : file;
+        const auto* ple = table.find("per_layer_token_embd.weight", &pi);
         if (!emb || !file.in_bounds(*emb, ei) || emb->shape != std::vector<uint64_t>{5120, 129280} ||
             (emb->type != 8 && emb->type != 13 && emb->type != 14) ||
-            !ple || !file.in_bounds(*ple, pi) || ple->type != 20 || ple->shape.size() != 2 || ple->shape[0] != 256 ||
+            !ple || !table.in_bounds(*ple, pi) || ple->type != 20 || ple->shape.size() != 2 || ple->shape[0] != 256 ||
             !ple->shape[1] || ple->shape[1] >= (1ull << 31) || map.size() != 129280 * sizeof(int32_t))
             return {model::Status::Error, "invalid front disk tables"};
         auto& t = pack_.tensors["token_embd.weight"];
@@ -969,7 +980,7 @@ model::Result DsModel::plan_network(const model::LoadRequest& req, const GgufMod
         embd_fd_ = platform::open_fd_utf8(file.shard(ei).path());
         auto& e = pack_.engram;
         e.rows = ple->shape[1];
-        e.file_offset = file.shard(pi).data_start() + ple->offset;
+        e.file_offset = table.shard(pi).data_start() + ple->offset;
         auto& h = e.hash;
         h.pad_token_id = (int)val("engram.pad_token_id", -1);
         if (embd_fd_ < 0 || h.pad_token_id < 0 || h.pad_token_id >= g.n_vocab ||
@@ -983,7 +994,7 @@ model::Result DsModel::plan_network(const model::LoadRequest& req, const GgufMod
         h.token_map.resize(129280);
         std::memcpy(h.token_map.data(), map.data(), map.size());
         engram_ = std::make_unique<ngram::PleReader>();
-        if (!engram_->open(file.shard(pi).path(), e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes))
+        if (!engram_->open(table.shard(pi).path(), e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes))
             return {model::Status::Error, err};
         e.present = true;
     }

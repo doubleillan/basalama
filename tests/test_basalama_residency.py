@@ -54,8 +54,8 @@ def test_allocator_bytes_are_reconciled_against_separate_process_metrics():
     activity = stage_activity(stage, "model")
     result = residency.placement_view({"processes": [{"pid": 22, "gpu_bytes": 600 << 20}]}, activity)
     placement = result["processes"][0]["placement"]
-    assert [(row["kind"], row["gpu_bytes"]) for row in placement["rows"][1:]] == [
-        ("layers", 100 << 20), ("kv", 250 << 20),
+    assert [(row["kind"], row["gpu_bytes"]) for row in placement["rows"]] == [
+        ("layers", 100 << 20), ("kv", 250 << 20), ("common", 250 << 20),
     ]
     assert placement["reconciliation"]["os_gpu_bytes"] == 600 << 20
     assert placement["sampled_at"] == activity["sampled_at"]
@@ -101,3 +101,37 @@ def test_manager_settings_validate_active_model_and_defer_reload():
         "settings": {"threads": None, "ram-margin-gib": 4.5, "vram-margin-gib": None,
                      "ram-margin": True, "vram-margin": None},
     })
+
+
+def test_expert_pool_accounted_once_including_rounding_and_unused_slots():
+    stage = _stage(22, [(0, 2)], "EXPERT_ACTIVITY 2 0002 -")
+    stage.expert_activity.feed_cards("0000:03:00.0/7/-/100/5")
+    view = residency.placement_view({"processes": [{"pid": 22, "gpu_bytes": 125 << 20}]},
+                                    stage_activity(stage, "model"))
+    rows = view["processes"][0]["placement"]["rows"]
+    assert sum(row["gpu_bytes"] for row in rows) == 125 << 20
+    assert sum(row["gpu_bytes"] for row in rows if row["kind"] == "layers") == 100 << 20
+    free = next(row for row in rows if row["part"] == "expert_cache_free")
+    assert free["expert_slots"] == 4
+    assert free["gpu_bytes"] == round((100 << 20) * 4 / 7)
+
+def test_peer_cards_do_not_duplicate_allocator_or_module_bytes():
+    stage = _stage(22, [(0, 1)], "EXPERT_ACTIVITY 2 01 -")
+    stage.expert_activity.feed_cards("0000:03:00.0/1/-/50/5;0000:04:00.0/1/-/50/-")
+    process = {"pid": 22, "gpu_bytes": 120 << 20, "components": [
+        {"kind": "layers"}, {"kind": "mtp", "gpu_bytes": 10 << 20},
+    ]}
+    view = residency.placement_view({"processes": [process]}, stage_activity(stage, "model"))
+    rows = view["processes"][0]["placement"]["rows"]
+    assert sum(row.get("gpu_bytes") or 0 for row in rows) == 120 << 20
+    assert rows[0]["peer_experts"] == [1]
+    assert next(row for row in rows if row["kind"] == "common")["gpu_bytes"] == 5 << 20
+
+
+def test_missing_allocator_does_not_invent_expert_sizes():
+    stage = _stage(22, [(0, 1)], "EXPERT_ACTIVITY 2 02 -")
+    view = residency.placement_view({"processes": [{"pid": 22, "gpu_bytes": 500, "ram_bytes": 600}]},
+                                    stage_activity(stage, "model"))
+    expert, common = view["processes"][0]["placement"]["rows"]
+    assert expert["gpu_bytes"] is None and expert["ram_allocated_bytes"] is None
+    assert (common["gpu_bytes"], common["ram_bytes"]) == (500, 600)

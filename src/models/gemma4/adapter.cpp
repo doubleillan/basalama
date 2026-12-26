@@ -8,6 +8,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/model/stage_io.hpp"
 #include "basalt/model/stage_sampling.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
 #include "basalt/program/options.hpp"
@@ -83,9 +84,9 @@ int run_dense_stage(const program::CommonOptions& o, StageRole role, int cut) {
     model::StageSampler sampler;
     std::string line, data;
     while (true) {
-        const auto result = stage_protocol::read_line(std::cin, line, bytes * 2 + 100);
-        if (result == stage_protocol::Line::End) return 0;
-        if (result == stage_protocol::Line::TooLong) { reject("stage frame exceeds its limit"); return 1; }
+        const auto result = model::read_stage_line(std::cin, line, bytes * 2 + 100);
+        if (result == model::StageLine::End) return 0;
+        if (result == model::StageLine::TooLong) { reject("stage frame exceeds its limit"); return 1; }
         if (line == "EXIT") return 0;
         if (line == "RESET") {
             std::string err;
@@ -111,14 +112,15 @@ int run_dense_stage(const program::CommonOptions& o, StageRole role, int cut) {
             continue;
         }
         std::istringstream in(line);
-        std::string op, extra;
+        std::string op;
         int64_t pos = -1, token = -1;
-        if (!(in >> op >> pos >> token >> data) || (in >> extra) || op != "STEP" ||
+        if (!(in >> op >> pos >> token) || op != "STEP" ||
             pos != next || pos >= engine.context() || token < 0 || token >= engine.geo().n_vocab) {
             reject("STEP expects the next position and an in-range token");
             continue;
         }
-        if (layout.embedding() ? data != "-" : !stage_protocol::decode_residual(data, residual)) {
+        const auto payload = model::stage_field(in);
+        if (layout.embedding() ? payload != "-" : !stage_protocol::decode_residual(payload, residual)) {
             reject("invalid stage residual");
             continue;
         }
@@ -140,7 +142,7 @@ int run_dense_stage(const program::CommonOptions& o, StageRole role, int cut) {
         ++next;
         if (layout.embedding()) {
             stage_protocol::encode_residual(residual, data);
-            std::printf("STAGE_HAND %lld %s\n", (long long) pos, data.c_str());
+            if (!basalt::model::stage_payload("STAGE_HAND", pos, data)) return 1;
         } else {
             std::printf("STAGE_TOKEN %lld %d\n", (long long) pos, (int) picked);
         }

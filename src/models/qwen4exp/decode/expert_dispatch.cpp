@@ -128,6 +128,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if ((int64_t) d.fetch_groups.size() <= d.layers) d.fetch_groups.resize((size_t) d.layers + 1, 0);
     d.fetch_groups[(size_t) d.layers] = 0;
     const auto c0 = std::chrono::steady_clock::now();
+    if (d.route_observer) d.route_observer(d.route_user, (int) d.layers, ids, (int) n_tok, (int) k);
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
@@ -184,6 +185,24 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ExpertTier::bus_by_rows(mrows, mcopy, nm, d.cpu_us_expert, bus_us, d.pcie_num >= 256, kGroupMaxEntries,
                                     (int) std::min<int64_t>(P.staging_cap, 64), sel);
             for (int j = 0; j < nm; ++j) to_bus[mq[j]] = sel[j];
+        }
+        // Qualifying misses in promote-first mode take the PCIe staging groups before
+        // ordinary traffic. CPU-first misses stay with the pool for this window.
+        if (d.route_priority && !expert_layout().has_per_expert(d.layers)) {
+            int available = (int) std::min<int64_t>(P.staging_cap, 64);
+            for (int pass = 0; pass < 2; ++pass) for (int q = 0; q < nd; ++q) {
+                const int64_t i0 = distinct[q];
+                const int e = ids[i0];
+                if (e < 0 || e >= d.n_expert) continue;
+                const int priority = d.route_priority[e];
+                if ((pass == 0) != (priority == 2)) continue;
+                int count = 0;
+                for (int64_t j = i0; j < n; ++j) count += first_of[j] == i0;
+                const int groups_needed = (count + kGroupMaxEntries - 1) / kGroupMaxEntries;
+                to_bus[q] = priority != 1 && (priority == 2 || to_bus[q]) && available >= groups_needed &&
+                            d.src->device_alias(d.layers, e) != nullptr;
+                if (to_bus[q]) available -= groups_needed;
+            }
         }
         for (int q = 0; q < nd; ++q) {
             const int64_t i0 = distinct[q];

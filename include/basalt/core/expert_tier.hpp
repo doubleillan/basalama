@@ -9,6 +9,8 @@
 // hold; the CPU pool computes the rest from RAM or the mapped file while the GPUs work, and the pinned experts it
 // computed are copied into the main card's LRU on a side stream so the next token finds them there.
 #pragma once
+
+#include "basalt/core/expert_placement.hpp"
 #include <algorithm>
 #include <vector>
 
@@ -69,6 +71,9 @@ struct ExpertTierSpec {
     /// Optional fragmented source using tier-local layer indices. It owns or retains its descriptors for the tier's lifetime.
     /// Only the DeepSeek raw IQ adapter is intended to opt in; an empty reader keeps the ordinary pack path.
     std::function<bool(int, int, ExpertBlobRead&)> expert_spans;
+    // A reference pack may assemble the startup data in a temporary section.
+    // Recover an evicted blob from its immutable tensor slices after that section is released.
+    std::function<bool(int, int, uint8_t*, cudaStream_t*)> external_blob;
     /// The cards the load received: in gpu-mode peer the cards after the main one are the second cards, each holding a
     /// block of layers, dealt by model::PeerHooks.
     model::GpuCards gpus;
@@ -320,6 +325,11 @@ public:
     Source locate(int layer, int e) const;
     /// The host bytes of (layer, e): its pinned RAM place, else the mapped file when the file holds experts; null when
     /// neither has it (it is on a card).
+    bool external_blobs() const { return bool(s_.external_blob); }
+    size_t external_bytes(int layer, int e) const { return (size_t)blob_bytes_at(layer, e); }
+    bool copy_external(int layer, int e, uint8_t* dst, cudaStream_t* device_stream = nullptr) const {
+        return s_.external_blob && s_.external_blob(layer, e, dst, device_stream);
+    }
     const uint8_t* host_blob(int layer, int e) const;
     /// The first second card (null without any): for "is there a second card" questions; per-layer work takes peer_for.
     core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
@@ -384,6 +394,8 @@ public:
     bool all_on_main() const;
     /// The experts only the file holds.
     program::ExpertSpill spill() const;
+    /// Control a local tier at a command boundary; layer numbers on the pipe are model-global.
+    std::string placement_control(const ExpertPlacement::Request& request, int layer);
     /// The tier's pairs (layer-major) with each one's home (core::ExpertHome) and its lookups since the last call (the first
     /// call starts counting them): what a model with several tiers joins before it builds one map (core::expert_map_build).
     void expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups);
@@ -451,7 +463,14 @@ private:
     /// Fills each layer's empty slots with its recall_ experts, then with `ranked_too` the profile's order, and waits for
     /// the copies (a placement the next lookup sees whatever the timing).
     void restore(bool ranked_too);
-    bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
+    ExpertPlacement placement_;
+    std::vector<std::shared_ptr<uint8_t>> extra_ram_, extra_spare_;
+    std::vector<std::vector<int32_t>> free_ram_;
+    bool read_placement_blob(int layer, int e, uint8_t* dst, std::string& err);
+    bool pinned(int layer, int e) const {
+        const size_t i = (size_t)layer * n_expert_ + e;
+        return ram_idx_[i] >= 0 || (!extra_ram_.empty() && extra_ram_[i]);
+    }
     /// Whether `layer` carries per-expert formats/sizes (from ExpertTierSpec::Layer or global expert_layout).
     bool has_per_expert(int layer) const;
     /// The layer's exact expert bytes: the sum of a v8 layer's per-expert sizes, else the slot size times the count.

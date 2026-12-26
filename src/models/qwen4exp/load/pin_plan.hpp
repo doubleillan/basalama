@@ -11,6 +11,13 @@
 
 namespace basalt::models::qwen4exp::generate {
 
+// Free VRAM is device-wide. A second stage can allocate its cache during
+// the host probe. Only the drop that reverses on release belongs to the mapping.
+inline uint64_t pin_mapping_cost(uint64_t before, uint64_t mapped, uint64_t after) {
+    const uint64_t baseline = std::min(before, after);
+    return baseline > mapped ? baseline - mapped : 0;
+}
+
 /// The most of the cache's slots an automatic prompt chunk borrows (when its copies run from locked RAM).
 inline constexpr int64_t kMaxLendPct = 90;
 /// The slots a prompt loan always leaves the cache.

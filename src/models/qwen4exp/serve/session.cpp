@@ -712,6 +712,9 @@ Session::ExpertCounts Session::expert_counts() const {
 
 std::vector<Session::CardExperts> Session::experts_by_card() const { return e_.cards_experts(); }
 
+bool Session::placement_supported() const { return e_.placement_supported(); }
+std::string Session::placement_control(const std::string& command) { return e_.placement_control(command); }
+
 bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
     return e_.expert_map(total, homes, routed);
 }

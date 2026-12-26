@@ -224,7 +224,70 @@ void benchmark(const std::vector<Fixture>& tables) {
 }
 }  // namespace
 
+// Compare a window of simultaneous same-layer promotions to the original
+// sequential LRU rule, including pinned victims, ties and repeated routes.
+static bool check_stage_exchanges() {
+    using basalt::models::qwen4exp::serve::stage_exchanges;
+    std::mt19937 rng(127);
+    for (int width : {8, 256, 512}) {
+        constexpr int layers = 5;
+        std::vector<int32_t> res(layers * width);
+        std::vector<uint64_t> last(res.size());
+        std::vector<uint8_t> pinned(res.size());
+        std::vector<Swap> swaps;
+        for (int pass = 0; pass < 64; ++pass) {
+            std::vector<std::pair<int,int>> requests;
+            for (size_t i = 0; i < res.size(); ++i) {
+                res[i] = rng() % 3 ? (int32_t) i : -1;
+                last[i] = rng() % 4;
+                pinned[i] = rng() % 5 == 0;
+            }
+            for (int l = 0; l < layers; ++l) {
+                for (int j = 0; j < 12; ++j) {
+                    const int e = rng() % width;
+                    last[l * width + e] = 10 + l + (pass % 2 ? j / 3 : 0);
+                    requests.emplace_back(l, e);
+                }
+            }
+            auto want = res;
+            for (const auto& [l, e] : requests) {
+                const int b = l * width;
+                if (want[b+e] >= 0 || pinned[b+e]) continue;
+                int v = -1;
+                for (int i = b; i < b + width; ++i)
+                    if (!pinned[i] && want[i] >= 0 && last[i] < last[b+e] &&
+                        (v < 0 || last[i] < last[v])) v = i;
+                if (v >= 0) std::swap(want[b+e], want[v]);
+            }
+            if (!stage_exchanges(width, res, last, pinned, requests, swaps)) {
+                if (pass % 2 == 0 || width > 8) return false;
+                continue;
+            }
+            for (const auto& s : swaps) {
+                const int i = s.layer * width + s.in, o = s.lout * width + s.out;
+                if (s.layer != s.lout || res[i] >= 0 || res[o] < 0 || pinned[i] || pinned[o]) return false;
+                std::swap(res[i], res[o]);
+            }
+            if (res != want) return false;
+        }
+        std::fill(res.begin(), res.end(), -1);
+        std::fill(last.begin(), last.end(), 0);
+        std::fill(pinned.begin(), pinned.end(), 0);
+        last[0] = 1; last[1] = 2;
+        res[2] = 0;
+        const std::pair<int,int> chain[] = {{0, 0}, {0, 1}};
+        if (stage_exchanges(width, res, last, pinned, chain, swaps)) return false;
+        res[3] = 1;
+        if (!stage_exchanges(width, res, last, pinned, chain, swaps) || swaps.size() != 2 ||
+            swaps[0].out != 2 || swaps[1].out != 3) return false;
+        const std::pair<int,int> revisit[] = {{0, 0}, {1, 0}, {0, 1}};
+        if (stage_exchanges(width, res, last, pinned, revisit, swaps)) return false;
+    }
+    return true;
+}
+
 int main() {
+    if (!check_stage_exchanges()) { std::puts("stage exchange differs from sequential LRU"); return 1; }
     Comparison compare;
     if (!compare.check(Fixture(0, 0), "empty geometry", 96)) return 1;
     Fixture ties(kLayers, kExperts);

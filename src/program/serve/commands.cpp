@@ -165,6 +165,39 @@ void Runtime::stats_tick(bool force) {
     std::fflush(stdout);
 }
 
+// The stdin thread only queues the request. Both idle and live changes run on
+// the owner thread, between completed windows, including while decode is paused.
+void Runtime::poll_placement() {
+    if (!placement_waiting.load(std::memory_order_acquire)) return;
+    std::string line;
+    {
+        std::lock_guard<std::mutex> lk(in_mu);
+        if (in_lines.empty() || in_lines.front().rfind("PLACEMENT ", 0) != 0) {
+            if (in_lines.empty()) placement_waiting.store(false);
+            return;
+        }
+        line = std::move(in_lines.front());
+        in_lines.pop_front();
+        if (in_lines.empty()) placement_waiting.store(false);
+    }
+    placement_command(line);
+}
+
+void Runtime::placement_command(const std::string& line) {
+    const auto split = line.find(' ', 10);
+    if (split == std::string::npos || split > 40) return;
+    const std::string result = asleep ? "engine asleep" : placement_control(line.substr(split + 1));
+    if (expert_activity_on_) {
+        int width = 0;
+        std::vector<uint8_t> homes;
+        std::vector<uint32_t> routed;
+        if (expert_activity(width, homes, routed))
+            std::fputs(ConsoleStats::expert_activity_line(width, homes, routed).c_str(), stdout);
+    }
+    std::printf("PLACEMENT_REPLY %s %s\n", line.substr(10, split - 10).c_str(), result.empty() ? "OK" : result.c_str());
+    std::fflush(stdout);
+}
+
 Flow Runtime::dispatch() {
     if (batch_on()) {
         // another admission is on its way: its lines come before the next round (bounded, should the request go away)
@@ -269,6 +302,10 @@ Flow Runtime::dispatch() {
                 std::printf(" %s:%zu:%zu", entry.cache_name.c_str(), entry.bytes(), entry.live.ids.size());
         std::printf("\n");
         std::fflush(stdout);
+        return Flow::next;
+    }
+    if (line.rfind("PLACEMENT ", 0) == 0) {
+        placement_command(line);
         return Flow::next;
     }
     const bool continuation = line.rfind("CCONT ", 0) == 0;

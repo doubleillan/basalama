@@ -78,6 +78,7 @@ bool Verifier::dm_init(std::string& err) {
     const bool leaves = !split && !ar_forced_;
     if (!lay.native) why = "the experts are not a native pack";
     else if (all_resident_ && !leaves) { why = "every expert is resident"; fine = true; }
+    else if (hits_.stage_pcie) { why = "network stage uses staged PCIe experts"; fine = true; }
     else if (hits_.h_res == nullptr) why = "no host residency table";
     else if ((int64_t) std::min(max_t_, rows) * ss_->k > kDmCap) why = "the window is too large";   // (a batch window of more rows than a segment runs the host-planned tail)
     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {

@@ -186,7 +186,45 @@ const PC_EXEC_FIELDS=[
  ['ram-margin-gib','남길 RAM (GiB)',0.1,256,0.5],
  ['vram-margin-gib','남길 VRAM (GiB)',0.1,256,0.1],
 ];
+// Older workers report the entire expert pool as well as its individual layers.
+// Apportion that pool once, including the last byte of rounding.
+function managerResidencyPc(pc){
+ if(!pc.residency?.processes?.length)return pc;
+ const processes=pc.residency.processes.map(p=>{
+  const role=p.role||(p.name?.startsWith('Basalt 분산')?'front':p.name?.startsWith('Basalt 후단')?'back':undefined);
+  const value=p.placement;
+  if(!value?.rows)return {...p,role};
+  let rows=value.rows.map(row=>row.kind==='kv'&&row.part==='cache'?{...row,part:''}:row);
+  const pools=rows.filter(r=>r.part==='expert_cache'&&r.layer===-1&&r.expert_slots>0);
+  const experts=rows.filter(r=>r.part==='experts');
+  if(pools.length===1&&experts.length){
+   const pool=pools[0],count=experts.reduce((n,r)=>n+(r.gpu_experts?.length||0),0);
+   if(count>0&&count<=pool.expert_slots&&!experts.some(r=>r.peer_experts?.length)){
+    let used=0,offset=0;
+    const shares=new Map();
+    for(const row of experts){
+     used+=row.gpu_experts?.length||0;
+     const end=Math.round(pool.gpu_bytes*used/pool.expert_slots);
+     shares.set(row,end-offset);offset=end;
+    }
+    rows=rows.flatMap(r=>r===pool?(offset===pool.gpu_bytes?[]:[{...pool,part:'expert_cache_free',gpu_bytes:pool.gpu_bytes-offset}]):
+     shares.has(r)?[{...r,gpu_bytes:shares.get(r)}]:[r]);
+   }
+  }
+  if(pools.length&&rows.some(r=>r.part==='expert_cache')){
+   rows=rows.map(row=>row.part==='experts'&&row.gpu_bytes?{...row,gpu_bytes:null}:row);
+  }
+  const allocated=placementSum(rows,'gpu_bytes').total;
+  const allocatorOnly=!p.gpu_bytes&&allocated>0;
+  const gpu_bytes=allocatorOnly?allocated:p.gpu_bytes;
+  const reconciliation={...value.reconciliation,os_gpu_bytes:gpu_bytes??value.reconciliation?.os_gpu_bytes,allocatorOnly};
+  return {...p,role,gpu_bytes,allocatorOnly,placement:{...value,rows,reconciliation}};
+ });
+ return {...pc,residency:{...pc.residency,processes}};
+}
+
 function renderMonitor(pcs,forceResidency=false,pcExec=null,fromNodes=false){
+ if(!fromNodes)pcs=pcs.map(managerResidencyPc);
  lastMonitorPcs=pcs;
  if(pcExec!==null)lastPcExec=pcExec;
  if(activeExpertModal?.isOpen()){
@@ -351,7 +389,7 @@ function placementDevice(device){
  return /^[0-9a-f]+:[0-9a-f]+:[0-9a-f]+\.[0-7]$/i.test(name)?name:parseGpuIndex(device);
 }
 function gpuBucketLabel(idx,pc){
- if(typeof idx==='string')return 'GPU '+idx;
+ if(typeof idx==='string'){if(pc?.memory?.gpus?.length===1)idx=pc.memory.gpus[0].index;else return 'GPU '+idx;}
  if(idx<0)return 'CPU / 공통';
  const g=pc?.memory?.gpus?.[idx];
  const name=shortGpuName(g?.name);
@@ -574,7 +612,7 @@ function expertLayerData(parts){
  const ids=key=>[...new Set(parts.flatMap(x=>x[key]||[]))].sort((a,b)=>a-b);
  const gpuIds=ids('gpu_experts'),peerIds=ids('peer_experts'),ramIds=ids('ram_experts'),fileIds=ids('file_experts');
  const total=new Set([...gpuIds,...peerIds,...ramIds,...fileIds]).size;
- const bytes=placementSum(parts,'gpu_bytes').total+placementSum(parts,'ram').total+placementSum(parts,'file_bytes').total;
+ const bytes=placementSum(parts,'gpu_bytes').total+placementSum(parts,'ram').total+placementSum(parts,'file_bytes').total+placementSum(parts,'peer_bytes').total;
  return {gpuIds,peerIds,ramIds,fileIds,perExpertBytes:total?bytes/total:0,
   recentFreq:parts.find(x=>Array.isArray(x.recent_freq))?.recent_freq||[]};
 }
@@ -630,12 +668,13 @@ function openExpertModal(ctx){
   sampleStatus.hidden=!text;
  }
 
- if(!original&&targetCtx&&!targetCtx.readOnly){
+ let syncMoveLimits;
+ if(!original&&targetCtx){
   const limitsRow=el('div','expert-policy-row');
   limitsRow.append(el('span','hint','레이어 슬롯 상한'));
   const inputs={};
-  const expertCount=new Set([...ctx.data.gpuIds,...ctx.data.ramIds,...ctx.data.fileIds]).size;
-  let autoDefaults={gpu:ctx.data.gpuIds.length,ram:ctx.data.ramIds.length,file:ctx.data.fileIds.length};
+  const expertCount=new Set([...ctx.data.gpuIds,...ctx.data.peerIds,...ctx.data.ramIds,...ctx.data.fileIds]).size;
+  let autoDefaults={gpu:ctx.data.gpuIds.length+ctx.data.peerIds.length,ram:ctx.data.ramIds.length,file:ctx.data.fileIds.length};
   for(const [tier,label] of [['gpu','VRAM'],['ram','RAM'],['file','SSD']]){
    const field=el('label','expert-limit-field',label);
    const input=el('input','policy-num');
@@ -655,6 +694,9 @@ function openExpertModal(ctx){
   const syncDefaultHint=()=>{
    defaultHint.textContent=`기본: VRAM ${autoDefaults.gpu} · RAM ${autoDefaults.ram} · SSD ${autoDefaults.file}`;
    for(const [tier,input] of Object.entries(inputs))input.placeholder=String(autoDefaults[tier]);
+  };
+  syncMoveLimits=limits=>{
+   for(const [tier,input] of Object.entries(inputs))input.value=String(limits[tier]??autoDefaults[tier]);
   };
   const loadLimits=async()=>{
    try{
@@ -702,7 +744,10 @@ function openExpertModal(ctx){
    finally{apply.disabled=false;resetBtn.disabled=false;}
   };
   limitsRow.append(apply,resetBtn,defaultHint);body.append(limitsRow,limitStatus);
-  loadLimits();
+  if(targetCtx.readOnly){
+   defaultHint.textContent='현재 점유 · 읽기 전용';
+   for(const [tier,input] of Object.entries(inputs))input.value=String(autoDefaults[tier]);
+  }else loadLimits();
  }
 
  const sortBar=el('div','expert-sort-bar');
@@ -907,7 +952,7 @@ function openExpertModal(ctx){
  const footer=el('div','expert-dialog-footer');
  footer.append(sortBar);
  body.append(footer);
- if(!original&&targetCtx&&!targetCtx.readOnly){
+ if(!original&&targetCtx){
   const moveStatus=el('p','hint');
   moveStatus.setAttribute('role','status');
   moveStatus.hidden=true;
@@ -925,6 +970,7 @@ function openExpertModal(ctx){
     const result=await api('/api/residency/move-experts',{pc:targetCtx.pc==='local'?'':targetCtx.pc,pid:targetCtx.pid,layer,experts:combined,target});
     const moved=Array.isArray(result.moved)?result.moved.filter(id=>combined.includes(id)):[];
     if(!moved.length)throw Error('이동 결과를 확인하지 못했습니다.');
+    if(result.limits)syncMoveLimits?.(result.limits);
     const targetName=target==='gpu'?'VRAM':target==='ram'?'RAM':'SSD';
     for(const id of moved)pendingMoves.set(id,{target,acceptedAt:Date.now(),previousSample:placementSampledAt});
     renderPlacementState();
@@ -942,6 +988,7 @@ function openExpertModal(ctx){
   const btnSsd=el('button','compact move-btn move-ssd','SSD에 내리기');btnSsd.type='button';btnSsd.onclick=()=>runMove('file');
   const actions=el('div','buttons expert-dialog-actions');
   actions.append(btnGpu,btnRam,btnSsd);
+  if(targetCtx.readOnly)disablePlacementEdits(actions);
   footer.append(actions);
   body.append(moveStatus);
  }
@@ -966,6 +1013,13 @@ function dominantTierForItems(items){
  if(ram>gpu)return 'ram';
  return '';
 }
+function disablePlacementEdits(container){
+ const reason='현재 엔진은 이 설정의 변경을 지원하지 않습니다.';
+ container.title=reason;
+ for(const control of container.querySelectorAll('button,input,select')){
+  control.disabled=true;control.title=reason;
+ }
+}
 function componentMoveControls(component,layer,items,targetCtx){
  const bar=el('span','comp-move-bar');
  const cur=dominantTierForItems(items);
@@ -976,11 +1030,11 @@ function componentMoveControls(component,layer,items,targetCtx){
   status.className='comp-move-status';
   status.textContent=`${label} 이동 중…`;
   try{
-   const body={pc:targetCtx.pc==='local'?'':targetCtx.pc,component,target};
+   const body={pc:targetCtx.pc==='local'?'':targetCtx.pc,pid:targetCtx.pid,component,target};
    if(layer!==null&&layer!==undefined)body.layer=layer;
    const res=await api('/api/residency/move-component',body);
-   status.textContent=res.reload_pending?'저장됨 (응답 후 적용)':`${label} 적용됨`;
-   await pollMonitor(true,{afterCurrent:true});
+   status.textContent=res.reload_pending?'저장됨 (다음 로드 시 적용)':`${label} 적용됨`;
+   await pollMonitor(true,{afterCurrent:true,placementOnly:true});
   }catch(e){
    status.className='comp-move-status error';
    status.textContent=e.message||'변경 실패';
@@ -997,6 +1051,7 @@ function componentMoveControls(component,layer,items,targetCtx){
   bar.append(btn);
  }
  bar.append(status);
+ if(!targetCtx.componentPlacement)disablePlacementEdits(bar);
  return bar;
 }
 
@@ -1030,7 +1085,7 @@ function attachSliderDragGuard(slider){
 
 function expertLayerSliderControl(layer,data,targetCtx){
  const cur=(data.gpuIds||[]).length;
- const total=cur+(data.ramIds||[]).length+(data.fileIds||[]).length;
+ const total=cur+data.peerIds.length+(data.ramIds||[]).length+(data.fileIds||[]).length;
  if(total<=0||!targetCtx)return null;
  const bar=el('span','exp-slider-bar');
  bar.addEventListener('click',e=>e.stopPropagation());
@@ -1051,11 +1106,9 @@ function expertLayerSliderControl(layer,data,targetCtx){
   slider.disabled=true;expertSliderBusy++;
   status.className='exp-slider-status';
   status.textContent=`${plan.experts.length}개 ${plan.target==='gpu'?'VRAM':'RAM'} 이동 중…`;
-  let ok=false;
   try{
    await api('/api/residency/move-experts',{pc:targetCtx.pc==='local'?'':targetCtx.pc,pid:targetCtx.pid,layer,experts:plan.experts,target:plan.target});
    status.textContent='적용됨';
-   ok=true;
   }catch(e){
    slider.value=String(cur);val.textContent=`VRAM ${cur}/${total}`;
    status.className='exp-slider-status error';
@@ -1064,9 +1117,10 @@ function expertLayerSliderControl(layer,data,targetCtx){
    slider.disabled=false;
    expertSliderBusy=Math.max(0,expertSliderBusy-1);
   }
-  if(ok)await pollMonitor(true,{afterCurrent:true});
+  await pollMonitor(true,{afterCurrent:true,placementOnly:true});
  });
  bar.append(slider,val,status);
+ if(targetCtx.readOnly)disablePlacementEdits(bar);
  return bar;
 }
 
@@ -1084,7 +1138,7 @@ function expertGroupSliderControl(items,targetCtx){
   const hasExp=['gpu_experts','ram_experts','file_experts'].some(k=>parts.some(x=>Array.isArray(x[k])));
   if(!hasExp)continue;
   const data=expertLayerData(parts);
-  const cur=data.gpuIds.length,tot=cur+data.ramIds.length+data.fileIds.length;
+  const cur=data.gpuIds.length,tot=cur+data.peerIds.length+data.ramIds.length+data.fileIds.length;
   if(tot<=0)continue;
   layers.push({layer,data,cur,tot});
   curAll+=cur;totalAll+=tot;
@@ -1123,23 +1177,26 @@ function expertGroupSliderControl(items,targetCtx){
   if(!jobs.length)return;
   slider.disabled=true;expertSliderBusy++;
   status.className='exp-slider-status';
-  let done=0,failed=0;
+  status.textContent=`레이어 ${jobs.length}개 이동 중…`;
   try{
-   for(const job of jobs){
-    status.textContent=`일괄 이동 중 (${done}/${jobs.length})…`;
-    try{
-     await api('/api/residency/move-experts',{pc:targetCtx.pc==='local'?'':targetCtx.pc,pid:targetCtx.pid,layer:job.layer,experts:job.plan.experts,target:job.plan.target});
-     done++;
-    }catch(e){failed++;}
-   }
-   status.textContent=failed?`완료 (${done}/${jobs.length}, 실패 ${failed})`:`전체 적용됨 (${done}레이어)`;
+   const res=await api('/api/residency/move-experts',{
+    pc:targetCtx.pc==='local'?'':targetCtx.pc,pid:targetCtx.pid,
+    jobs:jobs.map(({layer,plan})=>({layer,experts:plan.experts,target:plan.target}))
+   });
+   if(res.completed?.length!==jobs.length)throw Error('일괄 이동 응답이 불완전합니다. 양쪽 연결 관리자 버전을 확인하십시오.');
+   status.textContent=`전체 적용됨 (${jobs.length}레이어)`;
+  }catch(e){
+   status.className='exp-slider-status error';
+   status.textContent=e.message||'일괄 이동 실패';
+   notice(status.textContent,true);
   }finally{
    slider.disabled=false;
    expertSliderBusy=Math.max(0,expertSliderBusy-1);
   }
-  await pollMonitor(true,{afterCurrent:true});
+  await pollMonitor(true,{afterCurrent:true,placementOnly:true});
  });
  bar.append(slider,val,status);
+ if(targetCtx.readOnly)disablePlacementEdits(bar);
  return bar;
 }
 
@@ -1179,7 +1236,7 @@ function placementTable(rows,original=false,procKey='',recon=null,targetCtx=null
    return String(a).localeCompare(String(b),undefined,{numeric:true});
   });
   const totalLayers=new Set(items.filter(r=>r.layer>=0).map(r=>r.layer)).size;
-  const expandable=totalLayers>1||sortedGpuKeys.length>1;
+  const expandable=totalLayers>1||sortedGpuKeys.length>1||(totalLayers===1&&items[0].part==='experts');
   const foldKey=`${procKey}:${original?'orig':'live'}:layers:${groupKey}`;
   const hasFilterMatch=!layerFilter||items.some(r=>r.layer>=0&&layerFilter(r.layer));
   const isOpen=expandable&&(residencyOpenFolds.has(foldKey)||(!!layerFilter&&hasFilterMatch&&totalLayers>1));
@@ -1200,7 +1257,7 @@ function placementTable(rows,original=false,procKey='',recon=null,targetCtx=null
   const titleLine=el('div','placement-item-title');
   if(expandable)titleLine.append(el('span','item-caret',isOpen?'▾':'▸'));
   titleLine.append(el('strong','',placementTitle(items)));
-  if(sortedGpuKeys.length===1&&typeof sortedGpuKeys[0]==='string'){
+  if(sortedGpuKeys.length===1&&typeof sortedGpuKeys[0]==='string'&&pc?.memory?.gpus?.length!==1){
    titleLine.append(el('span','hint',gpuBucketLabel(sortedGpuKeys[0],pc)));
   }
   if(!original&&items[0].kind==='kv'){
@@ -1208,7 +1265,7 @@ function placementTable(rows,original=false,procKey='',recon=null,targetCtx=null
    format.title='엔진이 보고한 형식을 우선하며, 없으면 실제 실행 명령에서 확인한 형식을 표시합니다.';
    titleLine.append(format);
   }
-  if(!original&&targetCtx&&!targetCtx.readOnly){
+  if(!original&&targetCtx){
    const comp=componentKindForRow(items[0]);
    if(comp)titleLine.append(componentMoveControls(comp,comp==='non_expert'?-1:null,items,targetCtx));
    else if(items[0].kind==='layers'&&items[0].part==='experts'){
@@ -1270,7 +1327,7 @@ function placementTable(rows,original=false,procKey='',recon=null,targetCtx=null
       if(hasExperts){
        const data=expertLayerData(parts);
        const {gpuIds,peerIds,ramIds,fileIds}=data;
-       if(!original&&targetCtx&&!targetCtx.readOnly){
+       if(!original&&targetCtx){
         const layerSlider=expertLayerSliderControl(layer,data,targetCtx);
         if(layerSlider)headLine.append(layerSlider);
        }
@@ -1287,7 +1344,7 @@ function placementTable(rows,original=false,procKey='',recon=null,targetCtx=null
          gpuLabel:gLabel,layer,targetCtx,original,layerKey,groupKey,gIdx,pcStats,data,sampledAt:targetCtx?.sampledAt
         });
        };
-      }else if(!original&&targetCtx&&!targetCtx.readOnly&&componentKindForRow(parts[0])==='non_expert'){
+      }else if(!original&&targetCtx&&componentKindForRow(parts[0])==='non_expert'){
        headLine.append(componentMoveControls('non_expert',layer,parts,targetCtx));
       }
       if(!hasExperts){
@@ -1321,7 +1378,7 @@ function placementTable(rows,original=false,procKey='',recon=null,targetCtx=null
  if(!original&&recon&&residencyFilter==='all'){
   const tfoot=el('tfoot'),fr=el('tr','placement-total-row');
   const fl=residencyCell(fr,'');
-  fl.append(el('strong','','프로세스 합계 (OS 실측 기준)'));
+  fl.append(el('strong','',recon.allocatorOnly?'프로세스 합계 (VRAM 할당 기준)':'프로세스 합계 (OS 실측 기준)'));
   residencyCell(fr,Number.isFinite(recon.os_gpu_bytes)?memoryValue(recon.os_gpu_bytes):placementNumber(rows,'gpu_bytes'),'memory-number');
   residencyCell(fr,Number.isFinite(recon.os_ram_bytes)?memoryValue(recon.os_ram_bytes):placementNumber(rows,'ram'),'memory-number');
   const fSum=placementSum(rows,'file_bytes');
@@ -1334,14 +1391,14 @@ function renderPlacement(group,p,procKey='',pcKey='',pc=null,pcStats=null){
  const value=p.placement;if(!value)return false;
  const allRows=placementKvRows(value.rows||[],p.components);
  const rows=allRows.filter(placementSelected),files=(value.backing_files||[]).filter(placementSelected);
- if(rows.length)group.append(placementTable(rows,false,procKey,value.reconciliation||null,{pc:pcKey,pid:p.pid,sampledAt:value.sampled_at,readOnly:value.read_only===true},pc,pcStats));
+ if(rows.length)group.append(placementTable(rows,false,procKey,value.reconciliation||null,{pc:pcKey,pid:p.pid,sampledAt:value.sampled_at,readOnly:value.read_only!==false,componentPlacement:value.component_placement===true},pc,pcStats));
  else group.append(el('p','hint','현재 엔진의 레이어별 배치 보고 대기'));
  if(files.length){const original=el('details','placement-original');bindFoldState(original,`${procKey}:original`);original.append(el('summary','',`SSD에 보존된 원본 파일 · ${files.length}개`));original.append(placementTable(files,true,procKey,null,{pc:pcKey,pid:p.pid},pc,pcStats));group.append(original);}
  return true;
 }
 function residencySignature(pcs){
  const norm=x=>JSON.stringify(x,(k,v)=>k==='sampled_at'?0:v);
- return norm({filter:residencyFilter,query:residencyLayerQuery,pcs:(pcs||[]).map(pc=>({id:pc.id||'',name:pc.name||'',online:pc.online,error:pc.error||'',stale:pc.residencyStale,residency:pc.residency||null}))});
+ return norm({filter:residencyFilter,query:residencyLayerQuery,pcs:(pcs||[]).map(pc=>({id:pc.id||'',name:pc.name||'',online:pc.online,error:pc.error||'',stale:pc.residencyStale,memory:[pc.memory?.ram_total,pc.memory?.ram_free,pc.memory?.gpus?.map(g=>[g.vram_total,g.vram_used])],residency:pc.residency||null}))});
 }
 function updateResidencyTimestamps(pcs){
  let newest=0;
@@ -1369,6 +1426,7 @@ function updateResidencyChildren(host, next){
    if(current.getAttribute(name)!==value)current.setAttribute(name,value);
   }
   // Layer actions must capture the latest expert IDs even when their row stays mounted.
+  if(current.matches('.exp-slider-bar,.comp-move-bar')){current.replaceWith(fresh);continue;}
   current.onclick=fresh.onclick;
   updateResidencyChildren(current,fresh);
  }
@@ -1453,12 +1511,13 @@ function renderResidency(pcs,{force=false}={}){
   if(!procs.length)bodyWrap.append(el('p','hint','적재된 추론 엔진 없음'));
   for(const p of procs){
    const items=(p.components||[]).filter(c=>residencyFilter==='all'||c.kind===residencyFilter);
-   if(!items.length)continue;
+   if(!items.length&&!p.placement?.rows?.some(placementSelected))continue;
    const procKey=`${pcKey}:${p.pid??p.name??'proc'}`;
    const group=el('div','residency-process');
    const title=el('div','residency-process-head');title.append(el('strong','',p.name||'추론 엔진'),el('span','hint',`PID ${p.pid}`));
    const totals=el('div','residency-total');totals.title='OS 실측 프로세스 전체 점유량입니다. 아래 표 합계와 일치합니다.';
-   totals.append(el('span','total-chip gpu',`VRAM ${memoryValue(p.gpu_bytes)}`),el('span','total-chip ram',`RAM 상주 ${memoryValue(p.ram_bytes)}`));
+   totals.append(el('span','total-chip gpu',`VRAM ${memoryValue(p.gpu_bytes)}${p.allocatorOnly?" (할당)":""}`),el('span','total-chip ram',`RAM 상주 ${memoryValue(p.ram_bytes)}`));
+   if(p.allocatorOnly)totals.title='프로세스 전용 VRAM 미측정 · 엔진이 보고한 할당량입니다.';
    title.append(totals);
    group.append(title);
    if(p.measurement_error)group.append(el('small','error residency-proc-err',p.measurement_error));
@@ -1526,7 +1585,15 @@ if($('residency-pause'))$('residency-pause').onclick=()=>{
  const btn=$('residency-pause');
  btn.setAttribute('aria-pressed',String(residencyPaused));
  btn.classList.toggle('paused',residencyPaused);
- btn.textContent=residencyPaused?'자동 갱신 재개':'자동 갱신 일시정지';
+ btn.textContent=residencyPaused?'모니터링 켜기':'모니터링 끄기';
+ expertLive.scopeVersion++;
+ expertLive.prevFreq.clear();
+ expertLive.heat.clear();
+ expertLive.lastDelta.clear();
+ expertLive.lastSampleMs=0;
+ expertLive.lookupsPerSec=0;
+ expertLive.isLive=false;
+ if(residencyPaused)stopExpertLiveLoop();
  updateResidencyTimestamps(residencyPcs);
  syncResidencyLiveTab();
  if(!residencyPaused)pollMonitor(true);
@@ -1539,7 +1606,9 @@ if($('residency-refresh'))$('residency-refresh').onclick=()=>{
 // ---- Real-time MoE expert activation layer-strip heatmap
 const expertLive={
  pcId:'local',
- pcAuto:true,
+ selectedPc:null,
+ distributed:null,
+ scopeVersion:0,sessionId:null,model:null,scope:'none',
  layerFilter:'all',
  sortMode:'freq',
  showBars:true,
@@ -1561,9 +1630,6 @@ const expertLive={
  lookupsPerSec:0,
  isLive:false,
  source:'idle',
- scope:'none',
- sessionId:null,
- model:null,
  layers:[],
  layout:null,
  prevFreq:new Map(),
@@ -1591,7 +1657,7 @@ const EXPERT_TIER_PALETTE={
 };
 const EXPERT_TIER_SORT_ORDER={0:0,3:1,1:2,2:3};
 
-// Activity is relative to an even share of routing events within this layer.
+// Activity is the expert's share of routing events in its own layer.
 function expertLayerBrightness(freq,uniformFreq){
  if(!(freq>0)||!(uniformFreq>0))return 0;
  const r=freq/uniformFreq;
@@ -1622,6 +1688,10 @@ function syncResidencyLiveTab(){
 }
 
 function stopExpertLiveLoop(){
+ expertLive.prevFreq.clear();
+ expertLive.lastSampleMs=0;
+ expertLive.heat.clear();
+ expertLive.lastDelta.clear();
  if(expertLive.timer){clearInterval(expertLive.timer);expertLive.timer=null;}
  if(expertLive.raf){cancelAnimationFrame(expertLive.raf);expertLive.raf=0;}
 }
@@ -1633,7 +1703,7 @@ function startExpertLiveLoop(){
  expertLive.timer=setInterval(()=>{
   if(!isExpertLiveActive()||residencyPaused)return;
   pollExpertActivity(false);
- },650);
+ },100);
 }
 
 function expertLiveFallbackLayers(pcOrList){
@@ -1647,7 +1717,7 @@ function expertLiveFallbackLayers(pcOrList){
     if(row.kind!=='layers'||row.layer<0)continue;
     if(row.part==='experts'||row.part==='expert_cache'){
      const nExp=row.n_expert||Math.max(
-      ...(row.gpu_experts||[-1]),...(row.ram_experts||[-1]),...(row.file_experts||[-1])
+      (row.recent_freq?.length||0)-1,...(row.peer_experts||[-1]),...(row.gpu_experts||[-1]),...(row.ram_experts||[-1]),...(row.file_experts||[-1])
      )+1;
      if(nExp<=0)continue;
      let cur=byLayer.get(row.layer);
@@ -1656,6 +1726,7 @@ function expertLiveFallbackLayers(pcOrList){
       byLayer.set(row.layer,cur);
      }
      for(const e of (row.ram_experts||[]))if(e>=0&&e<nExp)cur.tier[e]=1;
+     for(const e of (row.peer_experts||[]))if(e>=0&&e<nExp)cur.tier[e]=3;
      for(const e of (row.gpu_experts||[]))if(e>=0&&e<nExp)cur.tier[e]=0;
      if(Array.isArray(row.recent_freq)&&row.recent_freq.length===nExp){
       for(let i=0;i<nExp;i++)cur.freq[i]=Math.max(cur.freq[i],row.recent_freq[i]||0);
@@ -1693,75 +1764,119 @@ function expertLiveFallbackLayers(pcOrList){
  return {layers:[],isDense:false};
 }
 
-function expertLiveSelection(pcs,current,automatic){
- if(pcs.length<=1)return pcs[0]?.id||'local';
- if(automatic||!['all',...pcs.map(p=>p.id||'local')].includes(current))return 'all';
- return current;
+function expertLivePcLayout(pcs){
+ const active=pcs.filter(p=>p.residency?.processes?.length);
+ const withRole=role=>active.filter(p=>p.residency.processes.some(proc=>proc.role===role));
+ const onDifferentPcs=(a,b)=>a.some(x=>b.some(y=>(x.id||'local')!==(y.id||'local')));
+ const distributed=onDifferentPcs(withRole('sampler'),withRole('stages'))||
+                   onDifferentPcs(withRole('front'),withRole('back'));
+ const fallback=active.find(p=>!p.id)||active[0]||pcs[0];
+ return {distributed,pc:distributed?'all':fallback?.id||'local'};
+}
+
+function setExpertLiveScope(pc){
+ if(pc===expertLive.pcId)return false;
+ expertLive.pcId=pc;
+ expertLive.sessionId=null;expertLive.model=null;expertLive.scope='none';
+ expertLive.scopeVersion++;
+ expertLive.prevFreq.clear();expertLive.heat.clear();expertLive.lastDelta.clear();
+ expertLive.lastSampleMs=0;expertLive.lookupsPerSec=0;
+ expertLive.rankOrders.clear();expertLive.rankSource='';expertLive.rankLoadedPc=null;
+ expertLive.isLive=false;expertLive.source='idle';expertLive.layers=[];expertLive.baseDirty=true;
+ expertLive.hoveredCell=null;
+ if(expertLive.tooltip)expertLive.tooltip.hidden=true;
+ return true;
+}
+
+function syncExpertLiveScope(pcs){
+ const layout=expertLivePcLayout(pcs);
+ if(expertLive.distributed!==null&&expertLive.distributed!==layout.distributed)expertLive.selectedPc=null;
+ expertLive.distributed=layout.distributed;
+ const selected=expertLive.selectedPc;
+ const present=selected==='all'?pcs.length>1:pcs.some(p=>(p.id||'local')===selected);
+ return setExpertLiveScope(present?selected:layout.pc);
 }
 
 function expertLiveSyncFromMonitor(){
- if(residencyFilter!=='experts-live')return;
+ if(!isExpertLiveActive()||residencyPaused)return;
  const pcs=residencyPcs||[];
- const next=expertLiveSelection(pcs,expertLive.pcId,expertLive.pcAuto);
- if(next!==expertLive.pcId){
-  expertLive.pcId=next;
-  ingestExpertActivity({source:'pending'});
-  pollExpertActivity(true);
- }else if(!expertLive.isLive&&expertLive.source==='idle'){
-  const target=pcs.find(p=>(p.id||'local')==='local');
+ const scopeChanged=syncExpertLiveScope(pcs);
+ if(!expertLive.isLive){
+  const target=expertLive.pcId==='all'?pcs:(pcs.find(p=>(p.id||'local')===expertLive.pcId)||pcs[0]);
   const fb=expertLiveFallbackLayers(target);
-  if(fb.layers.length)ingestExpertActivity({live:false,scope:'local',source:fb.isDense?'dense':'snapshot',layers:fb.layers});
+  if(fb.layers.length)ingestExpertActivity({live:false,source:fb.isDense?'dense':'snapshot',layers:fb.layers});
   else renderExpertLiveShell();
  }else{
   updateExpertLiveSelectors();
  }
+ if(scopeChanged){
+  if(expertLive.sortMode==='rank')ensureExpertLiveRanks(true);
+  pollExpertActivity(true);
+ }
+}
+
+// Older workers can return the correctly sized, zero-filled startup mapping
+// forever. Use the same PC's placement counters until live routing starts.
+function mergeExpertActivityLayers(rows,fallback){
+ if(fallback.isDense||!fallback.layers.length)return rows;
+ const layers=new Map(rows.map(row=>[row.layer,row]));
+ for(const meta of fallback.layers){
+  if(meta.tier.length<2)continue;
+  const live=layers.get(meta.layer);
+  if(!live||live.tier?.length===1){
+   layers.set(meta.layer,{...meta,snapshot:true});
+  }else if(live.tier?.length===meta.tier.length&&!live.freq?.some(v=>v>0)&&meta.freq.some(v=>v>0)){
+   layers.set(meta.layer,{...meta,snapshot:true});
+  }
+ }
+ return [...layers.values()].sort((a,b)=>a.layer-b.layer);
 }
 
 async function pollExpertActivity(force=false){
- if(!csrf||expertLive.inFlight)return;
- if(!force&&(!isExpertLiveActive()||residencyPaused))return;
+ if(!csrf||expertLive.inFlight||!isExpertLiveActive()||(!force&&residencyPaused))return;
+ const pc=expertLive.pcId,version=expertLive.scopeVersion;
  expertLive.inFlight=true;
- const requested=expertLive.pcId;
  try{
-  const res=await api('/api/residency/expert-activity',{pc:requested});
-  if(requested!==expertLive.pcId)return;
-  if(res?.live&&Array.isArray(res.layers)&&res.layers.length){
-   ingestExpertActivity(res);
-  }else if(res?.scope==='none'){
+  const res=await api('/api/residency/expert-activity',{pc});
+  if(version!==expertLive.scopeVersion||!isExpertLiveActive())return;
+  if(res&&res.live&&Array.isArray(res.layers)&&res.layers.length){
+   const pcs=residencyPcs||[];
+   const target=pc==='all'?pcs:pcs.filter(p=>(p.id||'local')===pc);
+   if(pc==='all'||res.layers.some(l=>l.tier?.length===1||!l.freq?.some(v=>v>0))){
+    const fb=expertLiveFallbackLayers(target.filter(p=>!p.residencyStale&&p.online!==false));
+    res.layers=mergeExpertActivityLayers(res.layers,fb);
+   }
    ingestExpertActivity(res);
   }else{
+   expertLive.isLive=false;
+   expertLive.source=res?.source||'fallback';
    const pcs=residencyPcs||[];
-   // A placement snapshot may supplement this PC only, never a false all-PC tally.
-   const target=pcs.find(p=>(p.id||'local')===requested);
+   const target=pc==='all'?pcs:(pcs.find(p=>(p.id||'local')===pc)||pcs[0]);
    const fb=expertLiveFallbackLayers(target);
-   ingestExpertActivity({live:false,scope:requested,source:fb.isDense?'dense':res?.source||'fallback',layers:fb.layers});
+   ingestExpertActivity({live:false,source:fb.isDense?'dense':expertLive.source,layers:fb.layers});
   }
  }catch(_e){
   // Keep last frame cleanly without interrupting the user.
  }finally{
   expertLive.inFlight=false;
-  if(requested!==expertLive.pcId&&isExpertLiveActive())pollExpertActivity(true);
+  if(version!==expertLive.scopeVersion&&isExpertLiveActive()&&!residencyPaused)pollExpertActivity(true);
  }
 }
 
 function ingestExpertActivity(payload){
- const now=performance.now();
- const live=Boolean(payload.live),source=payload.source||'snapshot',scope=payload.scope||'none',
-       sessionId=payload.session_id||null,model=payload.model||null;
- if(live!==expertLive.isLive||source!==expertLive.source||scope!==expertLive.scope||
-    sessionId!==expertLive.sessionId||model!==expertLive.model){
-  expertLive.lastSampleMs=0;
-  expertLive.lookupsPerSec=0;
-  expertLive.prevFreq.clear();
-  expertLive.heat.clear();
-  expertLive.rankOrders.clear();
-  expertLive.rankLoadedPc=null;
-  expertLive.hoveredCell=null;
-  if(expertLive.tooltip)expertLive.tooltip.hidden=true;
+ const sessionId=payload.session_id||null,model=payload.model||null,scope=payload.scope||'none';
+ if(sessionId!==expertLive.sessionId||model!==expertLive.model||scope!==expertLive.scope){
+  expertLive.prevFreq.clear();expertLive.heat.clear();expertLive.lastDelta.clear();
+  expertLive.lastSampleMs=0;expertLive.lookupsPerSec=0;
+  expertLive.rankOrders.clear();expertLive.rankLoadedPc=null;expertLive.rankSource='';
+  Object.assign(expertLive,{sessionId,model,scope});
+  if(expertLive.sortMode==='rank')ensureExpertLiveRanks(true);
  }
+ const now=performance.now();
  const dt=expertLive.lastSampleMs>0?Math.max(0.1,(now-expertLive.lastSampleMs)/1000):0;
- Object.assign(expertLive,{isLive:live,source,scope,sessionId,model,lastSampleMs:now});
- if(live&&expertLive.sortMode==='rank'&&!expertLive.rankLoadedPc)ensureExpertLiveRanks();
+ expertLive.lastSampleMs=now;
+ expertLive.isLive=Boolean(payload.live);
+ expertLive.source=payload.source||'snapshot';
  const layers=Array.isArray(payload.layers)?payload.layers:[];
  expertLive.layers=layers;
 
@@ -1818,14 +1933,14 @@ function orderedLayerExperts(l,modeOverride){
 }
 
 async function ensureExpertLiveRanks(force=false){
- const pcKey=expertLive.pcId||'local';
- const model=expertLive.model;
- if(!force&&expertLive.rankLoadedPc===pcKey&&expertLive.rankOrders.size>0)return;
+ const pcKey=expertLive.pcId||'local',version=expertLive.scopeVersion,session=expertLive.sessionId;
+ const current=()=>version===expertLive.scopeVersion&&session===expertLive.sessionId;
+ if(residencyPaused||!isExpertLiveActive()||(!force&&expertLive.rankLoadedPc===pcKey))return;
  if(expertLive.rankLoading)return;
  expertLive.rankLoading=true;
  try{
-  const res=await api('/api/residency/rank-order',{pc:pcKey,model,layer:-1});
-  if(pcKey!==(expertLive.pcId||'local')||model!==expertLive.model)return;
+  const res=await api('/api/residency/rank-order',{pc:pcKey,model:expertLive.model,layer:-1});
+  if(!current())return;
   const orders=res?.orders||{};
   const next=new Map();
   for(const [k,arr] of Object.entries(orders)){
@@ -1843,10 +1958,11 @@ async function ensureExpertLiveRanks(force=false){
   drawExpertLiveCanvas();
  }catch(_e){
   // Fallback for older server before restart: load current single layer if selected
-  if(expertLive.layerFilter!=='all'){
+  if(current()&&expertLive.layerFilter!=='all'){
    try{
     const lNum=Number(expertLive.layerFilter);
     const res=await api('/api/residency/rank-order',{pc:pcKey==='all'?'local':pcKey,layer:lNum});
+    if(!current())return;
     if(Array.isArray(res?.order)&&res.order.length){
      const m=new Map();res.order.forEach((e,idx)=>m.set(e,idx));
      expertLive.rankOrders.set(lNum,m);
@@ -1859,7 +1975,7 @@ async function ensureExpertLiveRanks(force=false){
   }
  }finally{
   expertLive.rankLoading=false;
-  if(expertLive.sortMode==='rank'&&(pcKey!==(expertLive.pcId||'local')||model!==expertLive.model))ensureExpertLiveRanks();
+  if(!current()&&expertLive.sortMode==='rank')ensureExpertLiveRanks(true);
  }
 }
 
@@ -1879,13 +1995,12 @@ function updateExpertLiveSelectors(){
     return o;
    }));
   }
-  if(!opts.some(p=>(p.id||'local')===expertLive.pcId))expertLive.pcId=opts[0].id||'local';
-  pcSel.value=expertLive.pcId;
+  pcSel.value=opts.some(p=>(p.id||'local')===expertLive.pcId)?expertLive.pcId:opts[0].id||'local';
   pcSel.hidden=opts.length<=1;
  }
  if(layerSel){
   const ls=expertLive.layers||[];
-  const sig=ls.map(l=>l.layer).join(',');
+  const sig=ls.map(l=>`${l.layer}:${l.tier?.length||0}`).join(',');
   if(layerSel.dataset.sig!==sig){
    layerSel.dataset.sig=sig;
    const opts=[el('option','','전체 레이어')];
@@ -1908,7 +2023,6 @@ function updateExpertLiveSelectors(){
  if(expJson)expJson.textContent=isSingle?`L${expertLive.layerFilter} JSON`:'전체 JSON';
  if(expCsv)expCsv.textContent=isSingle?`L${expertLive.layerFilter} CSV`:'전체 CSV';
  if(expAll)expAll.hidden=!isSingle;
- for(const b of [expJson,expCsv,expAll])if(b)b.disabled=!expertLive.isLive;
 }
 
 function summarizeLayerStats(l){
@@ -1932,7 +2046,7 @@ function summarizeLayerStats(l){
  const mean=n?totalFreq/n:0;
  const median=n?(sorted[Math.floor(n/2)]||0):0;
  const p90=n?(sorted[Math.min(n-1,Math.floor(n*0.9))]||0):0;
- const vramShare=totalFreq>0?Number((fVram*100/totalFreq).toFixed(2)):null;
+ const vramPct=totalFreq>0?(fVram*100/totalFreq):(n?cVram*100/n:0);
  return {
   layer:l.layer,
   n_experts:n,
@@ -1942,7 +2056,7 @@ function summarizeLayerStats(l){
    median,p90,max:maxF,unused,
    vram_count:cVram,peer_count:cPeer,ram_count:cRam,ssd_count:cSsd,
    vram_activations:fVram,peer_activations:fPeer,ram_activations:fRam,ssd_activations:fSsd,
-   vram_hit_pct:null,vram_active_share_pct:vramShare,
+   vram_hit_pct:null,vram_active_share_pct:totalFreq?Number(vramPct.toFixed(2)):null,
   },
   experts,
  };
@@ -1950,7 +2064,7 @@ function summarizeLayerStats(l){
 
 function downloadExpertActivity(format,scope){
  const allLayers=expertLive.layers||[];
- if(!expertLive.isLive||!allLayers.length){notice('저장할 전문가 활성 데이터가 없습니다.',true);return;}
+ if(!allLayers.length){notice('저장할 전문가 활성 데이터가 없습니다.',true);return;}
  const targetLayers=scope==='all'?allLayers:allLayers.filter(l=>String(l.layer)===String(scope));
  if(!targetLayers.length){notice('선택한 레이어 데이터를 찾지 못했습니다.',true);return;}
 
@@ -1980,12 +2094,12 @@ function downloadExpertActivity(format,scope){
   const payload={
    schema:'illama.expert_activity.v1',
    saved_at:now.toISOString(),
-   pc:expertLive.scope==='local'?(residencyPcs||[]).find(p=>!p.id||p.id==='local')?.name||'local':pcObj?.name||expertLive.pcId,
-   coverage:expertLive.scope,
-   model:expertLive.model,
+   pc:pcObj?.name||expertLive.pcId,
+   model:expertLive.model||lastPcExec?.model_name||null,
    scope:scope==='all'?'all':Number(scope),
    live:expertLive.isLive,
    source:expertLive.source,
+   coverage:expertLive.scope,
    lookups_per_sec:Number((expertLive.lookupsPerSec||0).toFixed(2)),
    summary:tot,
    layers:summarized,
@@ -2009,6 +2123,12 @@ function renderExpertLiveShell(){
  const host=$('residency-expert-live');
  if(!host||host.hidden)return;
  const layers=expertLive.layers||[];
+ if(!layers.length){
+  expertLive.canvas=null;
+  expertLive.tooltip=null;
+  host.replaceChildren(el('div','expert-live-empty','적재된 모델의 레이어 활성 정보가 없습니다. 모델이 적재되면 실시간 활성화 맵이 표시됩니다.'));
+  return;
+ }
 
  if(!host.querySelector('.expert-live-card')){
   const card=el('div','expert-live-card');
@@ -2030,12 +2150,10 @@ function renderExpertLiveShell(){
   };
   const pcSel=el('select');pcSel.id='expert-live-pc';pcSel.setAttribute('aria-label','PC 선택');
   pcSel.onchange=()=>{
-   expertLive.pcId=pcSel.value;
-   expertLive.pcAuto=false;
-   ingestExpertActivity({source:'pending'});
-   expertLive.rankOrders.clear();expertLive.rankLoadedPc=null;
+   expertLive.selectedPc=pcSel.value;
+   setExpertLiveScope(pcSel.value);
    if(expertLive.sortMode==='rank')ensureExpertLiveRanks(true);
-   pollExpertActivity(true);
+   if(!residencyPaused)pollExpertActivity(true);
   };
   const layerSel=el('select');layerSel.id='expert-live-layer';layerSel.setAttribute('aria-label','레이어 선택');
   layerSel.onchange=()=>{
@@ -2052,7 +2170,8 @@ function renderExpertLiveShell(){
   const oTier=el('option','','티어순 (VRAM→RAM→SSD)');oTier.value='tier';
   const oFreq=el('option','','활성빈도순 (높은 순)');oFreq.value='freq';
   const oRank=el('option','','랭크순 (랭크 파일)');oRank.value='rank';
-  sortSel.append(oId,oTier,oFreq,oRank);
+  sortSel.append(oFreq,oId,oTier,oRank);
+  sortSel.value=expertLive.sortMode;
   sortSel.onchange=()=>{
    expertLive.sortMode=sortSel.value;
    expertLive.distZoomStart=0;expertLive.distZoomEnd=1;
@@ -2140,8 +2259,7 @@ function renderExpertLiveShell(){
   legend.innerHTML='<span>밝기: 활성 빈도</span><span>·</span><span class="pulse-hint">흰색 테두리: 방금 활성</span><span>·</span><span>행 클릭 시 레이어 확대</span>';
   foot.append(countEl,legend);
 
-  const empty=el('div','expert-live-empty');
-  card.append(top,empty,distWrap,cWrap,foot);
+  card.append(top,distWrap,cWrap,foot);
   host.replaceChildren(card);
   expertLive.canvas=canvas;
   expertLive.tooltip=tip;
@@ -2151,32 +2269,19 @@ function renderExpertLiveShell(){
   expertLive.distTip=distTip;
  }
 
- const hasData=layers.length>0;
- const empty=host.querySelector('.expert-live-empty');
- empty.hidden=hasData;
- if(!hasData){
-  const notes={
-   'native-split-unavailable':'분산 추론의 레이어별 전문가 활성은 아직 계측하지 않습니다.',
-   'remote-unavailable':'이 원격 PC의 전문가 활성은 아직 조회할 수 없습니다.',
-   'pending':'전문가 활성 정보를 조회 중입니다.',
-  };
-  empty.textContent=notes[expertLive.source]||'적재된 모델의 전문가 활성 정보가 없습니다.';
-  if(expertLive.distWrap)expertLive.distWrap.hidden=true;
- }
- if(expertLive.canvas)expertLive.canvas.parentElement.hidden=!hasData;
- host.querySelector('.expert-live-foot').hidden=!hasData;
- $('expert-live-stats').hidden=!hasData;
  const badge=host.querySelector('.expert-live-badge');
  if(badge){
-  if(expertLive.isLive){
+  const delayed=layers.filter(l=>l.snapshot).map(l=>l.layer);
+  badge.title=delayed.length?'적재 보고서 기준 레이어 '+delayed.join(', ')+' · 해당 PC의 작업기와 엔진 버전을 확인하세요.':'';
+  if(expertLive.isLive&&delayed.length){
+   badge.className='expert-live-badge';
+   badge.textContent=residencyPaused?'일시정지':(delayed.length===layers.length?'적재 보고서 기준':'LIVE · '+delayed.length+'개 레이어 지연');
+  }else if(expertLive.isLive){
    badge.className='expert-live-badge is-live';
-   badge.textContent=(residencyPaused?'일시정지':expertLive.source==='basalt-decode-lookups'?'LIVE · 디코딩 조회':'LIVE')
-     +(expertLive.pcId==='all'&&expertLive.scope==='local'?' · 이 PC만':'');
-   badge.title=expertLive.source==='basalt-decode-lookups'?'엔진이 계측한 디코딩 조회입니다. 채택되지 않은 추측 토큰의 연산을 포함할 수 있습니다. 색과 비율은 현재 배치 기준이며 조회 당시의 적중률이 아닙니다.':'';
+   badge.textContent=residencyPaused?'일시정지':expertLive.pcId==='all'&&['local','remote'].includes(expertLive.scope)?(expertLive.scope==='local'?'LIVE · 이 PC만':'LIVE · 원격만'):'LIVE';
   }else{
    badge.className='expert-live-badge';
-   badge.textContent=hasData?'배치 스냅샷'+(expertLive.pcId==='all'&&expertLive.scope==='local'?' · 이 PC만':''):'계측 없음';
-   badge.title='';
+   badge.textContent=expertLive.source==='legacy-engine'?'스냅샷 (엔진 재시작 시 실시간)':'스냅샷';
   }
  }
  updateExpertLiveSelectors();
@@ -2203,7 +2308,7 @@ function updateExpertLiveStats(){
   }
  }
  const totalAll=cVram+cPeer+cRam+cSsd;
- const useFreq=expertLive.isLive&&fTotal>0;
+ const useFreq=fTotal>0;
  const denom=useFreq?fTotal:Math.max(1,totalAll);
  const pct=v=>(v*100/denom).toFixed(1)+'%';
  const mkStat=(dotCls,label,val,sub)=>{
@@ -2221,10 +2326,9 @@ function updateExpertLiveStats(){
  if(cPeer>0)items.push(mkStat('peer','Peer',pct(useFreq?fPeer:cPeer),`${cPeer.toLocaleString()}개`));
  items.push(mkStat('ram','RAM',pct(useFreq?fRam:cRam),`${cRam.toLocaleString()}개`));
  if(cSsd>0)items.push(mkStat('ssd','SSD',pct(useFreq?fSsd:cSsd),`${cSsd.toLocaleString()}개`));
- statsEl.title=useFreq?'누적 디코딩 조회를 현재 전문가 배치에 따라 분류한 비율입니다. 조회 당시 적중률은 아닙니다.':'현재 배치된 전문가 수의 비율입니다.';
  if(expertLive.isLive){
   const rate=expertLive.lookupsPerSec>=1000?(expertLive.lookupsPerSec/1000).toFixed(1)+'k/s':Math.round(expertLive.lookupsPerSec)+'/s';
-  items.push(mkStat('','조회 속도',rate,useFreq?(expertLive.source==='basalt-decode-lookups'?'현재 배치 기준':'활성 가중 비율'):'배치 비율'));
+  items.push(mkStat('','조회 속도',rate,useFreq?'활성 가중 비율':'배치 비율'));
  }
  statsEl.replaceChildren(...items);
  if(countEl){
@@ -2323,7 +2427,7 @@ function drawExpertLiveCanvas(flashOnly=false){
    bctx.textAlign='right';
    bctx.fillText(`${Math.round(pctVal)}%`,width-8,cy);
 
-   rowsMeta.push({layer:l.layer,y,barH,items,cellW});
+   rowsMeta.push({layer:l.layer,y,barH,items,cellW,totFreq});
   }
   expertLive.layout={mode:'strips',stripX,stripW,padTop,rowH,rowsMeta};
   expertLive.baseDirty=false;
@@ -2412,7 +2516,7 @@ function drawSingleLayerGrid(canvas,width,dpr,layerObj,flashOnly=false){
     bctx.fillText(expertLabel(c.expert),c.x+c.w/2,c.y+c.h/2+0.5);
    }
   }
-  expertLive.layout={mode:'grid',layer:layerObj.layer,cells};
+  expertLive.layout={mode:'grid',layer:layerObj.layer,cells,totFreq};
   expertLive.baseDirty=false;
  }
 
@@ -2702,11 +2806,11 @@ function hitTestExpertCanvas(e){
   if(mx<lay.stripX||mx>lay.stripX+lay.stripW)return {layerOnly:rm.layer,mx,my,rect};
   const cIdx=Math.min(rm.items.length-1,Math.max(0,Math.floor((mx-lay.stripX)/rm.cellW)));
   const item=rm.items[cIdx];
-  return item?{item,mx,my,rect}:null;
+  return item?{item,mx,my,rect,totFreq:rm.totFreq}:null;
  }
  if(lay.mode==='grid'){
   for(const c of lay.cells){
-   if(mx>=c.x&&mx<=c.x+c.w&&my>=c.y&&my<=c.y+c.h)return {item:c,mx,my,rect};
+   if(mx>=c.x&&mx<=c.x+c.w&&my>=c.y&&my<=c.y+c.h)return {item:c,mx,my,rect,totFreq:lay.totFreq};
   }
  }
  return null;
@@ -2729,6 +2833,8 @@ function onExpertStripHover(e){
  const nameSuffix=best.name?` (${best.name})`:'';
  tip.textContent=`레이어 ${best.layer} · ${expertLabel(best.expert)}${nameSuffix} · ${tierName} · 누적 ${best.freq.toLocaleString()}회${delta?` (+${delta})`:''}`;
  tip.hidden=false;
+ const share=hit.totFreq>0?((best.freq/hit.totFreq)*100).toFixed(3)+'%':'\u2014';
+ tip.textContent+=' / '+hit.totFreq.toLocaleString()+'\uD68C ('+share+')';
  const tx=Math.min(hit.rect.width-tip.offsetWidth-10,Math.max(8,hit.mx+12));
  const ty=hit.my>44?hit.my-tip.offsetHeight-10:hit.my+14;
  tip.style.left=tx+'px';
@@ -2751,13 +2857,13 @@ function onExpertStripClick(e){
 }
 
 function ensureExpertLiveAnim(){
- if(expertLive.raf||!isExpertLiveActive())return;
+ if(expertLive.raf||residencyPaused||!isExpertLiveActive())return;
  expertLive.lastAnimMs=performance.now();
  const step=now=>{
   expertLive.raf=0;
   if(!isExpertLiveActive())return;
   const elapsed=now-expertLive.lastAnimMs;
-  if(elapsed<50){
+  if(elapsed<30){
    expertLive.raf=requestAnimationFrame(step);
    return;
   }
@@ -2803,8 +2909,8 @@ if($('global-lru-apply'))$('global-lru-apply').onclick=async()=>{
 if($('residency-save-preset'))$('residency-save-preset').onclick=()=>{
  const dlg=$('save-placement-preset-dialog'),inp=$('save-placement-name');
  if(!dlg||!inp)return;
- const base=state?.front?.model||'현재 모델';
- inp.value=base+' (모델 설정)';
+ const base=state?.session?.model||lastPcExec?.model_name||'현재-배치';
+ inp.value=`${base} (배치 저장)`;
  dlg.showModal();
  inp.focus();inp.select();
 };
@@ -2817,7 +2923,7 @@ if($('save-placement-form'))$('save-placement-form').onsubmit=async e=>{
  try{
   const r=await api('/api/residency/save-preset',{name});
   dlg.close();
-  notice(r.preset.name+' 프리셋을 저장했습니다.'+(r.rank?' 현재 전문가 배치를 재적재 순위에 반영했습니다.':''));
+  notice(`프리셋 '${r.preset.name}'을(를) 저장했습니다. (전문가 ${r.experts_captured}개 배치 기록)`);
   await loadProfile().catch(()=>{});
  }catch(err){notice(err.message,true);}finally{btn.disabled=false;}
 };
@@ -2836,12 +2942,13 @@ if($('residency-toggle-all'))$('residency-toggle-all').onclick=()=>{
 };
 
 let monitorRequest=null;
-async function pollMonitor(forceResidency=false,{afterCurrent=false}={}){
+async function pollMonitor(forceResidency=false,{afterCurrent=false,placementOnly=false}={}){
  if(!csrf||document.querySelector('[data-panel=resources]').hidden||document.hidden)return;
+ if(residencyPaused&&!forceResidency)return;
  if(afterCurrent&&monitorRequest)await monitorRequest;
  if(monitorRequest)return;
- monitorRequest=api('/api/monitor',forceResidency?{force:true}:{})
-  .then(r=>renderMonitor(r.pcs,forceResidency,r.pc_exec||null))
+ monitorRequest=api('/api/monitor',placementOnly?{placement_only:true}:forceResidency?{force:true}:{})
+  .then(r=>{if(forceResidency||!residencyPaused)renderMonitor(r.pcs,forceResidency,r.pc_exec||null);})
   .catch(e=>{
    if(activeExpertModal?.isOpen())activeExpertModal.refresh([]);
    else $('monitor-time').textContent=e.message;
@@ -2855,7 +2962,6 @@ const KV_CHOICES=[['fp16','FP16'],['bf16','BF16'],['int8','Q8(INT8)'],['q5_1','Q
 // ---- runtime state
 function renderRuntime(){
  const f=state.front;
- $('global-lru-policy-bar').hidden=state.capabilities?.global_lru_policy===false;
  $('residency-save-preset').disabled=!state.session?.active;
  const cleanup=$('cleanup-warning'),warning=state.llama?.cleanup_warning||'';
  if(cleanup.textContent!==warning)cleanup.textContent=warning;
@@ -3173,11 +3279,16 @@ function renderLayerLayout(rows){
  layoutSummary();
 }
 
+function canApplyPlacement(preset){
+ const rows=preset?.layout_rows;
+ return !Array.isArray(rows)||Boolean(preset.expert_snapshot);
+}
 function fillPresets(preferred){
  const sel=$('preset-list'),keep=preferred===undefined?sel.value:preferred;sel.replaceChildren();const empty=el('option','','프리셋 선택');empty.value='';sel.append(empty);
  for(const p of profile?.presets||[]){const o=el('option','',p.name);o.value=p.id;sel.append(o);}if((profile?.presets||[]).some(p=>p.id===keep))sel.value=keep;
  const chosen=(profile?.presets||[]).find(p=>p.id===sel.value);$('preset-load').disabled=!chosen||profileSaving;$('preset-delete').disabled=!chosen||profileSaving;
- $('preset-apply').disabled=!chosen||profileSaving||!profile?.capabilities?.local_full_model_presets||Array.isArray(chosen?.layout_rows);
+ $('preset-apply').textContent=chosen?.layout_rows&&chosen.expert_snapshot?'저장된 PC에서 실행':'이 PC에서 실행';
+ $('preset-apply').disabled=!chosen||profileSaving||!profile?.capabilities?.local_full_model_presets||!canApplyPlacement(chosen);
  if(layerLayout)layoutSummary();
 }
 async function newPreset(){
@@ -3206,7 +3317,7 @@ $('preset-apply').onclick=()=>action(async()=>{
  const id=$('preset-list').value;
  if(!id||profileSaving)return;
  const chosen=profile?.presets.find(p=>p.id===id);
- if(!chosen||Array.isArray(chosen.layout_rows)||!confirm(chosen.name+' 프리셋을 이 PC에 적재하시겠습니까? 실행 중인 모델을 교체합니다.'))return;
+ if(!chosen||!canApplyPlacement(chosen)||!confirm(chosen.name+' 프리셋을 '+(chosen.layout_rows?'저장된 PC에':'이 PC에')+' 적재하시겠습니까? 실행 중인 모델을 교체합니다.'))return;
  profileSaving=true;fillPresets(id);
  try{
   const result=await api('/api/presets/apply',{preset_id:id});
@@ -3238,6 +3349,6 @@ async function refresh(initial=false){state=await api('/api/state');csrf=state.c
 if($('copy-pair'))$('copy-pair').onclick=()=>action(async()=>{const p=await api('/api/worker/pairing',{});const text=JSON.stringify(p);try{await navigator.clipboard.writeText(text);if($('pair-output'))$('pair-output').hidden=true;notice('이 PC 연결 정보를 복사했습니다. 다른 PC의 [+ PC 등록]에 붙여 넣으십시오.');}catch{if($('pair-output')){$('pair-output').hidden=false;$('pair-output').value=text;$('pair-output').select();}notice('아래 연결 정보를 복사하여 다른 PC에 등록하십시오.');}});
 document.addEventListener('click',e=>{for(const d of document.querySelectorAll('details.more[open]'))if(!d.contains(e.target))d.open=false;});
 
-refresh(true).then(()=>{if(!document.querySelector('[data-panel=resources]').hidden){pollMonitor();}api('/api/residency/lru-policy',{}).then(res=>{if(res&&Number.isInteger(res.win)&&Number.isInteger(res.min_miss)){residencyLruPolicy={win:res.win,min_miss:res.min_miss,cpu_first:res.cpu_first!==false};syncGlobalLruBar();}}).catch(()=>{});}).catch(e=>notice(e.message,true));
-setInterval(async()=>{if(rendering)return;rendering=true;try{const old=JSON.stringify(state?.nodes);state=await api('/api/state');csrf=state.csrf;renderNativeSplit();if(JSON.stringify(state.nodes)!==old)renderNodes();renderRuntime();if(lost){lost=false;notice('');}}catch(e){lost=true;notice('관리자 연결이 끊겼습니다. 실행 창을 확인하십시오.',true);}finally{rendering=false;}},1500);
+refresh(true).then(()=>{if(!document.querySelector('[data-panel=resources]').hidden){pollMonitor();}if(state.capabilities?.global_lru_policy!==false)api('/api/residency/lru-policy',{}).then(res=>{if(res&&Number.isInteger(res.win)&&Number.isInteger(res.min_miss)){residencyLruPolicy={win:res.win,min_miss:res.min_miss,cpu_first:res.cpu_first!==false};syncGlobalLruBar();}}).catch(()=>{});}).catch(e=>notice(e.message,true));
+setInterval(async()=>{if(rendering||document.hidden||(residencyPaused&&!document.querySelector('[data-panel=resources]').hidden))return;rendering=true;try{const old=JSON.stringify(state?.nodes);state=await api('/api/state');csrf=state.csrf;renderNativeSplit();if(JSON.stringify(state.nodes)!==old)renderNodes();renderRuntime();if(lost){lost=false;notice('');}}catch(e){lost=true;notice('관리자 연결이 끊겼습니다. 실행 창을 확인하십시오.',true);}finally{rendering=false;}},1500);
 

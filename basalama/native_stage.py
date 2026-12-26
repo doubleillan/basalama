@@ -222,6 +222,9 @@ class NativeStage:
                                       segments=[[a, b] for a, b in segs])
                 else:
                     raise StageError("native protocol mismatch")
+            control = self.expert_activity.control
+            if control.ready.is_set():
+                control.execute(self.process, {"action": "policy", "pid": self.process.pid, **control.policy})
         except BaseException:
             self.close()
             raise
@@ -236,6 +239,10 @@ class NativeStage:
                     break
                 if raw.startswith(b"STAGE_"):
                     self.lines.put(raw.decode("ascii").strip())
+                elif raw.strip() == b"INFO placement=1":
+                    self.expert_activity.control.ready.set()
+                elif raw.startswith(b"PLACEMENT_REPLY "):
+                    self.expert_activity.control.reply(raw.decode("utf8", "replace").strip())
                 elif raw.startswith(b"EXPERT_ACTIVITY "):
                     self.expert_activity.feed(raw.decode("ascii", "ignore").strip())
                 elif raw.startswith(b"INFO cards="):
@@ -278,6 +285,12 @@ class NativeStage:
                 self._write_done.put(exc)
 
     def _call(self, command, reply):
+        # Keep each stage transaction together. Placement can enter between steps;
+        # its output goes directly to Control, never to the inference reply queue.
+        with self.expert_activity.control.lock:
+            return self._exchange_stage(command, reply)
+
+    def _exchange_stage(self, command, reply):
         require(not self.broken, "native stage requires restart")
         try:
             # Persistent writer thread avoids per-command OS thread creation while keeping writes bounded.
@@ -647,6 +660,21 @@ class StageWorker:
             return self.identity
         if op in ("prepare", "unload"):
             return {"error": "remote preparation is disabled"}
+        if op == "placement":
+            require(req.keys() == {"op", "request"} and type(req["request"]) is dict, "invalid placement")
+            with self.lock:
+                require(self.model_ready(), "stage unavailable")
+                request = req["request"]
+                process = self.native.process
+                if self.owner is not None:
+                    require(request.get("action") in ("move", "policy", "limits", "snapshot")
+                            and request.get("pid") == process.pid, "stage is in use")
+                if request.get("action") in ("policy", "snapshot", "restore", "activate") and "pid" not in request:
+                    request = dict(request, pid=process.pid)
+                try:
+                    return self.native.expert_activity.control.execute(process, request, self.segments)
+                except (ValueError, OSError) as exc:
+                    raise StageError(str(exc)) from exc
         sid = req.get("session")
         require(isinstance(sid, str) and len(sid) == 32 and
                 all(c in "0123456789abcdef" for c in sid), "invalid session")

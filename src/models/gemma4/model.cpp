@@ -17,6 +17,9 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/mapped_file.hpp"
+#include <array>
+#include <cstring>
 #include "basalt/platform/file.hpp"
 
 #include <cuda_runtime.h>
@@ -149,6 +152,51 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
     s.path = req.paths.front();
     s.fd = fd_;
     s.range = pack_.experts_range;
+    if (s.range.path.rfind("basalt-ram:", 0) == 0) {
+        // The interleaved startup reference is released after READY. Keep a
+        // read-only view of the original GGUF, not another copy of the model.
+        auto view = platform::MappedFile::open_ro(pack_.external_gguf, &err);
+        if (!view) return false;
+        auto disk = std::make_shared<platform::MappedFile>(std::move(*view));
+        struct Slice { const uint8_t* data; size_t stride; };
+        std::vector<std::array<Slice, 6>> parts(g.n_layers);
+        for (int l = 0; l < g.n_layers; ++l) {
+            const auto& el = pack_.experts[l];
+            size_t pos = 0, total = 0;
+            for (const char* suffix : {".weight", ".scale"}) {
+                for (const char* role : {"gate", "up", "down"}) {
+                    const auto* t = pack_.find("blk." + std::to_string(l) + ".ffn_" + role + "_exps" + suffix);
+                    if (!t || t->file_path != pack_.external_gguf || !t->bytes || t->bytes % g.n_expert ||
+                        t->offset > disk->size() || t->bytes > disk->size() - t->offset ||
+                        t->type != (pos < 3 ? kTypeNvfp4 : kTypeF32) ||
+                        (pos >= 3 && t->bytes != (size_t)g.n_expert * sizeof(float))) {
+                        err = "invalid external expert tensor range";
+                        return false;
+                    }
+                    const size_t stride = (size_t)(t->bytes / g.n_expert);
+                    parts[l][pos++] = {disk->data() + t->offset, stride};
+                    total += stride;
+                }
+            }
+            if (total + sizeof(float) != el.blob_bytes || el.gu_type != kTypeNvfp4 || el.d_type != kTypeNvfp4) {
+                err = "incorrect external expert blob size";
+                return false;
+            }
+        }
+        s.external_blob = [disk, parts = std::move(parts), n = g.n_expert](int l, int e, uint8_t* dst, cudaStream_t* stream) {
+            if (!disk->data() || !dst || (size_t)l >= parts.size() || e < 0 || e >= n) return false;
+            for (const auto& slice : parts[l]) {
+                const auto* src = slice.data + (size_t)e * slice.stride;
+                if (!stream) std::memcpy(dst, src, slice.stride);
+                else if (cudaMemcpyAsync(dst, src, slice.stride, cudaMemcpyHostToDevice, *stream) != cudaSuccess)
+                    return false;
+                dst += slice.stride;
+            }
+            if (stream) return cudaMemsetAsync(dst, 0, sizeof(float), *stream) == cudaSuccess;
+            std::memset(dst, 0, sizeof(float));
+            return true;
+        };
+    }
     s.gpus = req.gpus;
     s.diag_tier_ram = req.diag_tier_ram;
     s.diag_tier_vram = req.diag_tier_vram;

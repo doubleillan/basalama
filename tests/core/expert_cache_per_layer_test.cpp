@@ -15,6 +15,24 @@ int main() {
         return 77;
     }
     std::string err;
+    // The GGUF uploader starts on its own non-blocking stream as soon as
+    // open returns. No pending default-stream zero fill may overwrite it.
+    {
+        cudaStream_t upload = nullptr;
+        if (cudaStreamCreateWithFlags(&upload, cudaStreamNonBlocking) != cudaSuccess) return 1;
+        constexpr int bytes = 1 << 20;
+        const std::vector<uint8_t> pattern(bytes, 0x6a);
+        basalt::core::ExpertCache cache;
+        if (!cache.open(128, 1, 128, bytes, err) ||
+            cudaStreamQuery(nullptr) != cudaSuccess ||
+            cudaMemsetAsync(cache.device_slot(0), 0x6a, bytes, upload) != cudaSuccess ||
+            cudaStreamSynchronize(upload) != cudaSuccess ||
+            !cache.verify_slot(0, pattern.data(), err, bytes)) {
+            std::fprintf(stderr, "non-blocking initial cache fill failed: %s\n", err.c_str());
+            return 1;
+        }
+        if (cudaStreamDestroy(upload) != cudaSuccess) return 1;
+    }
     for (int sized = 0; sized < 2; ++sized) {
         basalt::core::ExpertCache cache;
         const bool ok = sized ? cache.open_sized(std::vector<int64_t>(6, 1024), 3, 4, err)

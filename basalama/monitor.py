@@ -39,6 +39,53 @@ def host_ram_info() -> dict[str, Any]:
     return {"total_gib": 0.0, "free_gib": 0.0, "used_gib": 0.0, "load_pct": 0}
 
 
+class _GpuValue(ctypes.Structure):
+    _fields_ = [("status", ctypes.c_ulong), ("bytes", ctypes.c_longlong)]
+
+
+class _GpuItem(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_wchar_p), ("value", _GpuValue)]
+
+
+def _dedicated_memory() -> dict[int, int]:
+    """Read Windows dedicated usage across adapters. WDDM can report N/A in nvidia-smi."""
+    pdh = ctypes.WinDLL("pdh")
+    handle = ctypes.c_void_p
+    word = ctypes.c_ulong
+    pdh.PdhOpenQueryW.argtypes = [ctypes.c_wchar_p, ctypes.c_size_t, ctypes.POINTER(handle)]
+    pdh.PdhAddEnglishCounterW.argtypes = [handle, ctypes.c_wchar_p, ctypes.c_size_t, ctypes.POINTER(handle)]
+    pdh.PdhCollectQueryData.argtypes = [handle]
+    pdh.PdhGetFormattedCounterArrayW.argtypes = [handle, word, ctypes.POINTER(word), ctypes.POINTER(word), handle]
+    pdh.PdhCloseQuery.argtypes = [handle]
+    query, counter = handle(), handle()
+    if pdh.PdhOpenQueryW(None, 0, ctypes.byref(query)):
+        return {}
+    try:
+        path = r"\GPU Process Memory(*)\Dedicated Usage"
+        if pdh.PdhAddEnglishCounterW(query, path, 0, ctypes.byref(counter)) or pdh.PdhCollectQueryData(query):
+            return {}
+        size, count = word(), word()
+        args = counter, 0x400, ctypes.byref(size), ctypes.byref(count)  # PDH_FMT_LARGE
+        pdh.PdhGetFormattedCounterArrayW(*args, None)
+        if not size.value:
+            return {}
+        buf = ctypes.create_string_buffer(size.value)
+        if pdh.PdhGetFormattedCounterArrayW(*args, buf):
+            return {}
+        items = ctypes.cast(buf, ctypes.POINTER(_GpuItem))
+        result = {}
+        for index in range(count.value):
+            item = items[index]
+            parts = (item.name or "").split("_", 2)
+            if len(parts) == 3 and parts[0] == "pid" and parts[1].isdecimal() and item.value.status in (0, 1):
+                pid = int(parts[1])
+                result[pid] = result.get(pid, 0) + max(0, item.value.bytes)
+        return result
+    finally:
+        pdh.PdhCloseQuery(query)
+
+
+
 def gpu_vram_info() -> list[dict[str, Any]]:
     try:
         out = subprocess.check_output(

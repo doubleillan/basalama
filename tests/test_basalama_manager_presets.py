@@ -70,11 +70,20 @@ class BasalamaManagerPresetTest(TestCase):
         status, settings = self.post("pc-exec-settings")
         self.assertEqual(status, 200)
         self.assertFalse(settings["supported"])
-        for endpoint in ("residency/lru-policy", "residency/move-experts", "residency/move-component"):
+        status, data = self.post("residency/lru-policy")
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.handler.headers = {"Host": "127.0.0.1:8100"}
+        self.handler.server = SimpleNamespace(server_port=8100)
+        self.handler.client_address = ("127.0.0.1", 12345)
+        for endpoint in ("move-experts", "slot-limits", "save-preset", "lru-policy"):
             with self.subTest(endpoint=endpoint):
-                status, data = self.post(endpoint)
-                self.assertEqual(status, 501)
-                self.assertFalse(data["ok"])
+                status, data = self.post("residency/" + endpoint, {"pid": 1})
+                self.assertEqual(status, 403)
+                self.assertIn("error", data)
+        status, data = self.post("residency/move-component")
+        self.assertEqual(status, 501)
+        self.assertFalse(data["ok"])
 
     def test_external_draft_requires_explicit_dflash_and_preserves_the_mode(self):
         payload = {"model": "sample", "name": "DFlash", "rows": [self.local]}

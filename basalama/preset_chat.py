@@ -1,5 +1,5 @@
 """Resolve server-owned two-stage presets for text chat. Never use the status port for inference."""
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit
 
 from .native_stage import SAMPLER_UNAVAILABLE, StageError, split_sampling
@@ -37,6 +37,7 @@ class Layout:
     draft_target: int | None = None
     mtp_module: str | None = None
     route: str = ""
+    expert_snapshot: dict | None = field(default=None, compare=False, repr=False)
 
     def segments_by_pc(self):
         return dict(self.pc_segments)
@@ -174,7 +175,8 @@ def layout(app, preset):
                   remote_ranks=tuple(remote_ranks_map.items()),
                   remote_models=tuple(remote_models_map.items()),
                   expert_prediction=exp_pred, tps_limit=rate,
-                  spec_lookup=spec_lookup, draft_target=draft_target, mtp_module=mtp_module)
+                  spec_lookup=spec_lookup, draft_target=draft_target, mtp_module=mtp_module,
+                  expert_snapshot=preset.get("expert_snapshot"))
 
 
 def resolve(app, route):
@@ -186,8 +188,8 @@ def resolve(app, route):
 
 
 def prepare(app, plan):
-    """Preload a classic two-PC distributed preset (front + rear in parallel)."""
-    if plan.is_pipeline:
+    """Prepare the saved placement on all participating stages before the next chat."""
+    if plan.is_pipeline and not plan.expert_snapshot:
         return None
     split = runtime(app, plan)
     try:
@@ -198,6 +200,8 @@ def prepare(app, plan):
     except (split_engram.SplitEngramError, split_rank.SplitRankError) as exc:
         raise PresetError(str(exc)) from None
     try:
+        if plan.is_pipeline:
+            return split.prepare_pipeline(plan, _peer_hosts(app, plan, split.settings.port))
         return split.prepare(plan)
     except StageError as exc:
         raise PresetError(str(exc)) from None

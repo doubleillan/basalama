@@ -66,6 +66,8 @@ class PresetStore:
             "tps_limit": payload.get("tps_limit"),
             "updated_at": time.time(),
         }
+        if isinstance(payload.get("expert_snapshot"), dict) and payload["expert_snapshot"]:
+            record["expert_snapshot"] = payload["expert_snapshot"]
         if payload.get("layout_rows") is not None:
             record["layout_rows"] = payload["layout_rows"]
         if isinstance(payload.get("engine_settings"), dict) and payload["engine_settings"]:

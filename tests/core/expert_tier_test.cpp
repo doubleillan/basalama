@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -209,7 +210,136 @@ int main() {
                 ++checked;
             }
         CHECK(checked == kLayers * kSlots);
+        // The private placement protocol changes the actual sources used by decode.
+        auto control = [&](const std::string& command) {
+            core::ExpertPlacement::Request req;
+            std::string reason = req.parse(command, kLayers, kExperts);
+            if (reason.empty()) reason = tier.placement_control(req, req.layer);
+            if (!reason.empty()) std::fprintf(stderr, "placement: %s\n", reason.c_str());
+            CHECK(reason.empty());
+        };
+        const std::string mask = "1" + std::string(kExperts - 2, '0') + "1";
+        std::string pattern = std::string(kSlots, '0') + std::string(kExperts - kSlots - 1, '1') + "2";
+        const auto layout = [&] {
+            control("SET 0 8 40 1 " + pattern + " " + mask);
+            for (int e = 0; e < kExperts; ++e) {
+                const auto loc = tier.locate(0, e);
+                const uint8_t* bytes = data.data() + (size_t)e * blob;
+                if (pattern[e] == '0') {
+                    CHECK(loc.dev && cudaMemcpy(back.data(), loc.dev, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+                    CHECK(std::memcmp(back.data(), bytes, blob) == 0);
+                } else if (pattern[e] == '1') {
+                    CHECK(!loc.dev && loc.pinned && std::memcmp(loc.pinned, bytes, blob) == 0);
+                } else {
+                    CHECK(!loc.dev && !loc.pinned && !loc.peer);
+                }
+            }
+        };
+        layout();
+        std::swap(pattern[1], pattern[kExperts - 1]);
+        layout();
+        std::swap(pattern[1], pattern[kExperts - 1]);
+        layout();
+        const auto route = [&](int32_t id, bool fetch) {
+            tier.begin_token(1);
+            core::ExpertTier::Lookup lk;
+            CHECK(tier.lookup(0, &id, 1, lk, err));
+            CHECK((tier.fetch(0, lk) > 0) == fetch);
+            if (fetch) tier.await_fetch(nullptr);
+            tier.promote(0, lk);
+            tier.settle();
+            CHECK(tier.locate(0, 0).dev != nullptr);
+            CHECK(!tier.locate(0, kExperts - 1).pinned);
+        };
+        for (int cpu : {0, 1}) {
+            layout();
+            control("POLICY 3 2 " + std::to_string(cpu));
+            for (const char* caps : {"8 -1 -1 ", "-1 40 -1 ", "-1 -1 1 "}) {
+                control(std::string("SET 0 ") + caps + pattern + " " + mask);
+                route(kSlots, false);
+                route(kSlots, false);
+                CHECK(tier.locate(0, kSlots).dev == nullptr);
+            }
+            control("SET 0 -1 -1 -1 " + pattern + " " + mask);
+            route(kSlots, false);
+            CHECK(tier.locate(0, kSlots).dev == nullptr);
+            route(kSlots, cpu == 0);
+            CHECK(tier.locate(0, kSlots).dev != nullptr);
+            route(kExperts - 1, false);
+            route(kExperts - 1, false);
+            CHECK(!tier.locate(0, kExperts - 1).dev);
+        }
         cudaFreeHost(h_rows);
+    }
+    // An all-GPU load has no original RAM swap slot. Check an empty slot
+    // and a layer override in both orders, including every resident byte.
+    {
+        core::ExpertTierSpec spec;
+        spec.name = "test";
+        spec.area = "basalt test";
+        spec.n_layers = kLayers;
+        spec.n_expert = kExperts;
+        spec.n_embd = spec.n_ff = kDim;
+        spec.top_k = 1;
+        spec.keep_homes = true;
+        spec.diag_tier_ram = 0;
+        spec.diag_tier_vram = kExperts;
+        for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t)l * kExperts * blob, blob, 0.f});
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        auto storage = std::make_unique<core::ExpertTier>(spec);
+        core::ExpertTier& tier = *storage;
+        float* rows = nullptr;
+        CHECK(cudaHostAlloc((void**) &rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+        core::LoadPlan plan;
+        core::Loader loader;
+        std::string err;
+        if (!tier.open({}, rows, plan, err) || !loader.run(plan, err) || !tier.attach(err)) {
+            std::fprintf(stderr, "all resident load: %s\n", err.c_str());
+            return 1;
+        }
+        const std::string zeros(kExperts, '0');
+        auto command = [&](const std::string& line) {
+            core::ExpertPlacement::Request request;
+            CHECK(request.parse(line, kLayers, kExperts).empty());
+            CHECK(tier.placement_control(request, request.layer).empty());
+        };
+        for (int cpu : {1, 0}) {
+            command("POLICY 4 1 " + std::to_string(cpu));
+            for (int cap : {kExperts, kExperts - 1}) {
+                const bool automatic = cap == kExperts;
+                command("SET 0 " + std::to_string(automatic ? -1 : cap) + " -1 -1 1" + zeros.substr(1) + " " + zeros);
+                int32_t id = 0;
+                for (int round = 0; round < (cap == kExperts ? 1 : 4); ++round) {
+                    tier.begin_token(1);
+                    core::ExpertTier::Lookup lk;
+                    CHECK(tier.lookup(0, &id, 1, lk, err));
+                    CHECK((tier.fetch(0, lk) > 0) == (automatic && !cpu));
+                    if (automatic && !cpu) tier.await_fetch(nullptr);
+                    tier.promote(0, lk);
+                    tier.settle();
+                    CHECK((tier.locate(0, id).dev != nullptr) == automatic);
+                    int gpu = 0;
+                    std::vector<uint8_t> readback(blob);
+                    for (int e = 0; e < kExperts; ++e) {
+                        const auto src = tier.locate(0, e);
+                        const auto* expected = data.data() + (size_t)e * blob;
+                        if (src.dev) {
+                            ++gpu;
+                            CHECK(cudaMemcpy(readback.data(), src.dev, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+                            CHECK(std::memcmp(readback.data(), expected, blob) == 0);
+                        } else {
+                            id = e;
+                            CHECK(src.pinned && std::memcmp(src.pinned, expected, blob) == 0);
+                        }
+                    }
+                    CHECK(gpu == cap);
+                }
+                command("SET 0 -1 -1 -1 " + zeros + " " + zeros);
+            }
+        }
+        cudaFreeHost(rows);
     }
     // a bounded lend (ExpertTierSpec::lend_segment) with copies weighted by layer: half the arena goes, every layer keeps a
     // prefix of its slots in proportion to its share and its most recently used experts, every slot it says it holds has

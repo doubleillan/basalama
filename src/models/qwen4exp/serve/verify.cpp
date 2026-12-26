@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/verify.cpp - verify operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
 #include "../cli/kv_batch.hpp"
@@ -53,6 +54,19 @@ int Engine::init_verify() {
     vh.blob = thits.blob;
     vh.slot_off = xcache.slot_offsets();   // the device plan's pointers
     vh.n_slots = xcache.slots();
+    // On 640-wide NVFP4 stages the device planner would dereference every
+    // missed expert across PCIe. Use the same GPU arithmetic on staged RAM
+    // groups, leaving CPU-first promotions and non-copyable rows to the pool.
+    // Keep device-only routing features and peer GPU plans on their own path.
+    const auto& layout = basalt::kernels::cpu::expert_layout();
+    vh.stage_pcie = network_stage_ && !peer.valid() && xpeers.empty() && !multi_gpu &&
+                    !o.diag_fixed_experts && !o.no_pool && o.pcie_frac > 0.0 &&
+                    !o.route.tail_skip && o.route.prior == 0.0f && layout.native && !layout.fmt.empty();
+    for (size_t l = 0; vh.stage_pcie && l < layout.fmt.size(); ++l) {
+        const auto& f = layout.fmt[l];
+        vh.stage_pcie = !layout.has_per_expert(l) && f.n_ff == 640 &&
+                        f.gu_type == 40 && f.up_type == 40 && f.d_type == 40;
+    }
     if (!fixed_experts(vh, 0)) return 1;
 
     n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;

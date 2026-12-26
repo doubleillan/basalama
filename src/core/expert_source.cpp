@@ -973,7 +973,10 @@ bool FileExpertSource::plan_cache_complement(
 
     // The experts the GPU cache was filled from sit in the file cache and the mapping; give them back first, so the
     // arena below does not have to reclaim them while the drive is being read.
-    if (bytes > 0) {
+    // A streaming GGUF has no contiguous expert view. base_ is its small assembly ring,
+    // and mapped_bytes_ is the *logical* size of the reconstructed experts. The upload
+    // already reclaimed the actual read-only GGUF mapping registered at open().
+    if (bytes > 0 && !gguf_) {
         (void) basalt::platform::drop_mapped_view(base_, mapped_bytes_, 0, mapped_bytes_);
         basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
     }
@@ -1236,11 +1239,11 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
     const bool pin = pc.pin;
     const bool lend = pc.lend;
     const int64_t n_slots = pc.n_slots, lend_from_slot = pc.lend_from_slot;
-    if (!unbuffered) basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
+    if (!unbuffered && !gguf_) basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
     basalt::log::info("basalt", "FileExpertSource: cache complement: allocation %.1f s, registration %.1f s, %.2f GB read in "
                  "the start's pass (%s)", pc.alloc_s, pc.reg_s, (double) pc.read_bytes / 1e9, unbuffered ? "unbuffered" : "buffered");
     // The GPU cache's experts are not in the complement: refilling a lent slot reads them through the view again.
-    basalt::platform::ram_guard_reclaim_view(base_, mapped_bytes_);
+    if (!gguf_) basalt::platform::ram_guard_reclaim_view(base_, mapped_bytes_);
     basalt::log::info("basalt", "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.0f s%s%s",
                  complement_pinned_ ? "mapped pinned" : pin ? "locked resident" : "pageable resident",
                  (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,
@@ -1306,7 +1309,7 @@ bool FileExpertSource::homes_take(const std::vector<std::pair<int32_t, int32_t>>
         }
         detail::HomeRegion r;
         r.bytes = bytes;
-        if (complement_pinned_ || top_pinned_) {
+        if (complement_pinned_ || top_pinned_ || manual_homes_) {
             void* arena = nullptr;
             if (cudaHostAlloc(&arena, (size_t) bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
                 void* alias = nullptr;
@@ -1535,6 +1538,15 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     count = (int64_t) pick.size();
     ++alias_epoch_;
     return total;
+}
+
+bool FileExpertSource::enable_homes() {
+    manual_homes_ = true;
+    if (complement_ready_) return true;
+    if (!mapped() || !complement_offsets_.empty() || n_layers_ <= 0 || n_expert_ <= 0) return false;
+    complement_offsets_.assign((size_t) n_layers_ * n_expert_, kNoComplement);
+    complement_ready_ = true;
+    return true;
 }
 
 bool FileExpertSource::has_resident(int64_t layer, int64_t expert) const {

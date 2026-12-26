@@ -408,6 +408,7 @@ protected:
     }
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override {
         if (TierExperts* ex = m_.experts(); ex && !ex->begin_window(v.stream, err)) return false;
+        key.push_back(m_.experts_off() ? 1 : 0);
         key.push_back((uint64_t) stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data()));
         return true;
     }
@@ -845,6 +846,36 @@ public:
         return n;
     }
     size_t cells_bytes_layer(int l) const { return (g_.shape(l).one ? 1 : 2) * (size_t) m_.context() * cell_bytes(l); }
+
+    bool placement_supported() const override {
+        return m_.tier() && m_.experts() && g_.moe() && m_.window_rows() <= kRows;
+    }
+    std::string placement_control(const std::string& command) override {
+        if (!placement_supported()) return "no mutable expert cache";
+        core::OnDevice here(m_.device());
+        core::ExpertPlacement::Request request;
+        auto err = request.parse(command, g_.n_layers, g_.n_expert);
+        if (!err.empty()) return err;
+        err = m_.tier()->placement_control(request, request.layer);
+        if (!err.empty()) return err;
+        if (!m_.experts()->off_card()) {
+            graphs_.clear();
+            direct_.clear();
+        }
+        m_.experts()->enable_placement();
+        return {};
+    }
+    int expert_activity_width() const override { return m_.tier() ? g_.n_expert : 0; }
+    bool expert_activity(std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
+        if (!m_.tier()) return false;
+        m_.tier()->expert_pairs(homes, routed);
+        return true;
+    }
+    bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
+        if (!m_.tier()) return false;
+        m_.tier()->expert_map(total, homes, routed);
+        return true;
+    }
 
     // the tier's lookups when experts are off the card; else every lookup is a hit
     ExpertCounts expert_counts() const override {

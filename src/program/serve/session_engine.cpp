@@ -161,6 +161,7 @@ public:
         if (o.vision_in_engine && (sessions_[0]->reads_patches() || sessions_[0]->reads_video())) std::printf("%s\n", basalt::vision::video_line().c_str());
         std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
                     sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1" : " media_cache=1");
+        if (placement_supported()) std::puts("INFO placement=1");
         if (sessions_[0]->expert_activity_width() > 0) std::puts("INFO expert_activity=1");
         std::puts("INFO named_cache=1");
         std::puts("INFO dry=1");
@@ -536,6 +537,10 @@ public:
     LookupCounts lookup_counts() override {
         const basalt::model::ModelSession::ExpertCounts c = sessions_[0]->expert_counts();
         return {c.hits, c.lookups, c.offloaded, c.files};
+    }
+    bool placement_supported() const override { return sessions_[0]->placement_supported(); }
+    std::string placement_control(const std::string& command) override {
+        return sessions_[0]->placement_control(command);
     }
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         return sessions_[0]->expert_map(total, homes, routed);

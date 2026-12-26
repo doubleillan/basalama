@@ -32,6 +32,8 @@ public:
     /// `rows`: mapped host rows [kMoePairs][n_embd] the host's pairs land in.
     static std::unique_ptr<TierExperts> make(const Gemma4Model& m, core::ExpertTier& tier, float* rows, std::string& err);
 
+    // Opt in to live placement on loads that started entirely in VRAM.
+    void enable_placement();
     /// Some expert is (or may be) off the card: windows hand those pairs off and prompts stage them.
     bool off_card() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.

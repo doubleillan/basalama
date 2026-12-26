@@ -16,6 +16,16 @@ static void check(bool ok, const char* what) {
 int main() {
     constexpr uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
 
+    check(pin_mapping_cost(25 * GiB, 25 * GiB - 4 * MiB, 25 * GiB) == 4 * MiB,
+          "a stable card charges the observed mapping cost");
+    check(pin_mapping_cost(25 * GiB, 21 * GiB - 4 * MiB, 21 * GiB) == 4 * MiB,
+          "a concurrent worker's four GiB cache is not charged per GiB of pinned weights");
+    check(pin_mapping_cost(25 * GiB, 25 * GiB - 4 * MiB, 29 * GiB) == 4 * MiB,
+          "another worker releasing its cache does not increase the mapping cost");
+    check(pin_mapping_cost(25 * GiB, 25 * GiB, 21 * GiB) == 0 &&
+          pin_mapping_cost(21 * GiB, 25 * GiB, 25 * GiB) == 0,
+          "a changing baseline never underflows the mapping estimate");
+
     // the checkpoint pool: one session's 63 MiB part, the solo chain and one batch slot
     const uint64_t demand_blocks = basalt::program::conv_cache::pool_most(1, 1) + 1;
     const CheckpointBlocks cp = checkpoint_blocks(63 * MiB, {63 * MiB}, 4096 * MiB, 1, 1);

@@ -100,9 +100,12 @@ def bind_stage_source(path: str | Path, role: str, *, cut: int = LAYER_CUT) -> B
     first = SourceStamp.capture(root)
     plan = plan_deepseek1214_stage_weights(root, role, cut=cut)
     stamps = tuple(SourceStamp.capture(Path(p)) for p, _ in plan.shards)
+    # A separate disk table is part of the pinned source but not a shard of the dense tensor recipe.
+    if external := getattr(plan, "external_engram", None):
+        stamps += (SourceStamp.capture(external),)
     signatures = getattr(plan, "source_signatures", ())
     if (not stamps or first != stamps[0] or
-            any(stamp.signature[2] != size for stamp, (_, size) in zip(stamps, plan.shards, strict=True)) or
+            any(stamp.signature[2] != size for stamp, (_, size) in zip(stamps[:len(plan.shards)], plan.shards, strict=True)) or
             (signatures and signatures != tuple(s.signature for s in stamps))):
         raise ValueError("DeepSeek stage source changed while reading its header")
     bound = BoundStageSource(root, role, plan, stamps, cut)

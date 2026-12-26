@@ -98,6 +98,26 @@ basalama-gui.bat --no-browser --port 8100 --api-port 19543
 - **Model & Module Manager**: `http://127.0.0.1:8100/manager/` (configure `models_dir` and `modules_dir`, inspect/select `engram`/`mmproj`/`mtp`/`rank` modules, load/unload/cancel)
 - **OpenAI Loopback API**: `http://127.0.0.1:19543/v1` (`/health`, `/v1/models`, `/v1/chat/completions` with streaming SSE & mid-stream cancellation via `STOP`)
 
+### Live expert placement
+
+Open the Manager's **PC별 적재 현황** panel with an MoE model loaded.
+The manager, each native worker and its engine must be updated together.
+The Qwen4Exp, Gemma 4 and DeepSeek 4.1 expert caches report their live placement to this panel.
+
+- Click a layer to select experts and move their weights between VRAM, RAM and SSD. A manual move pins the selected experts. The sliders adjust a layer or a whole group.
+- Setting any per-layer slot limit suspends automatic swaps on that layer. Choose **기본값** to release its manual pins and resume automatic swaps. The available physical cache and GPU ownership still limit placement.
+- Set the token window, miss threshold and calculation order under **자동 가중치 스왑**. The manager applies this policy to the running engines and remembers it in `.local/expert_policy.json`.
+- Choose **현재 배치를 프리셋으로 저장** to capture the active model, modules, PC ranges, individual expert positions, manual pins and limits. Applying that preset restores them. Reusing the active split in a later chat turn keeps subsequent edits.
+
+The engine moves weights at safe execution boundaries and confirms the resulting placement.
+SSD uses the original read-only model files. An unloaded worker, a stale engine PID or an incompatible layout cannot accept a placement update.
+
+In distributed Qwen4Exp runs, the engine sends each result before copying weights for the next step.
+Independent exchanges share a transfer round. Pinned experts and per-layer limits still apply.
+The Flash Next NVFP4 stage copies eligible RAM weights into GPU staging buffers. With CPU-first swaps, the CPU computes the qualifying misses before promotion. CPU and GPU rounding can lead to different token choices.
+
+Update the engine and manager on each participating PC, then reload the stages. Existing presets and model files need no conversion.
+
 ### Muse Glimmer 1.5 30B
 
 The Muse adapter and tests are ported from [Basalt v0.10.0](https://github.com/jesdga95/basalt/tree/v0.10.0/src/models/museglimmer).

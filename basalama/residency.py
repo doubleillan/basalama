@@ -70,17 +70,13 @@ def placement_view(snapshot, activity):
             total_kv_b = sum(int(c.get("kv") or 0) for c in cards.values() if c.get("kv") is not None)
 
             layers = activity.get("layers") or []
-            total_gpu_exps = sum(sum(1 for t in l["tier"] if t == 0) for l in layers)
-            total_ram_exps = sum(sum(1 for t in l["tier"] if t == 1) for l in layers)
-            if total_card_experts_b > 0 and total_card_slots > 0:
-                blob_b = total_card_experts_b / total_card_slots
-            elif total_gpu_exps > 0 and os_gpu > 0:
-                blob_b = max(0, os_gpu - total_kv_b) * 0.72 / total_gpu_exps
-            elif total_ram_exps > 0 and os_ram > 0:
-                blob_b = os_ram * 0.80 / total_ram_exps
-            else:
-                blob_b = 0.0
-
+            # A layer is a breakdown of the card pool, not an additional allocation.
+            # Without slot sizes, keep expert IDs but do not invent bytes from OS totals.
+            blob_b = total_card_experts_b / total_card_slots if total_card_slots else 0
+            used_slots = sum(t == 0 for layer in layers for t in layer["tier"])
+            split_pool = (len(cards) == 1 and total_card_slots and used_slots <= total_card_slots
+                          and not any(3 in layer["tier"] for layer in layers))
+            assigned = 0
             rows = []
             gpu_layer_ids: list[int] = []
             ram_layer_ids: list[int] = []
@@ -91,12 +87,13 @@ def placement_view(snapshot, activity):
                 homes = {field: [] for field in TIER_FIELDS}
                 for expert, tier in enumerate(layer["tier"]):
                     homes[TIER_FIELDS[tier]].append(expert)
-                g_b = int(round(len(homes["gpu_experts"]) * blob_b))
+                assigned += len(homes["gpu_experts"])
+                g_b = round(assigned * blob_b) - sum_layer_gpu if split_pool else 0
                 r_b = int(round(len(homes["ram_experts"]) * blob_b))
                 f_b = int(round(len(homes["file_experts"]) * blob_b))
                 p_b = int(round(len(homes["peer_experts"]) * blob_b))
                 lid = int(layer["layer"])
-                if homes["gpu_experts"]:
+                if homes["gpu_experts"] or homes["peer_experts"]:
                     gpu_layer_ids.append(lid)
                 if homes["ram_experts"]:
                     ram_layer_ids.append(lid)
@@ -108,29 +105,36 @@ def placement_view(snapshot, activity):
                     "kind": "layers", "part": "experts", "layer": lid,
                     "device": primary_bus,
                     **homes, "n_expert": len(layer["tier"]), "recent_freq": layer["freq"],
-                    "gpu_bytes": g_b, "ram_bytes": r_b, "ram_allocated_bytes": r_b,
-                    "file_bytes": f_b, "peer_bytes": p_b,
+                    "gpu_bytes": g_b if split_pool or not homes["gpu_experts"] else None,
+                    "ram_allocated_bytes": r_b if blob_b or not homes["ram_experts"] else None,
+                    "file_bytes": f_b if blob_b or not homes["file_experts"] else None,
+                    "peer_bytes": p_b,
                     "allocation_source": "engine-allocator" if total_card_slots > 0 else "process-telemetry",
                 })
 
             for bus, card in cards.items():
-                rows.append({
-                    "kind": "layers", "part": "expert_cache", "layer": -1, "device": bus,
-                    "gpu_bytes": int(card["experts"]), "expert_slots": int(card["expert_slots"]),
-                    "allocation_source": "engine-allocator",
-                })
+                remaining = int(card["experts"]) - (sum_layer_gpu if split_pool else 0)
+                if remaining > 0:
+                    rows.append({
+                        "kind": "layers", "part": "expert_cache_free" if split_pool else "expert_cache",
+                        "layer": -1, "device": bus, "gpu_bytes": remaining,
+                        "expert_slots": int(card["expert_slots"]) - (used_slots if split_pool else 0),
+                        "allocation_source": "engine-allocator",
+                    })
                 if card.get("kv") is not None:
                     rows.append({
-                        "kind": "kv", "part": "cache", "layer": -1, "device": bus,
+                        "kind": "kv", "part": "", "layer": -1, "device": bus,
                         "gpu_bytes": int(card["kv"]), "ram_bytes": 0, "file_bytes": 0,
                         "cache_k": cache_k, "cache_v": cache_v,
                         "allocation_source": "engine-allocator",
                     })
 
-            if not cards or comps:
-                accounted_gpu = (total_card_experts_b + total_kv_b) if cards else sum_layer_gpu
-                rem_gpu = max(0, os_gpu - accounted_gpu)
-                rem_ram = max(0, os_ram - sum_layer_ram)
+            if os_gpu or os_ram:
+                modules = [c for c in comps if c.get("kind") in ("mtp", "engram", "mmproj")]
+                module_gpu = sum(int(c.get("gpu_bytes") or 0) for c in modules)
+                module_ram = sum(int(c.get("ram_bytes") or 0) for c in modules)
+                rem_gpu = max(0, os_gpu - total_card_experts_b - total_kv_b - module_gpu)
+                rem_ram = max(0, os_ram - sum_layer_ram - module_ram)
                 if rem_gpu > 0 or rem_ram > 0:
                     rows.append({
                         "kind": "common", "part": "dense_and_runtime", "layer": -1, "device": primary_bus,
@@ -153,8 +157,8 @@ def placement_view(snapshot, activity):
                     })
                 elif ckind == "layers" and not has_kv_row and (comp.get("cache_k") or comp.get("context")):
                     rows.append({
-                        "kind": "kv", "part": "cache", "layer": -1, "device": primary_bus,
-                        "gpu_bytes": 0, "ram_bytes": 0, "file_bytes": 0,
+                        "kind": "kv", "part": "", "layer": -1, "device": primary_bus,
+                        "gpu_bytes": None, "ram_bytes": None, "file_bytes": None,
                         "cache_k": comp.get("cache_k"), "cache_v": comp.get("cache_v"),
                         "allocation_source": "process-telemetry",
                     })
@@ -171,7 +175,7 @@ def placement_view(snapshot, activity):
                     "rows": rows,
                     "tier_layers": tier_layers,
                     "sampled_at": activity.get("sampled_at") or time.time(),
-                    "read_only": True,
+                    "read_only": not activity.get("writable"),
                     "reconciliation": {
                         "os_ram_bytes": process.get("ram_bytes"),
                         "os_gpu_bytes": process.get("gpu_bytes"),
@@ -186,6 +190,11 @@ def placement_view(snapshot, activity):
                 "cache_k": cache_k, "cache_v": cache_v,
                 "allocation_source": "process-telemetry",
             }]
+            if cache_k or cache_v:
+                rows.append({
+                    "kind": "kv", "part": "", "layer": -1, "device": "GPU 0",
+                    "cache_k": cache_k, "cache_v": cache_v, "allocation_source": "process-telemetry",
+                })
             process = {
                 **process,
                 "placement": {

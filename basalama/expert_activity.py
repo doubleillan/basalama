@@ -8,12 +8,16 @@ import time
 from serve.engine.console import parse_cards
 
 
+from .placement_control import Control
+
+
 class ExpertActivity:
     # Basalt locations: VRAM, peer, RAM, model file. Manager locations: VRAM, RAM, SSD, peer.
     _homes = str.maketrans("0123", "0312")
     _limit = 1_000_000
 
     def __init__(self):
+        self.control = Control(self)
         self._lock = threading.Lock()
         self._id = str(time.monotonic_ns())
         self._width = 0
@@ -68,6 +72,11 @@ class ExpertActivity:
             with self._lock:
                 self._cards = cards
 
+    def layer_tiers(self, layer: int) -> list[int]:
+        with self._lock:
+            start = layer * self._width
+            return list(map(int, self._tiers[start:start + self._width]))
+
     def view(self) -> dict:
         with self._lock:
             width, tiers, counts = self._width, self._tiers, self._counts.copy()
@@ -76,6 +85,7 @@ class ExpertActivity:
             return {"supported": False, "live": False, "source": "legacy-engine", "layers": [], "cards": cards}
         return {
             "supported": True,
+            "writable": self.control.ready.is_set(),
             "live": True,
             "source": "basalt-decode-lookups",
             "session_id": self._id,

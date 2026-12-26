@@ -5,6 +5,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/model/batch_check.hpp"
+#include "basalt/model/stage_io.hpp"
 #include "basalt/model/stage_sampling.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -75,7 +76,7 @@ int Engine::init_slots() {
     bt_windows = bt_rows = bt_tokens = 0;
     bt_start = Clock::now();
     drive.d.plan = ver.plan_sink();
-    drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
+    drive.d.pcie_num = vh.stage_pcie ? 256 : pcie_num_of(o.pcie_frac);
     drive.d.fixed_costs = o.reproducible;
     // (the idle link; the windows measure what the copies reach beside the pool)
     drive.d.bus_gbps = main_link_gbps;   // the probe seeds it; the batch windows' own copies then set it (Engine::measure_link)
@@ -439,6 +440,7 @@ int Engine::network_stage_loop() {
             basalt::log::info("basalt stage", "rear-stage neural MTP drafter ready (max_drafts=%d)", mtp_max_drafts);
         }
     }
+    if (placement_supported()) std::puts("INFO placement=1");
     if (n_seg == 1) {
         std::printf("STAGE_READY 1 %lld %lld %zu %lld caps=%d,%d,1,%d,%d,1,1\n",
                     (long long) network_segments_[0].first, (long long) network_segments_[0].second,
@@ -551,6 +553,16 @@ int Engine::network_stage_loop() {
     };
     // Runs right after flushing stdout so D2H eviction + H2D promotion copies overlap the peer PC's stage (~15-60 ms).
     auto maybe_adapt = [&] {
+        if (placement.active) {
+            // Send the result first. Drain this window's transfers while the next
+            // PC runs, before reading another command (including RESET or SET).
+            std::string error;
+            if (!placement_flush(error, true)) {
+                basalt::log::error("basalt stage", "%s", error.c_str());
+                poisoned = true;
+            }
+            return;
+        }
         if (o.adapt_every <= 0 || drive.d.usage.empty()) return;
         if (adapt_fast) {
             if (xq_stage == 2) (void) xq_advance(true);
@@ -613,7 +625,7 @@ int Engine::network_stage_loop() {
             out.push_back(has2 ? kTab[triple & 63] : '=');
         }
     };
-    auto b64_decode_bf16 = [](const std::string& in, float* dst, size_t n_floats) -> bool {
+    auto b64_decode_bf16 = [](std::string_view in, float* dst, size_t n_floats) -> bool {
         if (in.size() < 2 || in[0] != 'b' || in[1] != ':') return false;
         const size_t slen = in.size() - 2;
         if (slen % 4 != 0) return false;
@@ -670,6 +682,22 @@ int Engine::network_stage_loop() {
             drain_adapt();
             (void) finish_net_pf(e);
             return 0;
+        }
+        if (line.rfind("PLACEMENT ", 0) == 0) {
+            std::string message;
+            const auto split = line.find(' ', 10);
+            if (split == std::string::npos || split > 40) { reject("invalid placement request"); continue; }
+            if (poisoned || net_pf_active || std::any_of(pending_rows.begin(), pending_rows.end(), [](int n){return n != 0;}))
+                message = "stage busy";
+            else {
+                drain_adapt();
+                for (size_t i = 0; i < n_seg; ++i) if (!network_ver(i).wait_commit(message)) break;
+                if (message.empty()) message = placement_control(line.substr(split + 1));
+                report_activity();
+            }
+            std::printf("PLACEMENT_REPLY %s %s\n", line.substr(10, split - 10).c_str(), message.empty() ? "OK" : message.c_str());
+            std::fflush(stdout);
+            continue;
         }
         if (line == "EXPERT_ACTIVITY" && g.n_expert > 0) {
             activity_on = true;
@@ -736,7 +764,8 @@ int Engine::network_stage_loop() {
                 ok_parse = bool(in >> tok) && tok >= 0 && tok < n_vocab;
                 pf_tok64[(size_t) t] = tok;
             }
-            if (!ok_parse || !(in >> data) || (in >> extra)) {
+            const auto payload = basalt::model::stage_field(in);
+            if (!ok_parse || payload.empty()) {
                 reject("invalid BATCH_PREFILL arguments");
                 continue;
             }
@@ -745,10 +774,10 @@ int Engine::network_stage_loop() {
             const bool emits_token = seg_hi == g.n_layers;
             const size_t n_floats = (size_t) b_rows * batch_D;
             if (!needs_in) {
-                if (data != "-") { reject("batch prefill handoff mismatch"); continue; }
+                if (payload != "-") { reject("batch prefill handoff mismatch"); continue; }
             } else {
                 pf_hand_in.resize(n_floats);
-                if (!b64_decode_bf16(data, pf_hand_in.data(), n_floats)) {
+                if (!b64_decode_bf16(payload, pf_hand_in.data(), n_floats)) {
                     reject("invalid batch prefill handoff");
                     continue;
                 }
@@ -826,7 +855,7 @@ int Engine::network_stage_loop() {
             } else {
                 data = "-";
             }
-            std::printf("STAGE_BATCH_PREFILL %lld %lld %s\n", (long long) pos, (long long) b_rows, data.c_str());
+            if (!basalt::model::stage_payload("STAGE_BATCH_PREFILL", pos, data, b_rows)) return 1;
             std::fflush(stdout);
             continue;
         }
@@ -903,7 +932,8 @@ int Engine::network_stage_loop() {
         if (parsed && (prefill || verify)) parsed = bool(in >> rows) && rows >= 1 && rows <= max_prefill;
         for (int t = 0; parsed && t < rows; ++t)
             parsed = bool(in >> tokens[t]) && tokens[t] >= 0 && tokens[t] < n_vocab;
-        if (!parsed || !(in >> data) || (in >> extra) || seg_idx < 0 || (size_t) seg_idx >= n_seg) {
+        const auto payload = basalt::model::stage_field(in);
+        if (!parsed || payload.empty() || seg_idx < 0 || (size_t) seg_idx >= n_seg) {
             reject("stage expects a valid segment, the next position and in-range tokens");
             continue;
         }
@@ -937,20 +967,19 @@ int Engine::network_stage_loop() {
             continue;
         }
         auto* raw_in = reinterpret_cast<uint8_t*>(network_hand_in_host_);
-        auto* raw_out = reinterpret_cast<uint8_t*>(network_hand_out_host_);
         if (!needs_in) {
-            if (data != "-") {
+            if (payload != "-") {
                 reject("handoff byte count mismatch");
                 continue;
             }
-        } else if (data.rfind("b:", 0) == 0) {
+        } else if (payload.rfind("b:", 0) == 0) {
             const size_t n_floats = hand_bytes / sizeof(float);
-            bool valid = b64_decode_bf16(data, network_hand_in_host_, n_floats);
+            bool valid = b64_decode_bf16(payload, network_hand_in_host_, n_floats);
             for (size_t i = 0; valid && i < n_floats; ++i)
                 valid = std::isfinite(network_hand_in_host_[i]);
             if (!valid) { reject("invalid handoff values"); continue; }
         } else {
-            if (data.size() != hand_bytes * 2) {
+            if (payload.size() != hand_bytes * 2) {
                 reject("handoff byte count mismatch");
                 continue;
             }
@@ -958,7 +987,7 @@ int Engine::network_stage_loop() {
                                                    c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
             bool valid = true;
             for (size_t i = 0; i < hand_bytes; ++i) {
-                const int a = digit(data[2*i]), b = digit(data[2*i+1]);
+                const int a = digit(payload[2*i]), b = digit(payload[2*i+1]);
                 if (a < 0 || b < 0) { valid = false; break; }
                 raw_in[i] = (uint8_t) ((a << 4) | b);
             }
@@ -1000,6 +1029,7 @@ int Engine::network_stage_loop() {
         }
         active_ver.set_history(hn > 0 ? d_hist : nullptr, hn);
         drive.d.plan = active_ver.plan_sink();
+        if (!placement_flush(e)) { poisoned = true; reject("placement synchronization failed"); continue; }
         settle_adapt_before_run();
         bool run_ok = (!slot_zeroed && !zero_slot(0, e)) ? false : true;
         if (run_ok) {
@@ -1122,16 +1152,16 @@ int Engine::network_stage_loop() {
             std::printf("\n");
         } else if (verify) {
             if (!emits_token) {
-                std::printf("STAGE_VERIFY %lld %d %s\n", (long long) pos, rows, data.c_str());
+                if (!basalt::model::stage_payload("STAGE_VERIFY", pos, data, rows)) return 1;
             } else {
                 std::printf("STAGE_VERIFY_TOKENS %lld %d", (long long) pos, rows);
                 for (int t = 0; t < rows; ++t) std::printf(" %d", (int) picks[t]);
                 std::printf("\n");
             }
         } else if (prefill) {
-            std::printf("STAGE_PREFILL %lld %d %s\n", (long long) pos, rows, data.c_str());
+            if (!basalt::model::stage_payload("STAGE_PREFILL", pos, data, rows)) return 1;
         } else if (!emits_token) {
-            std::printf("STAGE_HAND %lld %s\n", (long long) pos, data.c_str());
+            if (!basalt::model::stage_payload("STAGE_HAND", pos, data)) return 1;
         } else {
             std::printf("STAGE_TOKEN %lld %d", (long long) pos, (int) picks[0]);
             if (n_step_drafts > 0) {
@@ -1143,7 +1173,7 @@ int Engine::network_stage_loop() {
         if (activity_on && std::chrono::steady_clock::now() - last_activity >= std::chrono::milliseconds(500))
             report_activity();
         std::fflush(stdout);
-        if (run_adapt_after) maybe_adapt();
+        if (run_adapt_after || (placement.active && !placement.pending.empty())) maybe_adapt();
     }
     return 0;
 }

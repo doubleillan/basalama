@@ -29,6 +29,7 @@ constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
 struct TierExperts::Impl {
     core::ExpertTier* tier = nullptr;
     int n_layers = 0, n_expert = 0, k = 0, width = 0;
+    bool managed = false;
     bool off = false;
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
     unsigned long long* d_tab = nullptr;
@@ -53,6 +54,7 @@ struct TierExperts::Impl {
     float* out_dev = nullptr;
     uint8_t* acts = nullptr;             // [kRows][kNativeActBytes]
     std::vector<cpu::ExpertJobMulti> jobs;
+    std::vector<std::vector<uint8_t>> cold;
     std::vector<int> job_of;
     std::thread server;
     std::atomic<bool> stop{false}, napping{false};
@@ -106,7 +108,22 @@ struct TierExperts::Impl {
             if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
                 j = nj++;
                 jobs[(size_t) j] = cpu::ExpertJobMulti{};
-                jobs[(size_t) j].blob = blob[base + e];
+                const auto* bytes = blob[base + e];
+                if (!bytes) {
+                    auto& scratch = cold[(size_t)j];
+                    try {
+                        scratch.resize(tier->external_bytes(layer, e) + 128);
+                    } catch (const std::bad_alloc&) {
+                        fail("cannot allocate expert read buffer");
+                        return;
+                    }
+                    if (!tier->copy_external(layer, e, scratch.data())) {
+                        fail("cannot assemble expert from GGUF");
+                        return;
+                    }
+                    bytes = scratch.data();
+                }
+                jobs[(size_t) j].blob = bytes;
             }
             cpu::ExpertJobMulti& job = jobs[(size_t) j];
             job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
@@ -171,7 +188,7 @@ struct TierExperts::Impl {
                 unsigned long long t = 0;
                 const uint8_t* hb = nullptr;
                 if (s.dev) t = (unsigned long long) s.dev;
-                else if (!(hb = tier->host_blob(l, e))) {
+                else if (!(hb = tier->host_blob(l, e)) && !tier->external_blobs()) {
                     err = "gemma4: expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place";
                     return false;
                 }
@@ -201,6 +218,7 @@ struct TierExperts::Impl {
         const int n = log_rows * k;
         tier->begin_token(log_rows);
         int32_t uniq[kMoePairs];
+        bool refresh = false;
         for (int l = 0; l < n_layers; ++l) {
             const int32_t* ids = h_log + (size_t) l * kMoePairs;
             int nu = 0;
@@ -214,7 +232,17 @@ struct TierExperts::Impl {
             if (nu == 0) continue;
             core::ExpertTier::Lookup lk;
             if (!tier->lookup(l, uniq, nu, lk, err)) return false;
+            // Gemma learns the previous window's routes here. Promote-first
+            // copies must land and update the address table before this window.
+            if (managed && tier->fetch(l, lk) > 0) {
+                tier->await_fetch(stream);
+                refresh = true;
+            }
             tier->promote(l, lk);
+        }
+        if (refresh) {
+            tier->settle();
+            if (!place(stream, err)) return false;
         }
         log_rows = 0;
         return true;
@@ -240,6 +268,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Gemma4Model& m, core::Exper
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
     p.on_card.assign(tab_n, 0);
     p.blob.assign(tab_n, nullptr);
+    p.cold.resize((size_t) kMoePairs);
     p.jobs.resize((size_t) kMoePairs);
     p.job_of.assign((size_t) g.n_expert, -1);
     p.acts = (uint8_t*) platform::alloc_aligned((size_t) kRows * cpu::kNativeActBytes, 64);
@@ -281,6 +310,14 @@ std::unique_ptr<TierExperts> TierExperts::make(const Gemma4Model& m, core::Exper
                           tier.pool()->workers());
     }
     return out;
+}
+
+void TierExperts::enable_placement() {
+    Impl& p = *impl_;
+    p.managed = true;
+    if (p.off) return;
+    p.server = std::thread([&p] { p.serve(); });
+    p.off = true;
 }
 
 bool TierExperts::off_card() const { return impl_->off; }

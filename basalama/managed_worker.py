@@ -140,6 +140,7 @@ class ManagedWorker:
             seg_label = ", ".join(f"{a}–{b - 1}층" for a, b in native.segments)
             procs.append({
                 "pid": native.process.pid,
+                "role": "back",
                 "name": f"Basalt 후단 작업기 · {settings.model} ({seg_label})",
                 "gpu_bytes": gpu_b,
                 "ram_bytes": ram_b,

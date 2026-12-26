@@ -255,17 +255,25 @@ int cache_size(Context& context) {
             }
             const uint64_t pinned = pinned_after_cache(pf).total();
             if (pinned > 0) {
-                void* probe = nullptr;
                 const size_t pb = (size_t) 1 << 30;
                 cudaDeviceSynchronize();
-                size_t f0 = 0, f1 = 0, t0 = 0;
-                basalt::core::gpu_mem_info(&f0, &t0);
-                if (cudaHostAlloc(&probe, pb, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
-                    basalt::core::gpu_mem_info(&f1, &t0);
-                    cudaFreeHost(probe);
-                    const double per_gib = f0 > f1 ? (double) (f0 - f1) : 0.0;
-                    late_b += (int64_t) (per_gib * (double) pinned / (double) pb);
+                uint64_t cost = 0;
+                for (int attempt = 0; attempt < 2; ++attempt) {
+                    void* probe = nullptr;
+                    size_t f0 = 0, f1 = 0, f2 = 0, total = 0;
+                    if (basalt::core::gpu_mem_info(&f0, &total) != cudaSuccess ||
+                        cudaHostAlloc(&probe, pb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) break;
+                    const bool measured = basalt::core::gpu_mem_info(&f1, &total) == cudaSuccess;
+                    if (cudaFreeHost(probe) != cudaSuccess || !measured ||
+                        basalt::core::gpu_mem_info(&f2, &total) != cudaSuccess) break;
+                    // Count another process's allocation once in the available budget.
+                    // Never multiply it by this model's entire pinned working set.
+                    free_b = std::min(free_b, f2);
+                    cost = pin_mapping_cost(f0, f1, f2);
+                    const size_t drift = std::max(f0, f2) - std::min(f0, f2);
+                    if (drift <= cost && cost <= pb) break;
                 }
+                late_b += (int64_t) ((double) cost * (double) pinned / (double) pb);
                 cudaGetLastError();
             }
         }

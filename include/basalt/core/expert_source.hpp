@@ -323,6 +323,8 @@ public:
     // computes both until the swap lands).  Once the slot copy has landed, `commit_exchanges` moves `out` into
     // `in`'s place, so the copy keeps holding exactly the experts the GPU does not - with no read of the file.
     /// Whether the compact copy holds `(layer, expert)`.
+    // An all-VRAM start can have no RAM complement until the first manual demotion.
+    bool enable_homes();
     bool has_resident(int64_t layer, int64_t expert) const;
     /// Whether `(layer, expert)` sits in the region added after the load (the RAM top-up) rather than the loaded copy.
     bool resident_in_top_up(int64_t layer, int64_t expert) const;
@@ -487,6 +489,7 @@ private:
     bool complement_partial_ = false;         ///< CS-T: only the first complement_pin_limit_ bytes are registered
     uint64_t complement_pin_limit_ = 0;
     uint64_t complement_lock_off_ = 0;        ///< the working-set lock covers [lock_off, lock_off + locked)
+    bool manual_homes_ = false;
     bool complement_ready_ = false;
     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
     int64_t complement_lent_slots_ = 0;

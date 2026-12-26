@@ -102,6 +102,8 @@ public:
     basalt::model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override;
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
+    bool placement_supported() const override;
+    std::string placement_control(const std::string& command) override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     int expert_activity_width() const override;
     bool expert_activity(std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;

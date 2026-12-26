@@ -15,7 +15,7 @@ import subprocess
 import threading
 import time
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -31,6 +31,7 @@ from .gguf_meta import read_gguf_header
 from .modules import apply as apply_modules
 from .modules import basalt_expert_profile
 from .modules import view as view_modules
+from .monitor import _dedicated_memory
 from .native_spec_metrics import DraftPositions
 from .native_thinking import DEEPSEEK_ARCH, MUSEGLIMMER_ARCH, local_thinking_wire
 from .reference_loader import open_model_reference
@@ -571,6 +572,7 @@ class LoadedState:
     ready_line: str
     engine_exe: str
     execution_signature: tuple[Any, ...]
+    module_ids: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -593,6 +595,7 @@ class BasalamaEngineSession:
         self.catalog = catalog
         self._lock = threading.RLock()
         self._gen_lock = threading.RLock()
+        self.placement_lock = threading.RLock()
         self._named_cache = None
         self._progress: dict[str, Any] = {}
         self.last_request_error = ""
@@ -723,6 +726,12 @@ class BasalamaEngineSession:
                         ctypes.windll.kernel32.CloseHandle(handle)
             except Exception:
                 pass
+            try:
+                usage = _dedicated_memory()
+                if pid in usage:
+                    return ram_b, usage[pid]
+            except (OSError, AttributeError):
+                pass
         try:
             out = subprocess.check_output(
                 ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
@@ -776,6 +785,7 @@ class BasalamaEngineSession:
                 seg_label = ", ".join(f"{a}–{b - 1}층" for a, b in segs)
                 procs.append({
                     "pid": sn.process.pid,
+                    "role": "front",
                     "name": f"Basalt 분산 · {split_entry['model_id']} ({seg_label})",
                     "gpu_bytes": gpu_b,
                     "ram_bytes": ram_b,
@@ -1070,7 +1080,7 @@ class BasalamaEngineSession:
     def set_resident_split(self, key: tuple[Any, ...], native, stack: ExitStack, *,
                            model_id: str, arch: str, context: int, kv: str,
                            remote_peers: tuple[tuple[str, int, bytes], ...] = (),
-                           route: str = "") -> None:
+                           route: str = "", placement_peers: dict | None = None) -> None:
         with self._lock:
             old = self._split_resident
             self._split_resident = {
@@ -1081,6 +1091,7 @@ class BasalamaEngineSession:
                 "arch": arch,
                 "context": context,
                 "kv": kv,
+                "placement_peers": dict(placement_peers or {}),
                 "remote_peers": tuple(remote_peers or ()),
                 "route": route,
             }
@@ -1139,7 +1150,8 @@ class BasalamaEngineSession:
             split_alive = False
             if split_entry is not None:
                 sn = split_entry.get("native")
-                split_alive = sn is not None and not getattr(sn, "broken", False) and sn.process.poll() is None
+                split_alive = (bool(split_entry.get("placement_peers")) if sn is None else
+                               not getattr(sn, "broken", False) and sn.process.poll() is None)
                 if not split_alive:
                     self._split_resident = None
                     try:
@@ -1446,6 +1458,7 @@ class BasalamaEngineSession:
                 msg_q: queue.Queue[str] = queue.Queue()
                 log_tail: list[str] = []
                 expert_activity = ExpertActivity()
+                expert_activity.control.write_lock = self._control_lock
                 expert_capability = threading.Event()
                 live_control_capability = threading.Event()
                 exact_continue_capability = threading.Event()
@@ -1482,6 +1495,12 @@ class BasalamaEngineSession:
                                 continue
                             if clean.startswith("CONTROL_STATE "):
                                 self._control_state(proc, clean)
+                                continue
+                            if clean == "INFO placement=1":
+                                expert_activity.control.ready.set()
+                                continue
+                            if clean.startswith("PLACEMENT_REPLY "):
+                                expert_activity.control.reply(clean)
                                 continue
                             if clean.startswith("EXPERT_ACTIVITY "):
                                 expert_activity.feed(clean)
@@ -1531,6 +1550,9 @@ class BasalamaEngineSession:
                     assert proc.stdin is not None
                     proc.stdin.write("EXPERT_ACTIVITY\n")
                     proc.stdin.flush()
+                control = expert_activity.control
+                if control.ready.is_set():
+                    control.execute(proc, {"action": "policy", "pid": proc.pid, **control.policy}, binary=False)
                 if ref is not None:
                     ref.release_ram_mappings()
 
@@ -1565,6 +1587,7 @@ class BasalamaEngineSession:
                     load_s=load_s,
                     ready_line=ready,
                     engine_exe=str(engine_exe.resolve()),
+                    module_ids={f"{k}-module": v["id"] for k, v in applied.get("applied_modules", {}).items()},
                     execution_signature=signature,
                 )
                 self.spec_mode = eff_spec

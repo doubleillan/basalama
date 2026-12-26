@@ -194,6 +194,8 @@ public:
     virtual bool slot_logit_bias() { return false; }
     /// The expert map's sample: the 576 cells over all pairs, each one's home and its lookups since the last call. False for a model
     /// without routed experts. The first call starts the counting.
+    virtual bool placement_supported() const { return false; }
+    virtual std::string placement_control(const std::string&) { return "unsupported model"; }
     virtual bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
         (void) total; (void) homes; (void) routed;
         return false;
@@ -404,6 +406,9 @@ public:
     std::atomic<bool> reader_stop_{};
     std::mutex in_mu{};
     std::condition_variable in_cv{};
+    std::atomic<bool> placement_waiting{false};
+    void poll_placement();
+    void placement_command(const std::string& line);
     std::deque<std::string> in_lines{};
     bool in_eof{};
     std::atomic<bool> ram_stop{};

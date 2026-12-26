@@ -75,6 +75,10 @@ public:
         {
             model::LoadRequest req;
             req.paths = {src->s};
+            if (const auto* table = manifest.meta().get("stage_engram_source")) {
+                if (role != 1 || !table->is_string() || table->s.empty()) return fail("invalid disk table reference");
+                req.paths.push_back(table->s);
+            }
             req.max_context = o.max_context;
             req.gpus = o.gpus;
             req.kv = o.kv;

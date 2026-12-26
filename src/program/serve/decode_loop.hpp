@@ -79,6 +79,7 @@ Flow Request::decode_loop(B& b) {
             std::printf("CONTROL_INPUT_READY %llu\n", (unsigned long long) input.job);
             std::fflush(stdout);
         }
+        runtime_.poll_placement();
         // Acknowledge pause only here, between two committed verify windows.
         // No new decode window starts while waiting, and STOP/EOF still win.
         if (runtime_.live_control.active() && !runtime_.wait_live_decode(produced_n)) { finish = "cancel"; break; }

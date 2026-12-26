@@ -88,7 +88,7 @@ private:
     // the staging of the experts off the card (begin .. end): two buffers of the most a layer has, a copy stream, and per
     // layer its RAM experts (staging index, host blob, bytes)
     struct Staged {
-        int k;
+        int k, expert;
         const uint8_t* host;
         uint64_t bytes;
     };

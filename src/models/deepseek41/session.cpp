@@ -1,3 +1,4 @@
+#include "../../program/serve/console_stats.hpp"
 #include "basalt/model/stage_pipe.hpp"
 // src/models/deepseek41/session.cpp - the DeepSeek-V4.1 layer loop for one token at a time.
 //
@@ -194,7 +195,22 @@ public:
             }
             return ok;
         };
-        return model::stage_pipe(lo, hi, m_.context(), g_.n_vocab, shape->wire_bytes(), run, reset);
+        auto report = [this] {
+            std::vector<uint8_t> homes;
+            std::vector<uint32_t> counts;
+            if (expert_activity(homes, counts)) {
+                const auto line = program::serve::ConsoleStats::expert_activity_line(g_.n_expert, homes, counts);
+                std::fputs(line.c_str(), stdout);
+            }
+        };
+        for (const auto& card : experts_by_card()) {
+            char pci[32] = "0000:00:00.0";
+            (void)cudaDeviceGetPCIBusId(pci, (int)sizeof(pci), card.device);
+            std::printf("INFO cards=%s/%lld/-/%llu/-\n", pci, (long long)card.slots,
+                        (unsigned long long)(card.bytes >> 20));
+        }
+        return model::stage_pipe(lo, hi, m_.context(), g_.n_vocab, shape->wire_bytes(), run, reset,
+                                 [this](const auto& cmd) { return placement_control(cmd); }, report);
     }
 
     bool init(std::string& err) {
@@ -823,18 +839,34 @@ public:
         return std::clamp((double) (total - on_card) / (double) total, 0.0, 1.0);
     }
 
-    int expert_activity_width() const override {
-        // The console's layer indices start at zero. A network-stage child
-        // uses a separate protocol and must not advertise a full model view.
-        return m_.network_stage() ? 0 : g_.n_expert;
+    bool placement_supported() const override { return g_.n_expert > 0 && nc_ > 0; }
+
+    std::string placement_control(const std::string& command) override {
+        core::ExpertPlacement::Request request;
+        auto err = request.parse(command, g_.n_layers, g_.n_expert);
+        if (!err.empty()) return err;
+        for (int c = 0; c < nc_; ++c) {
+            const int l = request.layer - m_.tier_lo(c);
+            if (request.op == "SET" && (l < 0 || l >= m_.tier_layers(c))) continue;
+            core::OnDevice here(cs_[(size_t)c].dev);
+            auto* tier = op_[(size_t)c] ? op_[(size_t)c]->expert_tier(err) : nullptr;
+            if (!tier) return err.empty() ? "no expert tier" : err;
+            err = tier->placement_control(request, l);
+            if (!err.empty() || request.op == "SET") return err;
+        }
+        return request.op == "SET" ? "layer belongs to another stage" : "";
     }
+
+    int expert_activity_width() const override { return g_.n_expert; }
 
     bool expert_activity(std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         const int width = expert_activity_width();
         if (width <= 0) return false;
         std::array<core::ExpertTier*, 2> tiers{};
         std::string err;
-        int layers = 0;
+        // Pad only the prefix: stage_activity filters on the global model layer numbers.
+        const int prefix = m_.network_stage() ? m_.tier_lo(0) : 0;
+        int layers = prefix;
         // Validate complete layer coverage before draining any counter.
         for (int c = 0; c < nc_; ++c) {
             const int count = m_.tier_layers(c);
@@ -843,9 +875,9 @@ public:
             if (!tiers[(size_t) c]) return false;
             layers += count;
         }
-        if (layers != g_.n_layers) return false;
-        homes.clear();
-        routed.clear();
+        if (!m_.network_stage() && layers != g_.n_layers) return false;
+        homes.assign((size_t)prefix * width, (uint8_t)core::ExpertHome::File);
+        routed.assign((size_t)prefix * width, 0);
         const auto pairs = (size_t) layers * (size_t) width;
         homes.reserve(pairs);
         routed.reserve(pairs);

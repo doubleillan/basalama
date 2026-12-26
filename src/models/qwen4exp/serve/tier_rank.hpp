@@ -16,6 +16,40 @@ inline constexpr float kPromoteMargin = 10.0f;   // extra usage a peer expert ne
 
 struct Swap { float gain; int32_t layer, in, out, lout; };
 
+// With a full cache, simulate the layer's sequential LRU rule before DMA.
+// A verification window may route several rows. Only independent exchanges
+// can share one transfer round: fall back if an incoming expert would itself
+// be evicted, or if a segment revisits an already planned layer out of order.
+inline bool stage_exchanges(int width, std::span<const int32_t> res,
+                            std::span<const uint64_t> last, std::span<const uint8_t> pins,
+                            std::span<const std::pair<int, int>> requests, std::vector<Swap>& swaps) {
+    swaps.clear();
+    int layer = -1;
+    std::vector<int8_t> change((size_t) width);   // -1 evicted, +1 promoted
+    for (const auto& [l, e] : requests) {
+        const size_t base = (size_t) l * width;
+        const size_t in = base + e;
+        if (layer != l) {
+            if (l < layer) return false;
+            layer = l;
+            std::fill(change.begin(), change.end(), 0);
+        }
+        if (pins[in] || res[in] >= 0 || change[e]) continue;
+        int out = -1;
+        for (int i = 0; i < width; ++i) {
+            const size_t p = base + i;
+            const bool resident = change[i] ? change[i] > 0 : res[p] >= 0;
+            if (resident && !pins[p] && last[p] < last[in] && (out < 0 || last[p] < last[base + out])) out = i;
+        }
+        if (out < 0) continue;
+        if (change[out]) return false;
+        change[e] = 1;
+        change[out] = -1;
+        swaps.push_back({0.0f, l, e, out, l});
+    }
+    return true;
+}
+
 struct SwapRankInput {
     int64_t layers, experts;
     std::span<const float> usage;

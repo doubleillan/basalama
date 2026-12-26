@@ -4,7 +4,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <istream>
 #include <span>
 #include <string>
 #include <string_view>
@@ -13,21 +12,6 @@ namespace basalt::models::gemma4::stage_protocol {
 
 static_assert(sizeof(float) == 4 && std::endian::native == std::endian::little);
 inline constexpr size_t kMaxResidualBytes = 512u * 1024u;  // the parent NativeStage's MAX_ROW
-
-enum class Line { End, Read, TooLong };
-
-/// A local subprocess pipe, not a socket; the parent StageWorker authenticates peer traffic.
-inline Line read_line(std::istream& in, std::string& line, size_t limit) {
-    line.clear();
-    for (char c; in.get(c);) {
-        if (c == '\n') break;
-        if (line.size() == limit) return Line::TooLong;
-        line.push_back(c);
-    }
-    if (line.empty() && !in) return Line::End;
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    return Line::Read;
-}
 
 inline int hex_digit(char c) {
     if (c >= '0' && c <= '9') return c - '0';

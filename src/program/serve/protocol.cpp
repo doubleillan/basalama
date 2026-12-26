@@ -253,7 +253,7 @@ bool Runtime::wait_live_decode(int64_t produced) {
             basalt::core::progress_at(paused ? "paused between decode windows" : "request");
             std::printf("CONTROL_STATE %llu %s\n", (unsigned long long) id, paused ? "paused" : "running");
             std::fflush(stdout);
-        }, [] { basalt::core::progress_beat(); }, produced);
+        }, [&] { poll_placement(); basalt::core::progress_beat(); }, produced);
 }
 
 bool Runtime::try_next_line(std::string& out) {
@@ -495,6 +495,7 @@ int Runtime::init_protocol() {
                 }
             }
             std::lock_guard<std::mutex> lk(in_mu);
+            if (l.rfind("PLACEMENT ", 0) == 0) placement_waiting.store(true, std::memory_order_release);
             in_lines.push_back(l);
             in_cv.notify_one();
         }

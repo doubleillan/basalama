@@ -2328,6 +2328,11 @@ target_link_libraries(multi_gpu_test PRIVATE warnings)
 basalt_cpu_test(NAME multi_gpu_test COMMAND multi_gpu_test)
 set_tests_properties(multi_gpu_test PROPERTIES TIMEOUT 60)
 
+add_executable(stage_io_test tests/model/stage_io_test.cpp)
+target_include_directories(stage_io_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(stage_io_test PRIVATE warnings)
+basalt_cpu_test(NAME stage_io_test COMMAND stage_io_test)
+
 add_executable(stage_tuner_test tests/model/stage_tuner_test.cpp src/model/stage_tuner.cpp)
 target_include_directories(stage_tuner_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(stage_tuner_test PRIVATE warnings)

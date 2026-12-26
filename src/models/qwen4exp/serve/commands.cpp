@@ -58,7 +58,7 @@ bool Engine::expert_activity(std::vector<uint8_t>& pair_home, std::vector<uint32
         for (int e = 0; e < (int) g.n_expert; ++e) {
             const int64_t p = (int64_t) l * g.n_expert + e;
             bool on_gpu = (size_t) p < host_res.size() && host_res[(size_t) p] >= 0;
-            for (const auto& st : stages) on_gpu = on_gpu || st->cache.slot_of(l, e) >= 0;
+            if (host_res.empty()) for (const auto& st : stages) on_gpu = on_gpu || st->cache.slot_of(l, e) >= 0;
             bool on_peer = peer.valid() && peer.has(l, e);
             for (const auto& xpe : xpeers) on_peer = on_peer || (xpe->valid() && xpe->has(l, e));
             pair_home[(size_t) p] = (uint8_t) (on_gpu ? basalt::core::ExpertHome::Vram : on_peer ? basalt::core::ExpertHome::Peer
@@ -78,6 +78,232 @@ bool Engine::expert_activity(std::vector<uint8_t>& pair_home, std::vector<uint32
     return true;
 }
 
+
+// The scheduler invokes placement_control only at command boundaries, after outstanding
+// copies and prompt loans have landed. host_res is also held by captured graphs: never resize it.
+bool Engine::placement_supported() const {
+    return g.n_expert > 0 && srcp == &src && d_res && !host_res.empty() && xcache.valid() &&
+           !o.diag_fixed_experts && !o.no_pool;
+}
+
+std::string Engine::placement_control(const std::string& command) {
+    if (!placement_supported()) return "no mutable expert cache";
+    Placement::Request r;
+    std::string reason = r.parse(command, (int)g.n_layers, (int)g.n_expert);
+    if (!reason.empty()) return reason;
+    const int layer = r.layer;
+    if (r.op == "SET" && network_stage_ && std::none_of(network_segments_.begin(), network_segments_.end(),
+        [layer](const auto& s) { return layer >= s.first && layer < s.second; })) return "layer belongs to another stage";
+    ba_join();
+    if (!kv_drain(reason)) return reason;
+    if (!src.enable_homes()) return "expert backing store unavailable";
+    if (!placement.active) {
+        placement.open((int)g.n_layers, (int)g.n_expert);
+        drive.d.route_priority = placement.priority.data();
+        batch_adapt = false;
+        ahead_ready_ = false;
+        drive.d.route_user = this;
+        drive.d.route_observer = [](void* ctx, int l, const int32_t* ids, int rows, int k) {
+            static_cast<Engine*>(ctx)->placement_routes(l, ids, rows, k);
+        };
+    }
+    if (!placement_flush(reason)) return reason;
+    if (r.op == "POLICY") {
+        placement.configure(r);
+        return {};
+    }
+    if (r.op == "SYNC") return {};
+    r.caps.token = placement.layers[layer].token;
+    const auto result = placement_apply(layer, r.pattern, r.caps, false);
+    if (result.empty()) {
+        for (int i = 0; i < g.n_expert; ++i)
+            placement.pinned[(size_t)layer*g.n_expert+i] = r.mask[i] == '1';
+    }
+    return result;
+}
+
+std::string Engine::placement_apply(int layer, const std::string& pattern, Placement::Layer caps, bool automatic) {
+    const int width = (int) g.n_expert;
+    const size_t base = (size_t) layer * width;
+    const int st = multi_gpu ? stage_of(layer) : 0;
+    auto& cache = st ? stages[st-1]->cache : xcache;
+    const basalt::core::OnDevice device(st ? stages[st-1]->dev : home_dev());
+    const auto& layout = basalt::kernels::cpu::expert_layout();
+    const auto bytes = [&](int e) { return layout.blob_size(layer, e); };
+    std::vector<int> incoming, outgoing, cpu;
+    std::vector<int32_t> slots(host_res.begin() + base, host_res.begin() + base + width);
+    int counts[4] = {};
+    for (int e = 0; e < width; ++e) {
+        const int target = pattern[e] - '0';
+        ++counts[target];
+        bool other = peer.valid() && peer.has(layer, e);
+        for (auto& pe : xpeers) other |= pe->valid() && pe->has(layer, e);
+        if (other && slots[e] < 0 && target != 3) return "peer-owned expert is on another device";
+        if (target == 3 && (!other || slots[e] >= 0)) return "invalid peer home";
+        if (slots[e] < 0 && target == 0) incoming.push_back(e);
+        if (slots[e] >= 0 && target != 0) outgoing.push_back(e);
+        if (target == 1 && !src.has_resident(layer, e)) cpu.push_back(e);
+    }
+    if ((caps.gpu >= 0 && counts[0] + counts[3] > caps.gpu) || (caps.ram >= 0 && counts[1] > caps.ram) ||
+        (caps.file >= 0 && counts[2] > caps.file)) return "layer slot limit exceeded";
+    std::vector<int32_t> free;
+    if (!incoming.empty()) {
+        std::vector<bool> occupied((size_t) cache.slots());
+        for (size_t i = 0; i < host_res.size(); ++i) {
+            const int32_t slot = host_res[i];
+            if (slot < 0 || (multi_gpu && stage_of(i / width) != st)) continue;
+            if (slot >= cache.slots()) return "stale GPU slot";
+            occupied[slot] = true;
+        }
+        for (int e : outgoing) occupied[slots[e]] = false;
+        for (int32_t i = 0; i < cache.slots(); ++i) if (!occupied[i]) free.push_back(i);
+        if (free.size() < incoming.size())
+            return "VRAM_SHORT " + std::to_string(incoming.size() - free.size());
+        std::sort(incoming.begin(), incoming.end(), [&](int a, int b){ return bytes(a) > bytes(b); });
+        for (int e : incoming) {
+            auto found = std::find_if(free.begin(), free.end(), [&](int32_t slot) {
+                return (uint64_t)(cache.bytes_of(slot + 1) - cache.bytes_of(slot)) >= bytes(e);
+            });
+            if (found == free.end()) return "no compatible VRAM slot";
+            slots[e] = *found;
+            *found = free.back();
+            free.pop_back();
+        }
+    }
+    for (int e : outgoing) slots[e] = basalt::core::kNotResident;
+
+    std::string error;
+    std::vector<std::pair<int32_t,int32_t>> need;
+    std::vector<std::pair<int,uint64_t>> reserved;
+    std::vector<uint8_t*> dest;
+    for (int e : cpu) {
+        uint64_t off = 0;
+        auto ptr = src.spare_take(layer, off, e);
+        dest.push_back(ptr);
+        if (ptr) reserved.emplace_back(e, off);
+        else need.emplace_back(layer, e);
+    }
+    auto abort_homes = [&]() {
+        for (auto [e, off] : reserved) src.spare_return(layer, off);
+        src.homes_abort();
+    };
+    std::vector<uint8_t*> fresh;
+    if (!need.empty() && !src.homes_take(need, error, fresh)) { abort_homes(); return error; }
+    size_t j = 0;
+    for (auto& p : dest) if (!p) p = fresh[j++];
+    for (size_t i = 0; i < cpu.size(); ++i) {
+        const int e = cpu[i], old = host_res[base+e];
+        const bool ok = old >= 0 ? cudaMemcpy(dest[i], cache.device_slot(old), bytes(e), cudaMemcpyDeviceToHost) == cudaSuccess
+                                 : src.copy_blob(layer, e, dest[i]);
+        if (!ok) { abort_homes(); return "failed to materialize RAM expert"; }
+    }
+    // Every original is backed by the immutable model. Invalidate the owners first so a
+    // failed copy can never leave a graph reading another expert's weights.
+    for (int e : outgoing) host_res[base+e] = basalt::core::kNotResident;
+    for (int e : incoming) {
+        const uint8_t* b = src.blob(layer, e);
+        if (!b || !cache.fill_slot_blocking(slots[e], b, error, (int64_t) bytes(e))) {
+            abort_homes();
+            res_upload();
+            return error.empty() ? "failed to upload expert" : error;
+        }
+    }
+    for (auto [e, off] : reserved) src.spare_land(layer, e, off);
+    if (!need.empty()) src.homes_commit();
+    std::copy(slots.begin(), slots.end(), host_res.begin() + base);
+    for (int e = 0; e < width; ++e) {
+        if (pattern[e] == '2' && src.has_resident(layer,e)) src.spare_release(layer,e);
+        if (!automatic || pattern[e] == '0') placement.history[base+e].clear();
+    }
+    // Keep existing backup copies for the prompt path's loan slots.
+    for (int e : incoming) if (src.has_resident(layer, e)) src.spare_release(layer, e);
+    src.homes_reclaim();
+    placement.layers[layer] = caps;
+    if (!automatic) res_upload();
+    return {};
+}
+
+void Engine::placement_routes(int layer, const int32_t* ids, int rows, int k) {
+    std::fill(placement.priority.begin(), placement.priority.end(), 0);
+    if (layer < 0 || layer >= g.n_layers) return;
+    auto& state = placement.layers[layer];
+    const size_t base = (size_t) layer * g.n_expert;
+    for (int r = 0; r < rows; ++r) {
+        const auto token = ++state.token;
+        for (int j = 0; j < k; ++j) {
+            const int e = ids[r*k+j];
+            if (e < 0 || e >= g.n_expert) continue;
+            placement.last[base+e] = token;
+            if (host_res[base+e] >= 0 || state.limited() || !src.has_resident(layer, e) ||
+                !placement.admit(base+e, token)) continue;
+            placement.priority[e] = placement.cpu_first ? 1 : 2;
+            placement.pending.emplace_back(layer, e);
+        }
+    }
+}
+
+bool Engine::placement_flush(std::string& error, bool after_stage) {
+    if (placement.pending.empty()) return true;
+    // run_external has retired all reads of the stage's experts. Commits touch
+    // only the sequence state. The ordinary control path also has to drain KV,
+    // prompt loans and other schedulers before it may change the cache.
+    if (!after_stage && !kv_drain(error)) return false;
+    const int width = (int) g.n_expert;
+    if (network_stage_ && !multi_gpu && !peer.valid() && xpeers.empty() &&
+        pending.empty() && xq_stage == 0 && src.complement_ready() &&
+        std::count_if(host_res.begin(), host_res.end(), [](int32_t slot) { return slot >= 0; }) == xcache.slots() &&
+        std::all_of(placement.pending.begin(), placement.pending.end(), [&](const auto& p) {
+            return !placement.layers[p.first].limited() && src.has_resident(p.first, p.second);
+        }) &&
+        stage_exchanges(width, host_res, placement.last, placement.pinned, placement.pending, ranked_swaps_) &&
+        (int64_t) ranked_swaps_.size() <= src.spares_free()) {
+        const size_t planned = ranked_swaps_.size();
+        if (planned) {
+            if (!queue_swaps(ranked_swaps_)) { error = "stage expert transfer failed"; return false; }
+            apply_pending(true);
+            if (!pending.empty()) { error = "stage expert transfer incomplete"; return false; }
+            // apply_pending releases only the RAM homes replaced by a new
+            // eviction. A prompt loan slot needs its existing backup in RAM.
+            for (const auto& swap : ranked_swaps_)
+                placement.history[(size_t) swap.layer * width + swap.in].clear();
+            src.homes_reclaim();
+        }
+        // A mismatched slot size or a shortage of spares can leave requests
+        // unserved. Retry those through the normal allocation/placement logic.
+        if (ranked_swaps_.size() == planned) {
+            placement.pending.clear();
+            return true;
+        }
+    }
+    bool changed = false;
+    for (auto [l,e] : placement.pending) {
+        const size_t base = (size_t) l * width;
+        if (host_res[base+e] >= 0 || !src.has_resident(l,e)) continue;
+        const auto& caps = placement.layers[l];
+        int victim = -1, n = 0;
+        std::string next(width, '2');
+        for (int i = 0; i < width; ++i) {
+            if (host_res[base+i] >= 0) {
+                next[i] = '0'; ++n;
+                if (!placement.pinned[base+i] && placement.last[base+i] < placement.last[base+e] &&
+                    (victim < 0 || placement.last[base+i] < placement.last[base+victim])) victim = i;
+            } else if ((peer.valid() && peer.has(l,i)) || std::any_of(xpeers.begin(), xpeers.end(),
+                       [l,i](const auto& pe) { return pe->valid() && pe->has(l,i); })) next[i] = '3';
+            else if (src.has_resident(l,i)) next[i] = '1';
+        }
+        next[e] = '0';
+        std::string failure = "layer full";
+        if (caps.gpu < 0 || n < caps.gpu) failure = placement_apply(l, next, caps, true);
+        if (!failure.empty() && victim >= 0) {
+            next[victim] = '1';
+            failure = placement_apply(l, next, caps, true);
+        }
+        if (failure.empty()) changed = true;
+    }
+    placement.pending.clear();
+    if (changed) res_upload();
+    return true;
+}
 
 basalt::model::Result Engine::probe_env(basalt::program::ProbeEnv& penv) {
     ba_join();

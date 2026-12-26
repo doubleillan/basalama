@@ -37,7 +37,7 @@ for p in (str(REPO_ROOT), str(APP_CHAT_DIR)):
 from basalama.api_server import make_api_server
 from basalama.controller import BasalamaController
 from basalama.config import LOCAL_DIR
-from basalama import manager_stage_config, residency
+from basalama import manager_stage_config, placement_manager, preset_chat, residency
 from basalama.expert_activity import merge_activity
 from basalama.status_worker import (
     EXPERT_ACTIVITY_PATH, EXPERT_RANKS_PATH, MODULE_ASSETS_PATH, RANK_ASSETS_PATH, make_status_server, status_key,
@@ -626,7 +626,7 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                             "back": {"phase": "idle", "model": ""},
                             "session": {"active": bool(st.get("loaded")), "model": st.get("model") or "", "phase": phase},
                             "paths": controller.paths_info(),
-                            "capabilities": {"pc_exec_settings": True, "global_lru_policy": False},
+                            "capabilities": {"pc_exec_settings": True, "global_lru_policy": True},
                             "status": st,
                             **({"native_setup_token": native_split_token} if self._native_split_origin() else {}),
                             "native_worker": (controller.native_worker.status() if getattr(controller, "native_worker", None)
@@ -746,6 +746,8 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                         defaults = controller.get_saved_model_settings(mid)
                         if body.get("plan_only") is True:
                             rows = _planning_rows(body.get("rows"), _preset_pcs(controller), int(model.get("layers") or 0))
+                            if rows != same.get("layout_rows"):
+                                same = {k: v for k, v in same.items() if k != "expert_snapshot"}
                             rec = controller.presets.save({
                                 **same, "id": pid, "name": body.get("name"), "model_id": mid,
                                 "layout_rows": rows, "modules": same.get("modules") or {},
@@ -757,6 +759,8 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                                                      "profile": _pc_web_profile(controller)})
                             return True
                         modules = _manager_preset_modules(model, body.get("rows"))
+                        if same.get("layout_rows") is not None:
+                            same = {k: v for k, v in same.items() if k != "expert_snapshot"}
                         embedded_dspark = (model.get("arch") == "deepseek41" and model.get("format") == "basalt-pack"
                                             and model.get("dspark_embedded") is True)
                         if embedded_dspark:
@@ -821,12 +825,23 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                         preset = controller.presets.get(pid)
                         if not preset:
                             raise ValueError("프리셋을 찾을 수 없습니다.")
-                        if preset.get("layout_rows") is not None:
-                            raise ValueError("이 프리셋은 레이어 배치 계획입니다. 이 PC 실행 버튼으로 분산 추론을 시작할 수 없습니다.")
                         t0 = time.monotonic()
+                        if preset.get("layout_rows") is not None:
+                            if not preset.get("expert_snapshot"):
+                                raise ValueError("분산 배치를 적재하려면 채팅에서 프리셋을 선택하십시오.")
+                            origin = self._native_split_origin()
+                            if not origin or self.headers.get("Origin") != origin or self.headers.get("X-Illama-Token") != csrf_token:
+                                self._send_manager_json({"error": "이 PC의 연결 관리자에서 실행하십시오."}, 403)
+                                return True
+                            plan = preset_chat.resolve(controller, preset_chat.PREFIX + preset["id"])
+                            if preset_chat.prepare(controller, plan) is None:
+                                raise ValueError("여러 구간이 있는 배치는 채팅에서 이 프리셋을 선택하면 복원됩니다.")
+                            self._send_manager_json({"ok": True, "load_s": time.monotonic() - t0,
+                                                     "status": controller.session.status(), "profile": _pc_web_profile(controller)})
+                            return True
                         mods = preset.get("modules") or {}
-                        st = controller.session.load(
-                            preset["model_id"],
+                        st = placement_manager.load_solo(
+                            controller.session, preset,
                             engram=mods.get("engram-module"),
                             mmproj=mods.get("mmproj-module"),
                             mtp=mods.get("mtp-module"),
@@ -866,8 +881,26 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                         result = _save_pc_exec(controller, body) if "values" in body else _pc_exec_view(controller)
                         self._send_manager_json(result)
                         return True
-                    if sub == "/api/residency/lru-policy":
-                        self._send_manager_json({"ok": False, "supported": False, "error": "현재 Basalama 런타임에 이 설정이 연결되어 있지 않습니다."}, 501)
+                    placement_actions = {
+                        "/api/residency/lru-policy": "policy",
+                        "/api/residency/move-experts": "move",
+                        "/api/residency/slot-limits": "limits",
+                        "/api/residency/save-preset": "save",
+                    }
+                    action = placement_actions.get(sub)
+                    if action:
+                        if action == "policy" and not body:
+                            self._send_manager_json(placement_manager.dispatch(controller, action, body))
+                            return True
+                        origin = self._native_split_origin()
+                        if not origin or self.headers.get("Origin") != origin or self.headers.get("X-Illama-Token") != csrf_token:
+                            self._send_manager_json({"error": "이 PC의 연결 관리자에서 실행하십시오."}, 403)
+                            return True
+                        if action == "save":
+                            result = placement_manager.save_current(controller, body.get("name"))
+                        else:
+                            result = placement_manager.dispatch(controller, action, body)
+                        self._send_manager_json(result)
                         return True
                     if sub in ("/api/rank/list", "/api/rank/register"):
                         pc = body.get("pc") or "local"
@@ -890,32 +923,7 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                             raise ValueError("Worker rank inventory unavailable.")
                         self._send_manager_json({"assets": assets, "registered": registered, "root": root})
                         return True
-                    if sub == "/api/residency/save-preset":
-                        st = controller.session.status()
-                        if not st.get("loaded"):
-                            raise ValueError("적재된 모델이 없습니다.")
-                        name = str(body.get("name") or "").strip()
-                        if not 1 <= len(name) <= 100:
-                            raise ValueError("프리셋 이름은 1~100자여야 합니다.")
-                        lib = module_library(controller.catalog)
-                        modules = {
-                            f"{kind}-module": matches[0]["id"]
-                            for kind, label in (st.get("active_modules") or {}).items()
-                            if (matches := [r for r in lib.get(kind, [])
-                                            if r.get("label") == label]) and len(matches) == 1
-                        }
-                        rank = residency.capture_rank(controller.catalog, controller.catalog.get(st["model"]),
-                                                      _local_activity(controller))
-                        if rank:
-                            modules["rank-module"] = rank["id"]
-                        rec = controller.presets.save({
-                            "name": name, "model_id": st["model"],
-                            "kv": st["kv"], "context": st["context"],
-                            "spec_mode": st.get("spec_mode") or "off", "modules": modules,
-                        })
-                        self._send_manager_json({"ok": True, "preset": rec, "rank": rank})
-                        return True
-                    if sub in ("/api/residency/expert-activity", "/api/residency/rank-order", "/api/residency/slot-limits") and "limits" not in body:
+                    if sub in ("/api/residency/expert-activity", "/api/residency/rank-order"):
                         pc = str(body.get("pc") or "local")
                         pid = body.get("pid")
                         layer = body.get("layer", -1)
@@ -956,29 +964,21 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                             peers = _peer_reports(controller, pc, EXPERT_ACTIVITY_PATH) if pc != "local" else []
                             peers = [(key, sample) for key, sample in peers if isinstance(sample, dict)
                                      and (pid is None or sample.get("pid") == pid)]
-                            if sub.endswith("/slot-limits"):
-                                view = activity if pc == "local" else (peers[0][1] if peers else {})
-                                row = next((r for r in view.get("layers", []) if r["layer"] == layer), None)
-                                defaults = ({"gpu": row["tier"].count(0) + row["tier"].count(3),
-                                             "ram": row["tier"].count(1), "file": row["tier"].count(2)}
-                                            if row else None)
-                                result = {"supported": bool(row), "writable": False, "occupied": defaults}
+                            if pc == "all":
+                                result = merge_activity([("local", activity), *peers])
+                            elif pc == "local":
+                                result = {"scope": "local", **activity} if activity else {}
                             else:
-                                if pc == "all":
-                                    result = merge_activity([("local", activity), *peers])
-                                elif pc == "local":
-                                    result = {"scope": "local", **activity} if activity else {}
-                                else:
-                                    result = {"scope": "remote", **peers[0][1]} if peers and peers[0][1] else {}
-                                if not result.get("supported"):
-                                    source = "native-split-unavailable" if probe_running else (
-                                        "remote-unavailable" if pc not in ("local", "all") else "unavailable")
-                                    result = {"supported": False, "live": False, "scope": "none",
-                                              "source": source, "layers": []}
+                                result = {"scope": "remote", **peers[0][1]} if peers and peers[0][1] else {}
+                            if not result.get("supported"):
+                                source = "native-split-unavailable" if probe_running else (
+                                    "remote-unavailable" if pc not in ("local", "all") else "unavailable")
+                                result = {"supported": False, "live": False, "scope": "none",
+                                          "source": source, "layers": []}
                         self._send_manager_json({"ok": True, **result})
                         return True
-                    if sub in ("/api/residency/slot-limits", "/api/residency/move-experts", "/api/residency/move-component"):
-                        self._send_manager_json({"ok": False, "supported": False, "error": "Basalama의 수동 적재 조작은 아직 지원하지 않습니다."}, 501)
+                    if sub == "/api/residency/move-component":
+                        self._send_manager_json({"ok": False, "supported": False, "error": "이 엔진은 공통 가중치의 장치 변경을 지원하지 않습니다."}, 501)
                         return True
                     self._send_manager_json({"error": f"Unknown manager POST route: {sub}"}, 404)
                     return True

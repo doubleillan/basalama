@@ -105,6 +105,32 @@ class DeepseekStageWeightsTest(unittest.TestCase):
             self.assertNotIn(f"blk.{plan.begin}.exp_probs_b_vl.bias", names)
             self.assertIn(f"blk.{plan.begin}.exp_probs_b_vl.bias", plan.unassigned)
 
+    def test_front_external_engram_requires_one_matching_table(self):
+        main = self.front.with_name("front-external-engram.gguf")
+        main.touch()
+        report = self.headers[main] = reference_fixture(main, 0, 31)
+        report["source_signatures"] = ["main"]
+        key = "per_layer_token_embd.weight"
+        item = report["tensors"].pop(key)
+        with self.assertRaisesRegex(ValueError, "single matching"):
+            plan_deepseek1214_stage_weights(main, "front")
+        table = main.with_name("engram-1.gguf")
+        table.touch()
+        other = self.headers[table] = dict(report, sources=[str(table)], tensors={key: dict(item, path=str(table))},
+                                           source_signatures=["table"], vocab_size=3)
+        with self.assertRaisesRegex(ValueError, "single matching"):
+            plan_deepseek1214_stage_weights(main, "front")
+        other["vocab_size"] = report["vocab_size"]
+        plan = plan_deepseek1214_stage_weights(main, "front")
+        self.assertEqual(plan.external_engram, table)
+        self.assertEqual(plan.engram.source.path, table)
+        self.assertEqual(plan.token_embedding.path, main)
+        duplicate = main.with_name("engram-2.gguf")
+        duplicate.touch()
+        self.headers[duplicate] = dict(other, sources=[str(duplicate)], tensors={key: dict(item, path=str(duplicate))})
+        with self.assertRaisesRegex(ValueError, "single matching"):
+            plan_deepseek1214_stage_weights(main, "front")
+
     def test_packed_metadata_has_section_offsets_but_devices_widen_alone(self):
         p = plan_deepseek1214_stage_weights(self.rear, "rear")
         head = next(item for item in p.loads if item.source.name == "output.weight")

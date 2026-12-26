@@ -15,6 +15,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .engine_session import _load_basalt_tokenizer, format_chatml_prompt, native_stop_ids, tokenize_chat_prompt
+from .placement_manager import bind_split
 from .modules import apply as apply_modules, basalt_expert_profile
 from . import split_engram, split_rank
 from .native_stage import (Coordinator, NativeStage, Peer, PipelineCoordinator, PipelinePeer,
@@ -152,6 +153,9 @@ def stage_engine_options(command, model, settings, layers, cache, *, legacy, rea
     """Use local, validated expert ranks and preserve the existing Qwen path."""
     arch = model["arch"]
     experts = model.get("expert_count")
+    if arch == "deepseek41" and not legacy:
+        # Native stages process one handoff row per step and cannot use a solo suffix drafter.
+        command += ["--suffix-draft", "0"]
     if settings.expert_profile is not None and arch not in {"deepseek41", "qwen4exp"}:
         raise ValueError("이 분산 경로는 전문가 순위 파일을 사용하지 않습니다.")
     selected = settings.expert_profile
@@ -531,6 +535,12 @@ class ManagerNativeSplit:
                     return row
                 raise StageError("후단 모델 준비 실패")
 
+    def prepare_pipeline(self, plan, peer_hosts):
+        """Resolve and bind the same grouped stages as chat, without a decode lease."""
+        (ready,) = self.stream_pipeline(None, min(1024, plan.context // 2), think=None, plan=plan,
+                                        peer_hosts=peer_hosts)
+        return ready
+
     def stream_pipeline(self, messages, count, *, think, plan, peer_hosts, budget=None, cancel=None, sampling=None):
         """Multi-PC / multi-segment pipeline (e.g. 1-2-3, 1-2-3-1, 1-2-1-3, 2-1) with grouped same-PC segments."""
         from .engine_session import _ThinkStreamSplitter
@@ -582,24 +592,25 @@ class ManagerNativeSplit:
             }
             if cancel:
                 cancel()
-            # 2. Tokenize prompt once on coordinator PC.
-            tok = _load_basalt_tokenizer(Path(model["path"]))
             arch = model["arch"]
-            endings = ("<|im_end|>", "<|endoftext|>")
-            if isinstance(think, str):
-                tokens, starts = tokenize_chat_prompt(tok, messages, think=think, arch=arch)
-            else:
-                plain = []
-                text = format_chatml_prompt(messages, think=think, arch=arch, plain_spans=plain)
-                starts = text.rstrip().endswith("<think>")
-                tokens = tok.encode(text, parse_special=True, plain=plain)
-            stop = set()
-            for word in endings:
-                eos = tok.encode(word, parse_special=True)
-                if len(eos) == 1:
-                    stop.add(eos[0])
-            if not tokens or len(tokens) + count > (budget if budget is not None else s.context + 1):
-                raise ValueError("입력과 출력 토큰이 설정된 컨텍스트를 초과합니다.")
+            # 2. Explicit preload requires neither a tokenizer nor a synthetic prompt.
+            if messages is not None:
+                tok = _load_basalt_tokenizer(Path(model["path"]))
+                endings = ("<|im_end|>", "<|endoftext|>")
+                if isinstance(think, str):
+                    tokens, starts = tokenize_chat_prompt(tok, messages, think=think, arch=arch)
+                else:
+                    plain = []
+                    text = format_chatml_prompt(messages, think=think, arch=arch, plain_spans=plain)
+                    starts = text.rstrip().endswith("<think>")
+                    tokens = tok.encode(text, parse_special=True, plain=plain)
+                stop = set()
+                for word in endings:
+                    eos = tok.encode(word, parse_special=True)
+                    if len(eos) == 1:
+                        stop.add(eos[0])
+                if not tokens or len(tokens) + count > (budget if budget is not None else s.context + 1):
+                    raise ValueError("입력과 출력 토큰이 설정된 컨텍스트를 초과합니다.")
             # 3. Reuse resident local NativeStage or launch ONE grouped local NativeStage concurrently.
             local_native = None
             local_segs = by_pc.get("local")
@@ -682,6 +693,11 @@ class ManagerNativeSplit:
                     width = row["width"]
                 elif local_native is not None and local_native.shape["width"] != width:
                     raise StageError("로컬 구간과 원격 구간의 히든 크기가 일치하지 않습니다.")
+            bind_split(self.session, local_native, plan, {pc: item[0] for pc, item in remote_peers.items()},
+                       force=messages is None)
+            if messages is None:
+                yield {"ready": True, "model": s.model, "context": s.context, "layers": layers}
+                return
             # 4. Open remote sessions and wire PipelineCoordinator in exact plan.steps order.
             endpoints = {}
             if local_native is not None:
@@ -920,6 +936,8 @@ class ManagerNativeSplit:
                     remote_peers=((s.host, s.port, s.key),),
                     route=getattr(plan, "route", ""),
                 )
+            if can_cache_front and plan is not None:
+                bind_split(self.session, native, plan, {getattr(plan, "peer", ""): peer}, force=messages is None)
             if messages is None:
                 yield ready, None, None, (), set(), False
                 return

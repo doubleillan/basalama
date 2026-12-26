@@ -128,6 +128,9 @@ struct ExpertDispatch {
     PeerExperts* peer = nullptr;
     int64_t peer_entries = 0;      ///< routed entries the peer served in verify windows
     /// The server's expert map: the sample's routed entries in verify windows (counted once the server asks for it).
+    const uint8_t* route_priority = nullptr;
+    void* route_user = nullptr;
+    void (*route_observer)(void*, int, const int32_t*, int, int) = nullptr;
     ExpertMapTally map;
     /// Set when `dispatch` could not produce an answer.  The loop itself has no error channel, so this is
     /// where a source failure surfaces: the driver checks it after `session_loop` returns rather than the
