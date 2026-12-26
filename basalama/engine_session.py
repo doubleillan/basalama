@@ -792,10 +792,17 @@ class BasalamaEngineSession:
                         "allocation_source": "engine-allocator",
                     }],
                 })
+        host_ram, host_gpu = self._proc_mem_bytes(os.getpid())
         return {
             "schema": "illama.residency.v1",
             "state": "ready",
             "sampled_at": time.time(),
+            "host_process": {
+                "pid": os.getpid(),
+                "name": "basalama 서버 · 매니저",
+                "ram_bytes": host_ram,
+                "gpu_bytes": host_gpu,
+            },
             "processes": procs,
         }
 
@@ -1409,10 +1416,11 @@ class BasalamaEngineSession:
                     cmd.extend(["--expert-profile", str(profile.resolve())])
                     if model["arch"] == "qwen4exp":
                         cmd.append("--resident-experts")
-                from .stage_model import auto_kv_resident_cells
-                kv_res = auto_kv_resident_cells(model["arch"], eff_kv, eff_ctx, rear=False)
-                if kv_res is not None:
-                    cmd.extend(["--kv-resident", str(kv_res)])
+                if not (model["arch"] == "qwen4exp" and bool(model.get("expert_count"))):
+                    from .stage_model import auto_kv_resident_cells
+                    kv_res = auto_kv_resident_cells(model["arch"], eff_kv, eff_ctx, rear=False)
+                    if kv_res is not None:
+                        cmd.extend(["--kv-resident", str(kv_res)])
 
                 self._stage("엔진 시작 및 가중치 로드")
                 from .native_stage import _stage_process_env

@@ -156,10 +156,17 @@ class ManagedWorker:
                     "allocation_source": "process-telemetry",
                 }],
             })
+        host_ram, host_gpu = BasalamaEngineSession._proc_mem_bytes(os.getpid())
         return {
             "schema": "illama.residency.v1",
             "state": "ready",
             "sampled_at": time.time(),
+            "host_process": {
+                "pid": os.getpid(),
+                "name": "basalama 작업기",
+                "ram_bytes": host_ram,
+                "gpu_bytes": host_gpu,
+            },
             "processes": procs,
         }
 

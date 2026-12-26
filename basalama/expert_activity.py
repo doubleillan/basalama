@@ -108,8 +108,9 @@ def merge_activity(samples: list[tuple[str, dict]]) -> dict:
         return {"supported": False, "live": False, "scope": "none", "source": "unavailable", "layers": []}
     model = active[0][1].get("model")
     width = active[0][1]["n_experts"]
-    matching = [(pc, view) for pc, view in active
-                if view.get("model") == model and view["n_experts"] == width]
+    # Allow mixed-quant / fine-tune / different-folder-name distributed splits across PCs:
+    # same expert width with non-overlapping layers belongs to the same active distributed run.
+    matching = [(pc, view) for pc, view in active if view["n_experts"] == width]
     layers = {}
     owners = {}
     for pc, view in matching:

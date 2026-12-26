@@ -669,6 +669,15 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                         for n in controller.cluster.poll_nodes(timeout=1.5):
                             w = n.get("worker") or {}
                             remote_res = w.get("residency") if isinstance(w.get("residency"), dict) else None
+                            if (n.get("online") and isinstance(remote_res, dict)
+                                    and any(isinstance(p, dict) and not p.get("placement") for p in remote_res.get("processes", []))):
+                                try:
+                                    peer_act_rows = _peer_reports(controller, n["id"], EXPERT_ACTIVITY_PATH)
+                                    peer_act = peer_act_rows[0][1] if peer_act_rows and isinstance(peer_act_rows[0][1], dict) else {}
+                                    if peer_act:
+                                        remote_res = residency.placement_view(remote_res, peer_act)
+                                except Exception:
+                                    pass
                             remote_pcs.append(
                                 {
                                     "id": n["id"],
@@ -932,7 +941,7 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                             orders = {}
                             sources = []
                             for report in reports:
-                                if report.get("supported") and (not model or report.get("model") == model):
+                                if report.get("supported") and (not model or pc == "all" or report.get("model") == model):
                                     sources.append(report["source"])
                                     for key, order in report["orders"].items():
                                         orders.setdefault(key, order)

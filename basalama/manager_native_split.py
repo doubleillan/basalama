@@ -178,7 +178,7 @@ def stage_engine_options(command, model, settings, layers, cache, *, legacy, rea
         command += ["--resident-budget-gib", str(settings.resident_budget_gib)]
     if getattr(settings, "expert_prediction", False) and arch == "qwen4exp" and "--resident-experts" in command:
         command += ["--exp", "expert-prediction=1"]
-    if "--kv-resident" not in command:
+    if "--kv-resident" not in command and not (arch == "qwen4exp" and bool(experts)):
         if settings.segments:
             span = settings.segments[-1][1] - settings.segments[0][0]
             frac = span / max(layers, 1)

@@ -407,13 +407,26 @@ int cache_size(Context& context) {
             xcache.set_segment_bytes(o.vram_segment_mib << 20);
         }
     }
-    // the elastic KV: what the sessions' unbacked cells would take is the cache's tail, lent back to them on demand,
-    // with the reserve and the window graphs' headroom a grow keeps free (what loads after the cache may take them)
+    // the elastic KV: what the sessions' unbacked cells would take beyond unallocated free VRAM is the cache's tail,
+    // lent back to them on demand, with the reserve and the window graphs' headroom a grow keeps free
     if (kv_floor > 0) {
+        size_t free_now = 0, total_now = 0;
+        basalt::core::gpu_mem_info(&free_now, &total_now);
+        int64_t planned_cache = 0;
+        if (!sized_slots.empty()) {
+            for (const int64_t s : sized_slots) planned_cache += (s + 255) / 256 * 256;
+        } else if (o.expert_cache > 0) {
+            planned_cache = (int64_t) o.expert_cache * (int64_t) cache_slot_bytes;
+        }
+        const int64_t reserve_tail = ((int64_t) o.vram_reserve_mib << 20) + (int64_t) o.first_request_bytes;
+        const int64_t unused_vram = std::max<int64_t>(0, (int64_t) free_now - planned_cache - reserve_tail);
+        const int64_t tail_need = std::max<int64_t>(0, (int64_t) kv_unbacked - unused_vram);
         const bool windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
-        xcache.set_elastic_tail(basalt::program::kv_tail_bytes(
-            (int64_t) kv_unbacked, (int64_t) o.vram_reserve_mib << 20, windows ? (int64_t) serve::kGraphHeadroom : 0,
-            (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1)));
+        if (tail_need > 0) {
+            xcache.set_elastic_tail(basalt::program::kv_tail_bytes(
+                tail_need, (int64_t) o.vram_reserve_mib << 20, windows ? (int64_t) serve::kGraphHeadroom : 0,
+                (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1)));
+        }
     }
     if (o.expert_cache > 0) {
         // keep the first `keep_bytes` of the cache (the profile's hottest experts first); false when nothing is left

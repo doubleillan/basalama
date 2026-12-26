@@ -127,8 +127,9 @@ def placement_view(snapshot, activity):
                         "allocation_source": "engine-allocator",
                     })
 
-            if not cards:
-                rem_gpu = max(0, os_gpu - sum_layer_gpu)
+            if not cards or comps:
+                accounted_gpu = (total_card_experts_b + total_kv_b) if cards else sum_layer_gpu
+                rem_gpu = max(0, os_gpu - accounted_gpu)
                 rem_ram = max(0, os_ram - sum_layer_ram)
                 if rem_gpu > 0 or rem_ram > 0:
                     rows.append({
@@ -136,6 +137,28 @@ def placement_view(snapshot, activity):
                         "gpu_bytes": rem_gpu, "ram_bytes": rem_ram, "ram_allocated_bytes": rem_ram, "file_bytes": 0,
                         "allocation_source": "process-telemetry",
                     })
+
+            has_kv_row = any(r.get("kind") == "kv" for r in rows)
+            for comp in comps:
+                ckind = comp.get("kind")
+                if ckind in ("mtp", "engram", "mmproj"):
+                    rows.append({
+                        "kind": ckind, "part": comp.get("name") or ckind, "layer": -1,
+                        "device": primary_bus,
+                        "gpu_bytes": int(comp.get("gpu_bytes") or 0),
+                        "ram_bytes": int(comp.get("ram_bytes") or 0),
+                        "ram_allocated_bytes": int(comp.get("ram_bytes") or 0),
+                        "file_bytes": int(comp.get("file_bytes") or 0),
+                        "allocation_source": comp.get("allocation_source") or "process-telemetry",
+                    })
+                elif ckind == "layers" and not has_kv_row and (comp.get("cache_k") or comp.get("context")):
+                    rows.append({
+                        "kind": "kv", "part": "cache", "layer": -1, "device": primary_bus,
+                        "gpu_bytes": 0, "ram_bytes": 0, "file_bytes": 0,
+                        "cache_k": comp.get("cache_k"), "cache_v": comp.get("cache_v"),
+                        "allocation_source": "process-telemetry",
+                    })
+                    has_kv_row = True
 
             tier_layers = {
                 "gpu_bytes": _layer_spans(gpu_layer_ids),
