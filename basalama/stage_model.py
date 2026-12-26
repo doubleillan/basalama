@@ -313,10 +313,10 @@ def command(engine, manifest, settings, rear, count, *, legacy=False, segments=N
     if segments:
         spec = ",".join(f"{int(lo)}:{int(hi)}" for lo, hi in segments)
         if legacy:
-            return cmd + ["--adapt-every", "4", "--prefill", "1024", "--network-segments", spec]
+            return cmd + ["--adapt-every", "4", "--prefill", "512", "--network-segments", spec]
         return cmd + ["--network-segments", spec]
     if legacy:
-        return cmd + ["--adapt-every", "4", "--prefill", "1024", "--exp", f"network-stage={role}", "--exp", f"network-cut={settings.cut}"]
+        return cmd + ["--adapt-every", "4", "--prefill", "512", "--exp", f"network-stage={role}", "--exp", f"network-cut={settings.cut}"]
     return cmd + ["--network-stage", str(role), "--network-cut", str(settings.cut)]
 
 

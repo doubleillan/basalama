@@ -98,7 +98,7 @@ void warm_select(CpuWarm& c) {
         for (int j = 0; j < m; ++j) sum += (w[j] = std::exp(val[j] - val[0]));
         for (int j = 0; j < m; ++j) {
             const int e = top[j];
-            if (c.res0[e] >= 0 || (c.res1 != nullptr && c.res1[e] >= 0)) continue;   // a GPU holds it
+            if (c.res0[e] >= 0 || c.res0[e] == basalt::kernels::kDmUvaRam || (c.res1 != nullptr && c.res1[e] >= 0)) continue;   // a GPU holds it
             score[e] += w[j] / sum;
         }
     }

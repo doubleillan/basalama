@@ -348,7 +348,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         progress_at("verify window: the CPU experts of layer", l);
         if (tail_on()) {   // the ring's own rows and tiers: the pool computes the CPU's entries only
             const basalt::kernels::DmRing& R = dm_->h_ring[k];
-            if (dm_->warm && dm_->warm->adaptive && k > 0) {
+            if (dm_->any_cpu && dm_->warm && dm_->warm->adaptive && k > 0) {
                 warm_pool_->idle_stop();
                 observe_warm(*dm_->warm, (int) l, R.ids, R.kind, (int) std::min<int64_t>((int64_t) n * ss.k, kDmCap));
             }
@@ -388,7 +388,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             ms_host += ms_since(tp);
         }
         *flag = want;
-        if (tail_on() && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
+        if (tail_on() && dm_->any_cpu && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
             w.layer = (int) (l + 1);

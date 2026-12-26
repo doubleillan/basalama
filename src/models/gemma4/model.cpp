@@ -161,6 +161,10 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
     s.pool_affinity_given = req.pool_affinity_given;
     s.expert_profile = req.expert_profile;
     s.keep_homes = true;   // a prompt stages the RAM experts beside the homes, it borrows no slot
+    uint64_t max_layer_blob = 0;
+    for (const auto& lay : s.layers) max_layer_blob = std::max(max_layer_blob, lay.blob_bytes);
+    if (max_layer_blob > 0)
+        s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) kMoePairs * g.n_embd * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) !=
         cudaSuccess) {
         cudaGetLastError();

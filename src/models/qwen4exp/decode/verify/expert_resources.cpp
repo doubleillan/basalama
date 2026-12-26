@@ -78,10 +78,6 @@ bool Verifier::dm_init(std::string& err) {
     const bool leaves = !split && !ar_forced_;
     if (!lay.native) why = "the experts are not a native pack";
     else if (all_resident_ && !leaves) { why = "every expert is resident"; fine = true; }
-    else if (prefer_host_pcie_ && !all_resident_ && !peers && route_tail_skip_ == 0 && route_prior_ == 0.0f) {
-        why = "host-planned PCIe+CPU parallel offload active for RAM experts";
-        fine = true;
-    }
     else if (hits_.h_res == nullptr) why = "no host residency table";
     else if ((int64_t) std::min(max_t_, rows) * ss_->k > kDmCap) why = "the window is too large";   // (a batch window of more rows than a segment runs the host-planned tail)
     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
@@ -149,6 +145,10 @@ bool Verifier::dm_init(std::string& err) {
     d->rows_words = (size_t) (T * K * N);
     d->tags = d->wstat == nullptr;
     d->shadow0.assign((size_t) LE, INT32_MIN);
+    d->shadow_hres0.assign((size_t) LE, INT32_MIN);
+    d->want_res0.assign((size_t) LE, -1);
+    d->want_ptab0.assign((size_t) LE, 0ull);
+    d->shadow_ptab0.assign((size_t) LE, ~0ull);
     d->shadow1.assign((size_t) LE, -1);
     d->pin_stride = (size_t) LE * 24;   // [res0 | ptab0 | res1 | ptab1] per slot
     if (cudaHostAlloc((void**) &d->pin, d->pin_stride * DecMoe::kPinSlots, cudaHostAllocPortable) != cudaSuccess) {

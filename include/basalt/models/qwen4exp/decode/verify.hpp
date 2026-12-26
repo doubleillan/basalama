@@ -382,9 +382,8 @@ public:
     bool landed_need(uint32_t round, std::string& err);
     /// `f` runs on the calling thread of the next `run`, right after the window's graph is launched.
     void set_post_launch(std::function<void()> f) { post_launch_ = std::move(f); }
-    /// Opts out of the device-planned MoE tail when experts spill into pinned RAM without a local peer GPU so the
-    /// host-planned tail can offload RAM misses over PCIe in parallel with the CPU pool.
-    void set_prefer_host_pcie(bool v) { prefer_host_pcie_ = v; }
+    /// Enable direct GPU reads of pinned, CUDA-mapped host RAM experts via UVA inside the device-planned MoE tail.
+    void set_uva_ram(bool v) { uva_ram_ = v; }
     /// hands it over (empty if none) to run elsewhere: the next `run` no longer sees it
     std::function<void()> take_post_launch() {
         std::function<void()> f = std::move(post_launch_);
@@ -950,7 +949,7 @@ private:
     float *ple_key_ = nullptr, *ple_val_ = nullptr;   // the PLE key / value projections: T * HC * N, T * N
     void* ple_q8_ = nullptr;     // a native PLE key's q8_1 rows: native_q8_1_bytes(N, T)
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
-    bool prefer_host_pcie_ = false;
+    bool uva_ram_ = false;
 };
 
 static_assert(Verifier::batch_graph_bucket(1, 256) == 1 && Verifier::batch_graph_bucket(32, 256) == 32);

@@ -534,3 +534,129 @@ def test_worker_prefill_replay_checks_positions_and_does_not_commit_twice():
         assert peer.call(req) == {"hidden": "-"}
         assert worker.pos == 2
         assert peer.call(dict(op="step", session=sid, id=2, pos=2, token=4, hidden="0004")) == {"token": 5}
+
+
+def test_stage_worker_advertises_wide_batch_prefill_up_to_2048():
+    class WidePrefillNative(LeaseNative):
+        batch_prefill = 1024
+
+    worker = StageWorker(WidePrefillNative(), "fixture-sha256", 4, 2, lease_seconds=10)
+    assert worker.identity["batch_prefill"] == 1024
+
+
+def test_commit_piggyback_and_mtp_lookup_hybrid_drafts():
+    fake_piggy = """
+import sys
+stage = int(sys.argv[1])
+if stage == 1:
+    print("STAGE_READY 1 0 2 2 32 caps=0,8,1,512,0,0,1", flush=True)
+else:
+    print("STAGE_READY 1 2 4 2 32 caps=1,8,1,512,4,1,1", flush=True)
+pos = 0
+pending = 0
+log = []
+for raw in sys.stdin:
+    parts = raw.split()
+    op = parts[0]
+    if op == "RESET":
+        pos = 0
+        pending = 0
+        print("STAGE_RESET", flush=True)
+    elif op == "BATCH_PREFILL":
+        seg, p, n = int(parts[1]), int(parts[2]), int(parts[3])
+        assert p == pos
+        pos += n
+        out = "b:AAAA" * n if stage == 1 else "-"
+        if stage == 1:
+            import base64
+            out = "b:" + base64.b64encode(b"\\x00" * (n * 2)).decode("ascii")
+        print(f"STAGE_BATCH_PREFILL {p} {n} {out}", flush=True)
+    elif op == "PREFILL":
+        seg, p, n = int(parts[1]), int(parts[2]), int(parts[3])
+        assert p == pos
+        pos += n
+        out = ("0001" * n) if stage == 1 else "-"
+        print(f"STAGE_PREFILL {p} {n} {out}", flush=True)
+    elif op in ("STEP", "COMMIT_STEP"):
+        idx = 1
+        if op == "COMMIT_STEP":
+            seg, keep = int(parts[1]), int(parts[2])
+            assert pending > 0 and 1 <= keep <= pending
+            pos += keep
+            pending = 0
+            idx = 3
+        p, tok = int(parts[idx]), int(parts[idx + 1])
+        assert p == pos and pending == 0
+        pos += 1
+        if stage == 1:
+            print(f"STAGE_HAND {p} {tok:04x}", flush=True)
+        else:
+            # Emit 1 short MTP draft (11) after predicting 10 so lookup extends 10,11 -> 12,13 from prompt!
+            print(f"STAGE_TOKEN {p} 10 DRAFT 1 11", flush=True)
+    elif op in ("VERIFY", "COMMIT_VERIFY"):
+        idx = 1
+        if op == "COMMIT_VERIFY":
+            seg, keep = int(parts[1]), int(parts[2])
+            assert pending > 0 and 1 <= keep <= pending
+            pos += keep
+            pending = 0
+            idx = 3
+        else:
+            seg = int(parts[1])
+            idx = 2
+        p, n = int(parts[idx]), int(parts[idx + 1])
+        toks = [int(x) for x in parts[idx + 2: idx + 2 + n]]
+        assert p == pos and pending == 0
+        pending = n
+        if stage == 1:
+            # Encode op marker into first byte (1 for COMMIT_VERIFY, 0 for VERIFY) so rear/test can verify piggyback.
+            tag = 1 if op == "COMMIT_VERIFY" else 0
+            hand = f"{tag:04x}" + "".join(f"{t:04x}" for t in toks[1:])
+            print(f"STAGE_VERIFY {p} {n} {hand}", flush=True)
+    elif op == "VERIFY_COMMIT":
+        seg, p, n = int(parts[1]), int(parts[2]), int(parts[3])
+        toks = [int(x) for x in parts[4: 4 + n]]
+        hand = parts[4 + n]
+        assert p == pos
+        # Accept all drafts and emit next token 14, with 1 short MTP draft 15
+        picks = toks[1:] + [14]
+        keep = n
+        pos += keep
+        # Encode whether front used COMMIT_VERIFY into draft token if tag==1
+        tag = int(hand[:4], 16)
+        nxt_draft = 99 if tag == 1 else 15
+        picks_s = " ".join(map(str, picks))
+        print(f"STAGE_VERIFY_COMMIT {p} {n} {keep} {picks_s} DRAFT 1 {nxt_draft}", flush=True)
+    elif op == "COMMIT":
+        seg, keep = int(parts[1]), int(parts[2])
+        assert pending > 0 and 1 <= keep <= pending
+        pos += keep
+        pending = 0
+        print(f"STAGE_COMMIT {pos}", flush=True)
+"""
+    front = NativeStage([sys.executable, "-u", "-c", fake_piggy, "1"], 1, 2)
+    rear = NativeStage([sys.executable, "-u", "-c", fake_piggy, "2"], 2, 2)
+    try:
+        with connected(rear, segments=[(2, 4)]) as (_worker, peer):
+            stage_peer = PipelinePeer(peer, "fixture-sha256", 4, [(2, 4)], 32, width=2)
+            runner = PipelineCoordinator([(front, 0, 0, 2), (stage_peer, 0, 2, 4)], 4, 32, 2)
+            stats = {}
+            # Prompt contains pattern [10, 11, 12, 13, 9]; after prefill, step predicts 10 + MTP draft [11].
+            # With spec_lookup=True and draft_target=3, lookup extends [11] with [12, 13] -> window [10, 11, 12, 13] (n=4)!
+            # Window 1 accepts all 3 drafts + emits 14 (total emitted = 1 + 4 = 5).
+            # Window 2 runs COMMIT_VERIFY on front (tag == 1 -> rear returns draft 99) and flushes final commit on exit.
+            out = list(runner.generate([10, 11, 12, 13, 9], 7, spec_lookup=True, draft_target=3, draft_stats=stats))
+            assert out[:5] == [10, 11, 12, 13, 14]
+            assert len(out) == 7
+            # Window 1 offered 3 drafts (1 MTP + 2 lookup continuation), proving hybrid MTP+lookup worked!
+            assert stats["draft_position_counts"][0]["offered"] >= 1
+            assert len(stats["draft_position_counts"]) == 3
+            # Window 2 used COMMIT_VERIFY on front (so rear saw tag == 1 and drafted 99, which Window 3 or last_mtp_drafts observed)
+            assert runner.last_mtp_drafts == [99]
+            # Deferred commit was flushed at end of generate(), so front._deferred_commits is empty!
+            assert front._deferred_commits == {}
+            runner.reset(release=True)
+    finally:
+        front.close()
+        rear.close()
+

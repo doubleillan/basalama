@@ -5,6 +5,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 namespace basalt::core::verify_detail {
@@ -49,7 +50,10 @@ TablePuts publish_table_puts(const int32_t* want, std::vector<int32_t>& mirror, 
         }
         if (tp.tab != nullptr) {
             tp.idx[tp.n] = i;
-            tp.val[tp.n] = addr(want[i]);
+            if constexpr (std::is_invocable_v<Addr, size_t, int32_t>)
+                tp.val[tp.n] = addr((size_t) i, want[i]);
+            else
+                tp.val[tp.n] = addr(want[i]);
             ++tp.n;
         }
     }

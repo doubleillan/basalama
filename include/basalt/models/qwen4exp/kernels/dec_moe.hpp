@@ -23,6 +23,7 @@ namespace basalt::kernels {
 constexpr int kDmCap = 256;          ///< entries per window (one entry per thread of a 256-thread block)
 constexpr int kDmMixMaxT = 12;       ///< rows of a solo window the peer's GDN mixer split holds (the recurrence block keeps a register row a token)
 constexpr int kDmMaxX = 2;           ///< peer cards past the first, each with its own ring, doorbell and done word
+constexpr int32_t kDmUvaRam = -2;    ///< CUDA0 residency marker for a pinned, mapped host RAM expert read via UVA
 
 /// One ring (layer) as the route kernel publishes it to mapped memory.
 struct DmRing {
@@ -46,8 +47,10 @@ struct DmRouteArgs {
     const int32_t* ids = nullptr;    ///< device: n_tok * k routed experts
     const float* x = nullptr;        ///< device: n_tok * n_embd FFN input
     int n_tok = 0, k = 0, n_embd = 0, n_expert = 0, layer = 0;
-    const int32_t* res0 = nullptr;   ///< this layer's CUDA0 residency row (slot or -1)
+    const int32_t* res0 = nullptr;   ///< this layer's CUDA0 residency row (slot, kDmUvaRam, or -1)
     const int32_t* res1 = nullptr;   ///< this layer's peer residency row (slot or -1); null: no peer
+    const unsigned long long* ptab = nullptr;   ///< this layer's CUDA0 blob address table (VRAM or UVA RAM), or null
+    const unsigned int* any_cpu = nullptr;      ///< device word: 1 when any owned layer may route to the CPU pool, 0 otherwise
     const uint8_t* cache_base = nullptr;
     const unsigned long long* slot_off = nullptr;   ///< per-slot offsets (null: slot * blob)
     long long blob = 0;

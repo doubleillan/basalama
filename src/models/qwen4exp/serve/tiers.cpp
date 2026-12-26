@@ -193,7 +193,9 @@ bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, si
 void Engine::init_vram_hints() {
     if (hint_init_attempted_) return;
     hint_init_attempted_ = true;
-    if (basalt::core::exp_flag("expert-vram-prestage") != 1.0 || all_experts_resident || multi_gpu ||
+    const bool want_prestage = basalt::core::exp_flag("expert-vram-prestage") == 1.0 ||
+                               (network_stage_ != 0 && basalt::core::exp_flag("expert-vram-prestage", 1) != 0.0);
+    if (!want_prestage || all_experts_resident || multi_gpu ||
         peer.valid() || !xpeers.empty() || !adapt_fast || drive.d.usage.empty() || srcp != &src || !src.complement_ready()) return;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     for (int l = 0; l < g.n_layers; ++l) {
@@ -558,8 +560,12 @@ bool Engine::xq_advance(bool wait) {
         {   // the residency uploads go ahead of the incoming copies in the copy queue
             std::string perr;
             if (!ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
+            for (auto& xv : network_extra_vers_)
+                if (xv && !xv->dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
             res_upload();
             ver.dm_fence(adapt_stream);
+            for (auto& xv : network_extra_vers_)
+                if (xv) xv->dm_fence(adapt_stream);
         }
         if (hint_stream_) {
             for (XSwap& x : xq) {

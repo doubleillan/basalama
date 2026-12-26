@@ -175,11 +175,13 @@ class NativeStage:
                 self.batch_prefill = 0
                 self.mtp_draft_max = 0
                 self.verify_commit = False
+                self.commit_piggyback = False
                 self.last_mtp_drafts = []
+                self._deferred_commits = {}
                 if caps:
                     try:
                         cap_parts = [int(x) for x in caps[5:].split(",")]
-                        require(len(cap_parts) in (2, 3, 4, 5, 6), "invalid native capabilities")
+                        require(len(cap_parts) in (2, 3, 4, 5, 6, 7), "invalid native capabilities")
                         self.sampler = bool(exact_int(cap_parts[0], 0, 1))
                         self.prefill = exact_int(cap_parts[1], 1, MAX_PREFILL)
                         if len(cap_parts) >= 3:
@@ -190,6 +192,8 @@ class NativeStage:
                             self.mtp_draft_max = exact_int(cap_parts[4], 0, MAX_PREFILL)
                         if len(cap_parts) >= 6:
                             self.verify_commit = bool(exact_int(cap_parts[5], 0, 1))
+                        if len(cap_parts) >= 7:
+                            self.commit_piggyback = bool(exact_int(cap_parts[6], 0, 1))
                     except ValueError:
                         raise StageError("invalid native capabilities") from None
                 if len(fields) == 6 and fields[1] == "1":
@@ -299,10 +303,45 @@ class NativeStage:
         require(len(fields) == base_len + 2 + n, "invalid native draft suffix length")
         return [exact_int(int(fields[base_len + 2 + i]), 0, MAX_TOKEN) for i in range(n)]
 
+    def defer_commit_segment(self, seg_idx, keep):
+        require(0 <= seg_idx < len(self.segments), "invalid native segment")
+        require(self.verify, "native stage does not support speculative commit")
+        exact_int(keep, 1, MAX_PREFILL)
+        if not self.commit_piggyback:
+            return self.commit_segment(seg_idx, keep)
+        if seg_idx in self._deferred_commits:
+            prev_keep = self._deferred_commits.pop(seg_idx)
+            self._send_commit_segment(seg_idx, prev_keep)
+        self._deferred_commits[seg_idx] = keep
+        return None
+
+    def _send_commit_segment(self, seg_idx, keep):
+        fields = self._call(f"COMMIT {seg_idx} {keep}", "STAGE_COMMIT").split()
+        require(len(fields) >= 2, "invalid native commit reply")
+        self.last_mtp_drafts = self._parse_draft_tail(fields, 2)
+        return exact_int(int(fields[1]), 0, self.shape["context"])
+
+    def flush_deferred_commits(self, seg_idx=None):
+        if not self._deferred_commits:
+            return
+        if seg_idx is not None:
+            keep = self._deferred_commits.pop(seg_idx, None)
+            if keep is not None:
+                self._send_commit_segment(seg_idx, keep)
+            return
+        for s_idx in list(self._deferred_commits.keys()):
+            keep = self._deferred_commits.pop(s_idx)
+            self._send_commit_segment(s_idx, keep)
+
     def step(self, pos, token, hidden="-"):
         kind = "STAGE_HAND" if self.stage == 1 else "STAGE_TOKEN"
+        piggy = self._deferred_commits.pop(0, None) if (self.stage == 1 and self.commit_piggyback) else None
+        if self._deferred_commits:
+            self.flush_deferred_commits()
+        cmd = (f"COMMIT_STEP 0 {piggy} {pos} {token} {hidden}" if piggy is not None
+               else f"STEP {pos} {token} {hidden}")
         try:
-            fields = self._call(f"STEP {pos} {token} {hidden}", kind).split()
+            fields = self._call(cmd, kind).split()
             if self.stage == 1:
                 require(len(fields) == 3 and int(fields[1]) == pos, "native position mismatch")
                 self.last_mtp_drafts = []
@@ -317,8 +356,15 @@ class NativeStage:
     def step_segment(self, seg_idx, pos, token, hidden="-", *, emits_token=False):
         require(0 <= seg_idx < len(self.segments), "invalid native segment")
         kind = "STAGE_TOKEN" if emits_token else "STAGE_HAND"
-        cmd = (f"STEP {pos} {token} {hidden}" if len(self.segments) == 1 and seg_idx == 0
-               else f"STEP_SEG {seg_idx} {pos} {token} {hidden}")
+        piggy = (self._deferred_commits.pop(seg_idx, None)
+                 if (not emits_token and self.commit_piggyback) else None)
+        if piggy is None and seg_idx in self._deferred_commits:
+            self.flush_deferred_commits(seg_idx)
+        if piggy is not None:
+            cmd = f"COMMIT_STEP {seg_idx} {piggy} {pos} {token} {hidden}"
+        else:
+            cmd = (f"STEP {pos} {token} {hidden}" if len(self.segments) == 1 and seg_idx == 0
+                   else f"STEP_SEG {seg_idx} {pos} {token} {hidden}")
         try:
             fields = self._call(cmd, kind).split()
             if not emits_token:
@@ -334,6 +380,7 @@ class NativeStage:
 
     def configure_sampler(self, pos, settings):
         require(self.sampler, SAMPLER_UNAVAILABLE)
+        self.flush_deferred_commits()
         keys = ("temperature", "top_k", "top_p", "min_p", "repeat_penalty")
         window = PENALTY_WINDOW if (settings["repeat_penalty"] != 1 or settings["presence_penalty"]
                                     or settings["frequency_penalty"] or settings["dry_multiplier"]) else 0
@@ -345,6 +392,7 @@ class NativeStage:
 
     def prefill_segment(self, seg_idx, pos, tokens, hidden="-", *, emits_token=False):
         require(0 <= seg_idx < len(self.segments), "invalid native segment")
+        self.flush_deferred_commits(seg_idx)
         _prefill_rows(pos, tokens, self.shape["context"], _prefill_limit(self.shape["width"], self.prefill))
         encoded = " ".join(map(str, tokens))
         fields = self._call(f"PREFILL {seg_idx} {pos} {len(tokens)} {encoded} {hidden}", "STAGE_PREFILL").split()
@@ -357,6 +405,7 @@ class NativeStage:
     def batch_prefill_segment(self, seg_idx, pos, tokens, hidden="-", *, emits_token=False):
         require(0 <= seg_idx < len(self.segments), "invalid native segment")
         require(self.batch_prefill >= 32, "native stage does not support batched prefill")
+        self.flush_deferred_commits(seg_idx)
         _prefill_rows(pos, tokens, self.shape["context"], self.batch_prefill)
         encoded = " ".join(map(str, tokens))
         fields = self._call(f"BATCH_PREFILL {seg_idx} {pos} {len(tokens)} {encoded} {hidden}",
@@ -372,9 +421,16 @@ class NativeStage:
         require(0 <= seg_idx < len(self.segments), "invalid native segment")
         require(self.verify, "native stage does not support speculative verify")
         _prefill_rows(pos, tokens, self.shape["context"], _prefill_limit(self.shape["width"], self.prefill))
+        piggy = (self._deferred_commits.pop(seg_idx, None)
+                 if (not emits_token and self.commit_piggyback) else None)
+        if piggy is None and seg_idx in self._deferred_commits:
+            self.flush_deferred_commits(seg_idx)
         encoded = " ".join(map(str, tokens))
         expected_tag = "STAGE_VERIFY_TOKENS" if emits_token else "STAGE_VERIFY"
-        fields = self._call(f"VERIFY {seg_idx} {pos} {len(tokens)} {encoded} {hidden}", expected_tag).split()
+        cmd = (f"COMMIT_VERIFY {seg_idx} {piggy} {pos} {len(tokens)} {encoded} {hidden}"
+               if piggy is not None
+               else f"VERIFY {seg_idx} {pos} {len(tokens)} {encoded} {hidden}")
+        fields = self._call(cmd, expected_tag).split()
         if emits_token:
             require(len(fields) == 3 + len(tokens) and fields[1:3] == [str(pos), str(len(tokens))],
                     "native verify token reply mismatch")
@@ -385,6 +441,7 @@ class NativeStage:
     def verify_commit_segment(self, seg_idx, pos, tokens, hidden="-"):
         require(0 <= seg_idx < len(self.segments), "invalid native segment")
         require(self.verify_commit, "native stage does not support fused verify_commit")
+        self.flush_deferred_commits(seg_idx)
         _prefill_rows(pos, tokens, self.shape["context"], _prefill_limit(self.shape["width"], self.prefill))
         encoded = " ".join(map(str, tokens))
         fields = self._call(f"VERIFY_COMMIT {seg_idx} {pos} {len(tokens)} {encoded} {hidden}",
@@ -401,12 +458,11 @@ class NativeStage:
         require(0 <= seg_idx < len(self.segments), "invalid native segment")
         require(self.verify, "native stage does not support speculative commit")
         exact_int(keep, 1, MAX_PREFILL)
-        fields = self._call(f"COMMIT {seg_idx} {keep}", "STAGE_COMMIT").split()
-        require(len(fields) >= 2, "invalid native commit reply")
-        self.last_mtp_drafts = self._parse_draft_tail(fields, 2)
-        return exact_int(int(fields[1]), 0, self.shape["context"])
+        self.flush_deferred_commits(seg_idx)
+        return self._send_commit_segment(seg_idx, keep)
 
     def reset(self):
+        self._deferred_commits.clear()
         require(self._call("RESET", "STAGE_RESET") == "STAGE_RESET", "invalid reset reply")
 
     def close(self):
@@ -532,7 +588,7 @@ class StageWorker:
         if getattr(native, "verify", False) is True:
             self.identity["verify"] = True
         bp = getattr(native, "batch_prefill", 0)
-        if type(bp) is int and 32 <= bp <= 256:
+        if type(bp) is int and 32 <= bp <= 2048:
             self.identity["batch_prefill"] = bp
         mtp_max = getattr(native, "mtp_draft_max", 0)
         if type(mtp_max) is int and 1 <= mtp_max <= MAX_PREFILL and self.segments[-1][1] == layers:
@@ -1298,9 +1354,9 @@ def _generate(coordinator, prompt, count, stop, check_cancel, sampling, *,
         return
 
     # Dynamic speculative target: when neural MTP is active and user didn't cap draft_target,
-    # let MTP's own DraftCumAdapt gate the chain up to min(mtp_cap, 12); lookup defaults to 4.
+    # let MTP's own DraftCumAdapt gate the chain up to min(mtp_cap, 5); lookup defaults to 4.
     if draft_target is None:
-        mtp_cap_limit = min(mtp_cap, coordinator.prefill_limit - 1, 12) if mtp_cap >= 1 else 4
+        mtp_cap_limit = min(mtp_cap, coordinator.prefill_limit - 1, 5) if mtp_cap >= 1 else 4
         lookup_cap = min(4, coordinator.prefill_limit - 1, 15)
     else:
         mtp_cap_limit = min(max(1, int(draft_target)), coordinator.prefill_limit - 1, 15)
@@ -1328,6 +1384,12 @@ def _generate(coordinator, prompt, count, stop, check_cancel, sampling, *,
         mtp_dr = list(raw_mtp_dr) if isinstance(raw_mtp_dr, (list, tuple)) else []
         if mtp_dr and k_max >= 1:
             drafts = mtp_dr[:k_max]
+            if spec_lookup:
+                lk_cap = min(cur_target, k_max)
+                if len(drafts) < lk_cap:
+                    extra = _lookup_draft(history + drafts, lk_cap - len(drafts))
+                    if extra:
+                        drafts = drafts + extra
         elif spec_lookup:
             k = min(cur_target, rem_ctx - 1, rem_out - 1)
             drafts = _lookup_draft(history, k) if k >= 1 else []
@@ -1496,12 +1558,21 @@ class PipelineCoordinator:
                     )
             for ep, seg_idx, _, hi in self.steps:
                 if hi != self.layers:
-                    ep.commit_segment(seg_idx, keep)
+                    if getattr(ep, "commit_piggyback", False) and hasattr(ep, "defer_commit_segment"):
+                        ep.defer_commit_segment(seg_idx, keep)
+                    else:
+                        ep.commit_segment(seg_idx, keep)
         except BaseException:
             self.poisoned = True
             raise
         self.pos += keep
         return picks, keep
+
+    def flush_commits(self):
+        for ep in self._unique_endpoints:
+            flush = getattr(ep, "flush_deferred_commits", None)
+            if callable(flush):
+                flush()
 
     def commit(self, keep):
         require(not self.closed and not self.poisoned and self.verify_capable, "session closed, poisoned, or commit unsupported")
@@ -1575,6 +1646,11 @@ class PipelineCoordinator:
             yield from _generate(self, prompt, count, stop, check_cancel, sampling,
                                  spec_lookup=spec_lookup, draft_target=draft_target, draft_stats=draft_stats)
         finally:
+            if not self.poisoned and not self.closed:
+                try:
+                    self.flush_commits()
+                except BaseException:
+                    self.poisoned = True
             if self._t_win_n > 0:
                 n = self._t_win_n
                 fv = self._t_front_v * 1000.0 / n
@@ -1717,7 +1793,10 @@ class Coordinator:
             self.last_mtp_drafts = ([exact_int(t, 0, MAX_TOKEN) for t in raw_dr]
                                     if isinstance(raw_dr, list) else [])
             picks = [exact_int(t, 0, MAX_TOKEN) for t in reply["tokens"]]
-            self.native.commit_segment(0, keep)
+            if getattr(self.native, "commit_piggyback", False) and hasattr(self.native, "defer_commit_segment"):
+                self.native.defer_commit_segment(0, keep)
+            else:
+                self.native.commit_segment(0, keep)
             t3 = time.perf_counter()
             self._t_front_v += (t1 - t0)
             self._t_rear_rpc += (t2 - t1)
@@ -1728,6 +1807,11 @@ class Coordinator:
             raise
         self.pos += keep
         return picks, keep
+
+    def flush_commits(self):
+        flush = getattr(self.native, "flush_deferred_commits", None)
+        if callable(flush):
+            flush()
 
     def commit(self, keep):
         require(not self.closed and not self.poisoned and self.verify_capable, "session closed, poisoned, or commit unsupported")
@@ -1805,6 +1889,11 @@ class Coordinator:
             yield from _generate(self, prompt, count, stop, check_cancel, sampling,
                                  spec_lookup=spec_lookup, draft_target=draft_target, draft_stats=draft_stats)
         finally:
+            if not self.poisoned and not self.closed:
+                try:
+                    self.flush_commits()
+                except BaseException:
+                    self.poisoned = True
             if self._t_win_n > 0:
                 n = self._t_win_n
                 fv = self._t_front_v * 1000.0 / n

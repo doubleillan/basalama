@@ -15,9 +15,16 @@ namespace basalt::core {
 // by one persistent kernel per window, the CPU pool by the host loop (only its own entries).
 struct DecMoe {
     int64_t rings = 0;                       ///< rings per window (one per layer)
-    int32_t* res0 = nullptr;                 ///< CUDA0: [n_layers * n_expert] CUDA0 slot or -1 (host_res mirrored)
+    int32_t* res0 = nullptr;                 ///< CUDA0: [n_layers * n_expert] CUDA0 slot, kDmUvaRam, or -1
     int32_t* res1 = nullptr;                 ///< CUDA0: the same for the peer's slots
     std::vector<int32_t> shadow0, shadow1;   ///< what res0 / res1 hold
+    std::vector<int32_t> shadow_hres0;       ///< last seen host residency table
+    std::vector<int32_t> want_res0;          ///< synthesized CUDA0 residency (VRAM slot, kDmUvaRam, or -1)
+    std::vector<unsigned long long> want_ptab0;    ///< synthesized CUDA0 blob addresses (VRAM or UVA RAM)
+    std::vector<unsigned long long> shadow_ptab0;  ///< what ptab0 currently holds on CUDA0
+    uint64_t shadow_src_epoch = ~uint64_t{0};      ///< last seen ExpertSource::alias_epoch()
+    bool any_cpu = true;                     ///< whether any owned layer has experts served by the CPU pool
+    bool any_cpu_uploaded = false;           ///< whether ctr[4] has been initialized on CUDA0
     CpuWarm* warm = nullptr;                 ///< the CPU tier's warm-up (null: off)
     basalt::kernels::DmPlan* plan = nullptr;
     unsigned int* ctr = nullptr;

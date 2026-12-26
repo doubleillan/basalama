@@ -162,12 +162,10 @@ int Engine::init_verify() {
                       " (CUDA" + std::to_string(split_same ? 0 : stages[(size_t) st - 1]->dev) + ")";
         basalt::log::info("basalt serve", "layer split: layers %s, one hand-off per window", plan_s.c_str());
     }
-    const bool use_host_pcie = (network_stage_ != 0) && !all_experts_resident && !peer.valid() && xpeers.empty() &&
-                               o.pcie_frac > 0.0 && src.complement_ready() &&
-                               o.route.tail_skip == 0 && o.route.prior == 0.0f;
+    const bool allow_uva_ram = !o.diag_fixed_experts && o.pcie_frac > 0.0;
     ver.set_route_tail_skip(o.route.tail_skip);
     ver.set_route_prior(o.route.prior);
-    ver.set_prefer_host_pcie(use_host_pcie);
+    ver.set_uva_ram(allow_uva_ram);
     ver.set_main_priority(o.batch > 0);   // beside a prompt read the slots' windows must win the SMs
     if (peer.valid()) ver.set_peer(&peer);   // the window drives the peer tier itself
     for (const auto& xpe : xpeers)
@@ -184,7 +182,7 @@ int Engine::init_verify() {
         auto& extra = network_ver(seg);
         extra.set_route_tail_skip(o.route.tail_skip);
         extra.set_route_prior(o.route.prior);
-        extra.set_prefer_host_pcie(use_host_pcie);
+        extra.set_uva_ram(allow_uva_ram);
         extra.set_cpu_warm(drive.d.pool, drive.d.src);
         if (!extra.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o), err)) {
             basalt::log::error("basalt serve", "network segment %zu: %s", seg, err.c_str());

@@ -51,11 +51,12 @@ __device__ __forceinline__ void dm_group(const int32_t* s_ids, const int32_t* s_
                                          int32_t* s_first, int32_t* s_cnt, int32_t* s_gstart, int32_t* s_gidx,
                                          int32_t* s_pos, int32_t* start, int32_t* s_ng, int32_t* s_ne) {
     int first = tid, rank = 0, cnt = 0;
-    const bool mine = tid < n && s_kind[tid] == want;
+    const auto matches = [&](int32_t kd) { return want == 0 ? (unsigned) kd <= 1u : kd == want; };
+    const bool mine = tid < n && matches(s_kind[tid]);
     if (mine) {
         const int32_t e = s_ids[tid];
         for (int j = 0; j < n; ++j)
-            if (s_ids[j] == e && s_kind[j] == want) {
+            if (s_ids[j] == e && matches(s_kind[j])) {
                 if (j < first) first = j;
                 if (j < tid) ++rank;
                 ++cnt;
@@ -158,6 +159,7 @@ __device__ __forceinline__ void dm_group_keys(const int32_t* s_key, int n, int t
 // peer) and the further peers' rows: CUDA0, the peer, a further peer (3 + q) or the CPU pool (-1).
 __device__ __forceinline__ int dm_tier_rows(const DmRouteArgs& a, const int32_t* res0, const int32_t* res1, int32_t e) {
     if (res0[e] >= 0) return 0;
+    if (res0[e] == kDmUvaRam) return 1;
     if (res1 != nullptr && res1[e] >= 0) return 2;
     for (int q = 0; q < a.n_x; ++q)
         if (a.xres[q][e] >= 0) return 3 + q;
@@ -349,26 +351,46 @@ __device__ __forceinline__ void dm_landed_wait(const DmGlueArgs& a, unsigned nee
 // read writes before those counts, so it needs no pdl_wait; with `reset` it zeroes them for the layer's next window.
 __device__ void dm_glue_ring_pub(const DmRouteArgs& a, const void* xq, int tid, int32_t* s_res, bool reset) {
     __shared__ int32_t r_ids[kDmCap], r_kind[kDmCap], r_pf[kDmCap], r_cnt[3 + kDmMaxX];
+    __shared__ int s_has_cpu, s_has_peer;
     const int n = a.n_tok * a.k;
     int32_t* const res0 = s_res;
     int32_t* const res1 = a.res1 != nullptr ? s_res + a.n_expert : nullptr;
-    for (int i = tid; i < a.n_expert; i += blockDim.x) {
-        res0[i] = a.res0[i];
-        if (res1 != nullptr) res1[i] = a.res1[i];
+    if (tid == 0) {
+        s_has_cpu = 0;
+        s_has_peer = a.n_x > 0 ? 1 : 0;
     }
+    __syncthreads();
+    int local_cpu = 0, local_peer = 0;
+    for (int i = tid; i < a.n_expert; i += blockDim.x) {
+        const int32_t r0 = a.res0[i];
+        res0[i] = r0;
+        int32_t r1 = -1;
+        if (res1 != nullptr) {
+            r1 = a.res1[i];
+            res1[i] = r1;
+            local_peer |= (r1 >= 0);
+        }
+        if (r0 < 0 && r0 != kDmUvaRam && r1 < 0) local_cpu = 1;
+    }
+    if (local_cpu) s_has_cpu = 1;
+    if (local_peer) s_has_peer = 1;
     if (tid < 3 + kDmMaxX) r_cnt[tid] = 0;
     if (tid == 0)
         while (dm_ld_acquire(a.pub_ctr + 2) == 0u) __nanosleep(32);
     __syncthreads();
-    const int n4 = a.n_tok * (a.n_embd / 4);   // the FFN input rows the CPU pool reads, 16 bytes at a time
-    for (int i = tid; i < n4; i += blockDim.x) ((float4*) a.x_m)[i] = __ldcg((const float4*) a.x + i);
-    if (a.xh) dm_xh_rows(a.x, (uint4*) a.xh_m, a.n_tok, a.n_embd, tid, blockDim.x);   // the peers' f16 rows, with the router running
+    if (s_has_cpu) {
+        const int n4 = a.n_tok * (a.n_embd / 4);   // the FFN input rows the CPU pool reads, 16 bytes at a time
+        for (int i = tid; i < n4; i += blockDim.x) ((float4*) a.x_m)[i] = __ldcg((const float4*) a.x + i);
+    }
+    if (a.xh && s_has_peer) dm_xh_rows(a.x, (uint4*) a.xh_m, a.n_tok, a.n_embd, tid, blockDim.x);   // the peers' f16 rows, with the router running
     if (tid == 0)
         while (dm_ld_acquire(a.pub_ctr) < a.pub_target) __nanosleep(32);
     __syncthreads();
-    const int n16 = a.n_tok * (a.n_embd / 32) * 36 / 16;   // the q8_1 rows, 16 bytes at a time
-    if (!a.xh)
+    const bool pub_xq = !a.xh && (s_has_peer || (a.rows && (a.any_cpu == nullptr || __ldcg(a.any_cpu) != 0u)));
+    if (pub_xq) {
+        const int n16 = a.n_tok * (a.n_embd / 32) * 36 / 16;   // the q8_1 rows, 16 bytes at a time
         for (int i = tid; i < n16; i += blockDim.x) ((uint4*) a.xq_m)[i] = __ldcg((const uint4*) xq + i);
+    }
     if (tid == 0) {
         while (dm_ld_acquire(a.pub_ctr + 1) == 0u) __nanosleep(32);
         if (reset) {

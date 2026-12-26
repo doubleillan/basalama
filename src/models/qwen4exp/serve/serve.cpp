@@ -440,7 +440,7 @@ int Engine::network_stage_loop() {
         }
     }
     if (n_seg == 1) {
-        std::printf("STAGE_READY 1 %lld %lld %zu %lld caps=%d,%d,1,%d,%d,1\n",
+        std::printf("STAGE_READY 1 %lld %lld %zu %lld caps=%d,%d,1,%d,%d,1,1\n",
                     (long long) network_segments_[0].first, (long long) network_segments_[0].second,
                     network_hand_bytes_, (long long) o.max_context, (int) has_head_seg, max_prefill, max_batch_prefill,
                     net_mtp_ready ? mtp_max_drafts : 0);
@@ -450,7 +450,7 @@ int Engine::network_stage_loop() {
             if (i > 0) spec += ",";
             spec += std::to_string(network_segments_[i].first) + ":" + std::to_string(network_segments_[i].second);
         }
-        std::printf("STAGE_READY 2 %s %zu %lld caps=%d,%d,1,%d,%d,1\n",
+        std::printf("STAGE_READY 2 %s %zu %lld caps=%d,%d,1,%d,%d,1,1\n",
                     spec.c_str(), network_hand_bytes_, (long long) o.max_context, (int) has_head_seg, max_prefill,
                     max_batch_prefill, net_mtp_ready ? mtp_max_drafts : 0);
     }
@@ -549,17 +549,34 @@ int Engine::network_stage_loop() {
             apply_pending(false);
         }
     };
-    // Runs right after flushing stdout so D2H eviction + H2D promotion copies overlap the peer PC's stage (~50-80 ms).
+    // Runs right after flushing stdout so D2H eviction + H2D promotion copies overlap the peer PC's stage (~15-60 ms).
     auto maybe_adapt = [&] {
         if (o.adapt_every <= 0 || drive.d.usage.empty()) return;
         if (adapt_fast) {
             if (xq_stage == 2) (void) xq_advance(true);
-            if (++adapt_win % o.adapt_every == 0 && xq_stage == 0) {
+            ++adapt_win;
+            ba_win = adapt_win;
+            if (adapt_win % o.adapt_every == 0 && xq_stage == 0) {
                 if (xq_round() && xq_stage == 1) {
                     if (xq_advance(true) && xq_stage == 2) {
                         // Queue the H2D incoming copies immediately while the peer PC executes its stage.
                         ver.flush_post_launch();
                     }
+                }
+            } else if ((adapt_win + 1) % o.adapt_every == 0 && xq_stage == 0 && !xq_unsettled) {
+                const SwapRankInput input = rank_input();
+                const size_t base = (size_t) o.adapt_swaps;
+                const size_t cap = xq_saturated ? base * (size_t) kSatBoost : base;
+                ahead_across_ = xq_across;
+                ahead_base_ = base;
+                ahead_cap_ = cap;
+                ahead_satn_ = base * (size_t) kSatRatio;
+                ahead_in_.take(input);
+                ahead_sat_ = rank_swaps(input, ahead_across_, base, ahead_cap_, ahead_satn_, ahead_swaps_);
+                ahead_ready_ = true;
+                if (!ahead_swaps_.empty()) {
+                    init_vram_hints();
+                    stage_vram_hints(ahead_swaps_, (uint64_t) (adapt_win + 1));
                 }
             }
             return;
@@ -870,21 +887,23 @@ int Engine::network_stage_loop() {
             }
             std::printf("\n");
             std::fflush(stdout);
-            maybe_adapt();
+            if (emits_token) maybe_adapt();
             continue;
         }
+        const bool commit_verify = op == "COMMIT_VERIFY";
+        const bool commit_step = op == "COMMIT_STEP";
         const bool prefill = op == "PREFILL";
         const bool verify_commit = op == "VERIFY_COMMIT";
-        const bool verify = (op == "VERIFY") || verify_commit;
-        bool parsed = (op == "STEP" || op == "STEP_SEG" || prefill || verify);
+        const bool verify = (op == "VERIFY") || verify_commit || commit_verify;
+        bool parsed = (op == "STEP" || op == "STEP_SEG" || commit_step || prefill || verify);
+        int piggy_keep = 0;
         if (parsed && op != "STEP") parsed = bool(in >> seg_idx);
+        if (parsed && (commit_verify || commit_step)) parsed = bool(in >> piggy_keep);
         parsed = parsed && bool(in >> pos);
         if (parsed && (prefill || verify)) parsed = bool(in >> rows) && rows >= 1 && rows <= max_prefill;
         for (int t = 0; parsed && t < rows; ++t)
             parsed = bool(in >> tokens[t]) && tokens[t] >= 0 && tokens[t] < n_vocab;
-        if (!parsed || !(in >> data) || (in >> extra) || seg_idx < 0 || (size_t) seg_idx >= n_seg ||
-            pending_rows[(size_t) seg_idx] != 0 ||
-            pos != next_pos[(size_t) seg_idx] || pos > o.max_context - rows) {
+        if (!parsed || !(in >> data) || (in >> extra) || seg_idx < 0 || (size_t) seg_idx >= n_seg) {
             reject("stage expects a valid segment, the next position and in-range tokens");
             continue;
         }
@@ -892,6 +911,27 @@ int Engine::network_stage_loop() {
         const auto [seg_lo, seg_hi] = network_segments_[(size_t) seg_idx];
         const bool needs_in = seg_lo > 0;
         const bool emits_token = seg_hi == g.n_layers;
+        if (commit_verify || commit_step) {
+            if (emits_token || pending_rows[(size_t) seg_idx] <= 0 ||
+                piggy_keep < 1 || piggy_keep > pending_rows[(size_t) seg_idx]) {
+                reject("invalid piggybacked COMMIT segment or keep count");
+                continue;
+            }
+            std::string ce;
+            if (!network_ver((size_t) seg_idx).commit_external(piggy_keep, ce)) {
+                poisoned = true;
+                if (!ce.empty()) basalt::log::error("basalt stage", "%s", ce.c_str());
+                reject("stage commit failed; restart the process");
+                continue;
+            }
+            next_pos[(size_t) seg_idx] += piggy_keep;
+            pending_rows[(size_t) seg_idx] = 0;
+        }
+        if (pending_rows[(size_t) seg_idx] != 0 ||
+            pos != next_pos[(size_t) seg_idx] || pos > o.max_context - rows) {
+            reject("stage expects a valid segment, the next position and in-range tokens");
+            continue;
+        }
         if (verify_commit && !emits_token) {
             reject("VERIFY_COMMIT requires the final stage");
             continue;
@@ -1039,6 +1079,7 @@ int Engine::network_stage_loop() {
                 }
                 mtp_tail_pos = -1;
             }
+            if (!emits_token) run_adapt_after = true;
         } else {
             next_pos[(size_t) seg_idx] += rows;
             if (!prefill) run_adapt_after = true;

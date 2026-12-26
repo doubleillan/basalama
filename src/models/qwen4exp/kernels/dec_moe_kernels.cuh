@@ -63,7 +63,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
             a.plan->counts[3] = s_ncpu;
         }
         int ne = 0;
-        for (int j = 0; j < n; ++j) ne += s_kind[j] == 0;
+        for (int j = 0; j < n; ++j) ne += (unsigned) s_kind[j] <= 1u;
         if (tid == 0) {
             DmRing* r = a.ring_m;
             r->n_tok = a.n_tok;
@@ -79,13 +79,17 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         if (tid < n) {
             const int32_t kd = s_kind[tid];
             p->kind[tid] = kd;
-            if (kd == 0) {
+            if ((unsigned) kd <= 1u) {
                 p->dst[s_pos[tid]] = tid;
                 p->tok[s_pos[tid]] = tid / a.k;
                 if (s_first[tid]) {
-                    const int32_t slot = a.res0[s_ids[tid]];
-                    p->ptr[s_gidx[tid]] = (unsigned long long) (a.cache_base + (a.slot_off ? (size_t) a.slot_off[slot]
-                                                                                              : (size_t) slot * (size_t) a.blob));
+                    if (a.ptab != nullptr) {
+                        p->ptr[s_gidx[tid]] = a.ptab[s_ids[tid]];
+                    } else {
+                        const int32_t slot = a.res0[s_ids[tid]];
+                        p->ptr[s_gidx[tid]] = (unsigned long long) (a.cache_base + (a.slot_off ? (size_t) a.slot_off[slot]
+                                                                                                  : (size_t) slot * (size_t) a.blob));
+                    }
                 }
             }
             if (pub) {

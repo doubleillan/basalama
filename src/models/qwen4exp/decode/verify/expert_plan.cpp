@@ -58,38 +58,111 @@ bool Verifier::dm_sync(std::string& err) {
     int32_t* const pin_res1 = (int32_t*) (pin + (pin ? (size_t) LE * 12 : 0));
     unsigned long long* const pin_ptab1 = (unsigned long long*) (pin + (pin ? (size_t) LE * 16 : 0));
     auto slot_addr0 = [&](int32_t slot) {
-        return slot >= 0 ? (unsigned long long) (hits_.cache_base + (hits_.slot_off ? (size_t) hits_.slot_off[slot]
-                                                                                    : (size_t) slot * hits_.blob))
-                         : 0ull;
+        return slot >= 0 && (hits_.slot_off == nullptr || slot < hits_.n_slots)
+                   ? (unsigned long long) (hits_.cache_base + (hits_.slot_off ? (size_t) hits_.slot_off[slot]
+                                                                              : (size_t) slot * hits_.blob))
+                   : 0ull;
+    };
+    const bool use_uva = uva_ram_ && warm_src_ != nullptr;
+    const uint64_t src_epoch = use_uva ? warm_src_->alias_epoch() : 0;
+    bool peer_changed = d->pdev >= 0 && std::memcmp(peer_->residency().data(), d->shadow1.data(), LE * 4) != 0;
+    for (const DecMoe::XPeer& x : d->xp)
+        if (!peer_changed && std::memcmp(x.peer->residency().data(), x.shadow.data(), LE * 4) != 0) peer_changed = true;
+    const bool hres_changed = std::memcmp(hits_.h_res, d->shadow_hres0.data(), LE * 4) != 0;
+    if (hres_changed || src_epoch != d->shadow_src_epoch || (use_uva && peer_changed)) {
+        std::memcpy(d->shadow_hres0.data(), hits_.h_res, LE * 4);
+        d->shadow_src_epoch = src_epoch;
+        const int64_t NE = g_->n_expert;
+        const int64_t l_lo = std::max<int64_t>(0, lb_);
+        const int64_t l_hi = le_ < 0 ? g_->n_layers : std::min(le_, g_->n_layers);
+        const int32_t* p_res1 = d->pdev >= 0 ? peer_->residency().data() : nullptr;
+        bool any_cpu_now = false;
+        for (int64_t l = 0; l < g_->n_layers; ++l) {
+            const bool owned = l >= l_lo && l < l_hi;
+            for (int64_t e = 0; e < NE; ++e) {
+                const size_t idx = (size_t) (l * NE + e);
+                int32_t wr = -1;
+                unsigned long long wp = 0ull;
+                if (owned) {
+                    const int32_t slot = hits_.h_res[idx];
+                    if (slot >= 0 && (hits_.slot_off == nullptr || slot < hits_.n_slots)) {
+                        wr = slot;
+                        wp = slot_addr0(slot);
+                    } else {
+                        bool on_peer = p_res1 != nullptr && p_res1[idx] >= 0;
+                        for (const DecMoe::XPeer& x : d->xp)
+                            if (!on_peer && x.peer->residency()[idx] >= 0) on_peer = true;
+                        if (!on_peer && use_uva) {
+                            const uint8_t* alias = warm_src_->device_alias(l, e);
+                            if (alias != nullptr) {
+                                wr = basalt::kernels::kDmUvaRam;
+                                wp = (unsigned long long) alias;
+                            } else {
+                                any_cpu_now = true;
+                            }
+                        } else if (!on_peer) {
+                            any_cpu_now = true;
+                        }
+                    }
+                }
+                d->want_res0[idx] = wr;
+                d->want_ptab0[idx] = wp;
+                if (wp != d->shadow_ptab0[idx]) d->shadow0[idx] = kMirrorUnknown;
+            }
+        }
+        if (!d->any_cpu_uploaded || any_cpu_now != d->any_cpu) {
+            const OnDevice on(device_);
+            basalt::kernels::DmTablePut cp{};
+            cp.tab = reinterpret_cast<unsigned long long*>(d->ctr);
+            cp.n = 1;
+            cp.idx[0] = 2;   // ctr[4] (low 32 bits) and ctr[5] (0)
+            cp.val[0] = any_cpu_now ? 1ull : 0ull;
+            if (!basalt::kernels::dec_moe_table_put(cp, cs_)) {
+                err = "verify: device-planned MoE CPU-tier flag update";
+                return false;
+            }
+            d->any_cpu = any_cpu_now;
+            d->any_cpu_uploaded = true;
+        }
+    }
+    auto reset_shadow0 = [&]() {
+        mirror_unknown(d->shadow0);
+        std::fill(d->shadow_hres0.begin(), d->shadow_hres0.end(), kMirrorUnknown);
+        std::fill(d->shadow_ptab0.begin(), d->shadow_ptab0.end(), ~0ull);
     };
     std::vector<uint32_t>& ch = d->put_i;
     // A few changed entries (a swap round's): the table-put kernel writes them from its launch arguments on the
     // window's stream, in place of copies of the span between the first and the last.
-    const bool moved0 = std::memcmp(hits_.h_res, d->shadow0.data(), LE * 4) != 0;
+    const bool moved0 = std::memcmp(d->want_res0.data(), d->shadow0.data(), LE * 4) != 0;
     bool put0 = false;
     if (moved0) {
         basalt::kernels::DmTablePut rp, tp;
         rp.tab = reinterpret_cast<unsigned long long*>(d->res0);
         tp.tab = d->ptab0;
         const OnDevice on(device_);
-        const TablePuts r = publish_table_puts(hits_.h_res, d->shadow0, slot_addr0, rp, tp, ch,
+        const TablePuts r = publish_table_puts(d->want_res0.data(), d->shadow0,
+                                               [&](size_t idx, int32_t) { return d->want_ptab0[idx]; }, rp, tp, ch,
                                                [&](const basalt::kernels::DmTablePut& p) {
                                                    return basalt::kernels::dec_moe_table_put(p, cs_);
                                                });
         if (r == TablePuts::Failed) {
+            reset_shadow0();
             err = "verify: device-planned MoE residency update";
             return false;
         }
         put0 = r == TablePuts::Published;
-        if (put0) decode_events().tag(1u << 4);
+        if (put0) {
+            for (const uint32_t idx : ch) d->shadow_ptab0[idx] = d->want_ptab0[idx];
+            decode_events().tag(1u << 4);
+        }
     }
-    const bool up0 = moved0 && !put0 && span(hits_.h_res, d->shadow0, a, b);
+    const bool up0 = moved0 && !put0 && span(d->want_res0.data(), d->shadow0, a, b);
     if (up0) {
         decode_events().tag(1u << 4);
         const int32_t* src = d->shadow0.data() + a;
         if (pin) { std::memcpy(pin_res0 + a, src, (b - a) * 4); src = pin_res0 + a; }
         if (copy_small(d->res0 + a, src, (b - a) * 4, cs_) != cudaSuccess) {
-            mirror_unknown(d->shadow0);
+            reset_shadow0();
             err = "verify: device-planned MoE residency upload";
             return false;
         }
@@ -98,12 +171,13 @@ bool Verifier::dm_sync(std::string& err) {
         std::vector<unsigned long long> pv;
         unsigned long long* p = pin_ptab0 + a;
         if (!pin) { pv.resize(b - a); p = pv.data(); }
-        for (size_t i = a; i < b; ++i) p[i - a] = slot_addr0(d->shadow0[i]);
+        for (size_t i = a; i < b; ++i) p[i - a] = d->want_ptab0[i];
         if (copy_small(d->ptab0 + a, p, (b - a) * 8, cs_) != cudaSuccess) {
-            mirror_unknown(d->shadow0);
+            reset_shadow0();
             err = "verify: glue table upload";
             return false;
         }
+        std::memcpy(d->shadow_ptab0.data() + a, d->want_ptab0.data() + a, (b - a) * 8);
     }
     ch.clear();
     if (d->pdev >= 0) {

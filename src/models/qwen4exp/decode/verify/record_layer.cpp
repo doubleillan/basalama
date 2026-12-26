@@ -412,6 +412,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         ra.n_expert = (int) g.n_expert; ra.layer = (int) l;
         ra.res0 = v_.dm_->res0 + l * g.n_expert;
         ra.res1 = v_.dm_->pdev >= 0 ? v_.dm_->res1 + l * g.n_expert : nullptr;
+        ra.ptab = v_.dm_->ptab0 != nullptr ? v_.dm_->ptab0 + l * g.n_expert : nullptr;
+        ra.any_cpu = v_.dm_->ctr + 4;
         ra.cache_base = v_.hits_.cache_base; ra.slot_off = v_.dm_->slot_off; ra.blob = (long long) v_.hits_.blob;
         ra.plan = v_.dm_->plan; ra.xq = v_.nat_xq_;
         const int64_t r = l - v_.lb_;

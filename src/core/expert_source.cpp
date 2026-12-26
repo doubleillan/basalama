@@ -468,6 +468,7 @@ void FileExpertSource::close() {
     complement_pin_limit_ = 0;
     complement_lock_off_ = 0;
     complement_ready_ = false;
+    ++alias_epoch_;
     complement_locked_ = 0;
     complement_lent_slots_ = 0;
     ram_reads_.store(0);
@@ -1145,6 +1146,7 @@ bool FileExpertSource::plan_cache_complement(
                          (long long) spare_free_.size(), spare_sizes.size(), (double) (at - spare_at) / 1048576.0);
     }
     complement_ready_ = true;
+    ++alias_epoch_;
     return true;
 }
 
@@ -1199,6 +1201,7 @@ void FileExpertSource::pin_landed_complement() {
     complement_partial_ = partial_pin > 0;
     complement_locked_ = locked;
     complement_lock_off_ = lock_off;
+    ++alias_epoch_;
 }
 
 uint64_t FileExpertSource::pin_pending() const {
@@ -1223,6 +1226,7 @@ void FileExpertSource::release_complement() {
     complement_arena_ = nullptr;
     complement_host_ = nullptr;
     complement_ready_ = false;
+    ++alias_epoch_;
 }
 
 bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
@@ -1346,6 +1350,7 @@ void FileExpertSource::homes_commit() {
     for (const auto& [i, off] : homes_pending_)
         if (i < complement_offsets_.size()) complement_offsets_[i] = off;
     homes_pending_.clear();
+    ++alias_epoch_;
 }
 
 void FileExpertSource::homes_abort() {
@@ -1366,6 +1371,7 @@ bool FileExpertSource::home_release(int64_t layer, int64_t expert) {
     }
     spare_free_.emplace_back(off, cap);
     complement_offsets_[i] = kNoComplement;
+    ++alias_epoch_;
     return true;
 }
 
@@ -1527,6 +1533,7 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     for (size_t k = 0; k < pick.size(); ++k)
         complement_offsets_[(size_t) pick[k].first * (size_t) n_expert_ + (size_t) pick[k].second] = complement_bytes_ + at[k];
     count = (int64_t) pick.size();
+    ++alias_epoch_;
     return total;
 }
 
@@ -1616,6 +1623,7 @@ bool FileExpertSource::spare_land(int64_t layer, int64_t out, uint64_t off) {
         host_at(off, need) == nullptr) return false;
     complement_offsets_[i] = off;
     ++exchanges_;
+    ++alias_epoch_;
     return true;
 }
 
@@ -1631,6 +1639,7 @@ bool FileExpertSource::spare_release(int64_t layer, int64_t in) {
     }
     spare_free_.emplace_back(off, cap);
     complement_offsets_[i] = kNoComplement;
+    ++alias_epoch_;
     return true;
 }
 
@@ -1716,6 +1725,7 @@ int64_t FileExpertSource::commit_exchanges() {
     }
     staged_.clear();
     exchanges_ += n;
+    if (n > 0) ++alias_epoch_;
     return n;
 }
 
@@ -1807,7 +1817,7 @@ void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) 
 }
 
 bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
-    if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    if (unpinned_ || !complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (index >= complement_offsets_.size() || complement_offsets_[index] == kNoComplement) return false;
     const uint64_t bytes = blob_bytes_at(layer, expert);
@@ -1862,6 +1872,7 @@ bool FileExpertSource::unpin_complement(std::string& err) {
     repin_join();
     unregister_complement();
     unpinned_ = true;
+    ++alias_epoch_;
     pin_units_.clear();   // laid out again at the next WAKE (adaptive swaps may have moved blobs since)
     pin_state_.reset();
     return true;
@@ -1926,11 +1937,12 @@ bool FileExpertSource::repin_finish(std::string& err) {
             return false;
         }
     unpinned_ = false;
+    ++alias_epoch_;
     return true;
 }
 
 const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) const {
-    if (!pinned(layer, expert)) return nullptr;
+    if (unpinned_ || !pinned(layer, expert)) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t off = complement_offsets_[index];
     if (off < complement_bytes_ && complement_device_ == nullptr) return nullptr;
