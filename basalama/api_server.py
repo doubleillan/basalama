@@ -31,6 +31,7 @@ def make_api_server(
     port: int = 19543,
     *,
     controller=None,
+    client_key_file=None,
 ) -> ThreadingHTTPServer:
     class ApiHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -76,6 +77,7 @@ def make_api_server(
             return data
 
         def do_OPTIONS(self) -> None:
+            if not self._local_key_path_allowed("OPTIONS"): return
             self.send_response(204)
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -83,7 +85,34 @@ def make_api_server(
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def _local_key_path_allowed(self, method):
+            if client_key_file is None:
+                return True
+            path = self.path.partition("?")[0]
+            allowed = {"GET": {"/v1/models", "/health"}, "POST": {"/v1/chat/completions", "/v1/basalama/prepare-context"}}
+            if path not in allowed.get(method, ()):
+                self.close_connection = True
+                self._send_json({"error": {"message": "Not found", "type": "local_api_error"}}, 404)
+                return False
+            expected_host = f"127.0.0.1:{self.server.server_port}"
+            if self.headers.get_all("Host", []) != [expected_host] or self.headers.get("Origin"):
+                self.close_connection = True
+                self._send_json({"error": {"message": "Use the local API from your application server", "type": "local_api_error"}}, 403)
+                return False
+            auth = self.headers.get_all("Authorization", [])
+            try:
+                key = client_key_file.read_text(encoding="ascii").strip()
+                candidate = auth[0].encode("ascii") if len(auth) == 1 else b""
+                good = len(key) == 49 and key.startswith("local-") and __import__("hmac").compare_digest(candidate, ("Bearer " + key).encode("ascii"))
+            except (OSError, UnicodeError):
+                good = False
+            if not good:
+                self.close_connection = True
+                self._send_json({"error": {"message": "Basalama API key required", "type": "local_api_error"}}, 401)
+            return good
+
         def do_GET(self) -> None:
+            if not self._local_key_path_allowed("GET"): return
             path = urlsplit(self.path).path.rstrip("/") or "/"
             if path == "/health":
                 self._send_json(session.status())
@@ -119,12 +148,15 @@ def make_api_server(
             self._send_json({"error": {"message": f"Not found: {path}"}}, 404)
 
         def do_POST(self) -> None:
+            if not self._local_key_path_allowed("POST"): return
             path = urlsplit(self.path).path.rstrip("/") or "/"
             try:
                 body = self._read_json(path)
             except (ValueError, TypeError, OverflowError) as exc:
                 return self._send_error(exc)
 
+            if path == "/v1/basalama/prepare-context" and client_key_file is not None:
+                return self._compat_response(session.prepare_context, local_model_id(body.get("model")), body.get("context"))
             if path == "/v1/illama/count_tokens":
                 return self._compat_response(compat.count_input_tokens, session, body)
             if path in ("/v1/illama/prepare-image", "/v1/illama/preencode-images"):
@@ -282,6 +314,10 @@ def make_api_server(
                 "illama_capture_output", "illama_ram_cache", "presence_penalty", "frequency_penalty",
                 "dry_multiplier", "dry_base", "dry_allowed_length",
             ) if key in body}
+            if client_key_file is not None and "basalama_context" in body:
+                if not model_id or split or images or type(body["basalama_context"]) is not int:
+                    return self._send_error(ValueError("Basalama context requires a single text model and integer context"))
+                extensions["requested_context"] = body["basalama_context"]
             image_context = body.get("basalama_image_context")
             if images and not split:
                 try:
@@ -417,9 +453,12 @@ def make_api_server(
 
     server = ThreadingHTTPServer((host, port), ApiHandler)
     server.daemon_threads = True
-    cache = session.api_vision_cache = chat_vision.SequentialVisionCache()
+    cache = getattr(session, "api_vision_cache", None)
+    owns_cache = cache is None
+    if owns_cache:
+        cache = session.api_vision_cache = chat_vision.SequentialVisionCache()
     close = getattr(server, "server_close", None)
-    if close is not None:
+    if close is not None and owns_cache:
         def server_close():
             close()
             with session._gen_lock:

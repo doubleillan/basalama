@@ -1716,6 +1716,33 @@ class BasalamaEngineSession:
         finally:
             self._gen_lock.release()
 
+    def prepare_context(self, model_id, context):
+        """Reserve the requested capacity before accepting a generation."""
+        with self._gen_lock:
+            entry = self.catalog.get(model_id)
+            if not entry:
+                self.catalog.refresh()
+                entry = self.catalog.get(model_id)
+            if not entry:
+                raise ValueError("Unknown Basalama model")
+            model_id = entry["id"]
+            limit = entry.get("context_length")
+            if type(context) is not int or context < 1 or (limit and context > limit):
+                raise ValueError(f"{model_id} 요청 컨텍스트 {context}, 모델 한도 {limit} 토큰")
+            reused = bool(self.state and self.state.model_id == model_id and self.state.context == context
+                          and model_id not in self.pending_settings and self._proc and self._proc.poll() is None)
+            if not reused:
+                try:
+                    self.load(model_id, context=context)
+                except (MemoryError, OSError, RuntimeError) as exc:
+                    detail = str(exc).lower()
+                    if isinstance(exc, MemoryError) or any(x in detail for x in ("out of memory", "alloc", "vram", "메모리", "1455", "oom")):
+                        raise ValueError(f"{model_id} 컨텍스트 {context} 토큰에 필요한 VRAM/RAM을 확보하지 못했습니다. 컨텍스트를 줄이거나 메모리를 확보하십시오.") from exc
+                    raise
+            if not self.state or self.state.model_id != model_id or self.state.context != context:
+                raise RuntimeError(f"{model_id} 컨텍스트 {context} 적재 확인 실패")
+            return {"model": model_id, "context": self.state.context, "reused": reused, "pid": self._proc.pid}
+
     def stream_chat(
         self,
         messages: list[dict[str, Any]],
@@ -1744,6 +1771,7 @@ class BasalamaEngineSession:
         cancel_event: Optional[threading.Event] = None,
         live_id: Optional[str] = None,
         image_context: Optional[int] = None,
+        requested_context: Optional[int] = None,
         _capture_exact: bool = False,
         _exact_continue: Optional[str] = None,
         _literal_live_input: bool = False,
@@ -1784,7 +1812,9 @@ class BasalamaEngineSession:
             elif model_id:
                 if isinstance(self.catalog, ModelCatalog):
                     model_id = self.catalog.canonical_id(model_id)
-                if image_context and has_images(messages) and (self.catalog.get(model_id) or {}).get("arch") == MUSEGLIMMER_ARCH:
+                if requested_context is not None:
+                    self.prepare_context(model_id, requested_context)
+                elif image_context and has_images(messages) and (self.catalog.get(model_id) or {}).get("arch") == MUSEGLIMMER_ARCH:
                     self.load(model_id, context=image_context)
                 elif image_context and has_images(messages):
                     messages, embeddings, counts, start, pad = encode_request(
@@ -1879,6 +1909,8 @@ class BasalamaEngineSession:
                     opts.append("live_input=1")
 
                 room = self.state.context - len(prompt_ids) - (8 if capture_exact else 1)
+                if requested_context is not None and room < int(max_tokens or 1024):
+                    raise ValueError(f"{model_id} 입력 {len(prompt_ids)} + 출력 {max_tokens or 1024} + 예약 1 토큰이 컨텍스트 {self.state.context}을 초과합니다.")
                 if capture_exact and room < 1:
                     raise ValueError("Exact continuation has no room in the resident context.")
                 n_new = max(1, min(int(max_tokens or 1024), room))

@@ -1088,7 +1088,15 @@ def main(argv: list[str] | None = None) -> int:
         reload_native_worker(worker_config, strict=args.native_worker_config is not None)
     chat.UNIFIED_CONTROLLER = controller
 
-    api_server = make_api_server(controller.session, "127.0.0.1", args.api_port)
+    api_server = make_api_server(controller.session, "127.0.0.1", args.api_port, controller=controller)
+    engine_key_path = Path.home() / "AppData" / "Local" / "LocalLLMAPI" / "basalama.key"
+    authenticated_api = None
+    if engine_key_path.is_file():
+        try:
+            authenticated_api = make_api_server(controller.session, "127.0.0.1", 19544,
+                                                controller=controller, client_key_file=engine_key_path)
+        except OSError:
+            print("Basalama authenticated API port 19544 is unavailable.", flush=True)
     chat.LOCAL_API_BASE = f"http://127.0.0.1:{api_server.server_port}"
     chat.ensure_store()
 
@@ -1112,6 +1120,8 @@ def main(argv: list[str] | None = None) -> int:
         threading.Thread(target=api_server.serve_forever, daemon=True),
         threading.Thread(target=gui_server.serve_forever, daemon=True),
     ]
+    if authenticated_api is not None:
+        threads.append(threading.Thread(target=authenticated_api.serve_forever, daemon=True))
     if ts_gui_server is not None:
         threads.append(threading.Thread(target=ts_gui_server.serve_forever, daemon=True))
     if status_server is not None:
@@ -1126,6 +1136,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"basalama Phone:   {ts_gui_url}", flush=True)
     print(f"basalama Manager: {gui_url}manager/", flush=True)
     print(f"basalama API:     {api_url}", flush=True)
+    if authenticated_api is not None:
+        print("Basalama authenticated API: http://127.0.0.1:19544/v1", flush=True)
     print(f"Models dir:       {controller.config.models_dir}", flush=True)
     print(f"Modules dir:      {controller.config.modules_dir}", flush=True)
 
@@ -1146,7 +1158,7 @@ def main(argv: list[str] | None = None) -> int:
                     pass
             controller.native_worker = None
         controller.close()
-        for srv in (gui_server, ts_gui_server, api_server, status_server):
+        for srv in (gui_server, ts_gui_server, api_server, authenticated_api, status_server):
             if srv is None:
                 continue
             try:
