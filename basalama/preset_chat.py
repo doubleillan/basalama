@@ -30,6 +30,7 @@ class Layout:
     pc_segments: tuple[tuple[str, tuple[tuple[int, int], ...]], ...] = ()
     is_pipeline: bool = False
     remote_ranks: tuple[tuple[str, str], ...] = ()
+    remote_models: tuple[tuple[str, str], ...] = ()
     expert_prediction: bool = False
     tps_limit: float | None = None
     spec_lookup: bool = True
@@ -56,8 +57,10 @@ def layout(app, preset):
     if not isinstance(rows, list) or len(rows) < 2 or not all(isinstance(r, dict) for r in rows):
         raise PresetError("분산 채팅은 2개 이상의 레이어 구간이 필요합니다.")
     mid = preset["model_id"]
-    if any(row.get("model") != mid for row in rows):
-        raise PresetError("모든 구간의 모델 ID가 프리셋의 원본 모델과 일치해야 합니다.")
+    if any(not isinstance(row.get("model"), str) or not row["model"].strip() for row in rows):
+        raise PresetError("모든 구간의 모델 ID를 지정하세요.")
+    if any(row.get("pc") == "local" and row.get("model") != mid for row in rows):
+        raise PresetError("이 PC 구간의 모델 ID가 프리셋의 원본 모델과 일치해야 합니다.")
     if any(r.get("memory") != "gpu" or type(r.get("gpu")) is not int or r["gpu"] != 0
            or r.get("structure", "auto") != "auto" or r.get("expert_placement", True) is not True
            or any(r.get(k) for k in ("projector", "draft_model")) for r in rows):
@@ -133,8 +136,13 @@ def layout(app, preset):
             raise PresetError(str(exc)) from None
     pc_segments = tuple((pc, tuple(segs)) for pc, segs in grouped.items())
     remote_ranks_map: dict[str, str] = {}
+    remote_models_map: dict[str, str] = {}
     for r in rows:
         pc_id = r.get("pc")
+        row_model = r.get("model")
+        if pc_id and pc_id != "local" and isinstance(row_model, str) and row_model.strip():
+            if remote_models_map.setdefault(pc_id, row_model.strip()) != row_model.strip():
+                raise PresetError("같은 작업기에 속한 구간에는 같은 모델을 지정하십시오.")
         asset = r.get("expert_rank")
         if pc_id and pc_id != "local" and asset not in (None, "", "auto", "none"):
             if not isinstance(asset, str) or len(asset) > 256:
@@ -163,7 +171,9 @@ def layout(app, preset):
             pass
     return Layout(mid, arch, layers, cut, context, remote_pcs[0], think, flash, engram_id, rank_id, kv_cache,
                   steps=tuple(steps), pc_segments=pc_segments, is_pipeline=not classic_two,
-                  remote_ranks=tuple(remote_ranks_map.items()), expert_prediction=exp_pred, tps_limit=rate,
+                  remote_ranks=tuple(remote_ranks_map.items()),
+                  remote_models=tuple(remote_models_map.items()),
+                  expert_prediction=exp_pred, tps_limit=rate,
                   spec_lookup=spec_lookup, draft_target=draft_target, mtp_module=mtp_module)
 
 
@@ -237,6 +247,10 @@ def runtime(app, plan):
         except ValueError as exc:
             raise PresetError(str(exc)) from None
     remote_rank_map = dict(plan.remote_ranks)
+    remote_model_map = dict(plan.remote_models)
+    rear_model = remote_model_map.get(plan.peer)
+    if rear_model == plan.model:
+        rear_model = None
     if plan.is_pipeline:
         if not s.allow_prepare:
             raise PresetError("앞단이 연결 확인 전용입니다. 작업기 설정에서 앞단 모드를 ‘저장된 프리셋 사용’으로 지정해야 합니다.")
@@ -245,7 +259,7 @@ def runtime(app, plan):
         return ManagerNativeSplit(split.session, replace(
             s, model=plan.model, cut=plan.cut, context=plan.context, kv_cache=plan.kv_cache,
             expert_prediction=plan.expert_prediction, rear_rank=remote_rank_map.get(plan.peer),
-            rear_mtp=plan.mtp_module))
+            rear_mtp=plan.mtp_module, rear_model=rear_model))
     node = next((n for n in app.cluster.list_nodes() if n.get("id") == plan.peer), None)
     if not node:
         raise PresetError("저장된 후단 PC의 등록이 없습니다. Manager에서 PC 등록을 확인하세요.")
@@ -276,19 +290,19 @@ def runtime(app, plan):
         return ManagerNativeSplit(split.session, replace(
             s, host=chosen_host, model=plan.model, cut=plan.cut, context=plan.context, kv_cache=plan.kv_cache,
             expert_prediction=plan.expert_prediction, rear_rank=remote_rank_map.get(plan.peer),
-            rear_mtp=plan.mtp_module))
+            rear_mtp=plan.mtp_module, rear_model=rear_model))
     if host != s.host:
         raise PresetError("등록된 후단 PC와 추론 주소가 다르거나 상태 조회 포트를 지정했습니다.")
     if s.kv_cache != plan.kv_cache:
         raise PresetError(f"프리셋 KV 형식({plan.kv_cache.upper()})이 앞단 추론 설정({s.kv_cache.upper()})과 다릅니다.")
     if (s.model, s.cut, s.context) != (plan.model, plan.cut, plan.context):
         raise PresetError(f"추론 설정과 프리셋이 다릅니다. 원본 모델, 분할 {plan.cut}, 컨텍스트 {plan.context}를 확인하세요.")
-    if plan.peer in remote_rank_map or plan.mtp_module:
+    if plan.peer in remote_rank_map or plan.mtp_module or rear_model:
         if not s.allow_prepare:
-            raise PresetError("후단 전문가 순위나 MTP 모듈을 적용하려면 원격 모델 준비를 허용해야 합니다.")
+            raise PresetError("후단 모델·전문가 순위나 MTP 모듈을 적용하려면 원격 모델 준비를 허용해야 합니다.")
         from .manager_native_split import ManagerNativeSplit
         return ManagerNativeSplit(split.session, replace(
-            s, rear_rank=remote_rank_map.get(plan.peer), rear_mtp=plan.mtp_module))
+            s, rear_rank=remote_rank_map.get(plan.peer), rear_mtp=plan.mtp_module, rear_model=rear_model))
     return split
 
 

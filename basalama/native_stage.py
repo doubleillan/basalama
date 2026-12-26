@@ -1120,10 +1120,15 @@ class Peer:
 
 
 def _peer_shape(row, expected, width):
-    require(type(row) is dict and set(expected) | {"width"} <= row.keys()
-            and row.keys() <= set(expected) | {"width", "sampler", "prefill", "verify", "batch_prefill", "mtp_draft_max", "verify_commit"}
-            and all(type(row[k]) is type(v) and row[k] == v for k, v in expected.items()),
+    allow_any_model = expected.get("model") is None
+    strict_expected = {k: v for k, v in expected.items() if not (allow_any_model and k == "model")}
+    required_keys = set(expected) | {"width"}
+    require(type(row) is dict and required_keys <= row.keys()
+            and row.keys() <= required_keys | {"sampler", "prefill", "verify", "batch_prefill", "mtp_draft_max", "verify_commit"}
+            and all(type(row[k]) is type(v) and row[k] == v for k, v in strict_expected.items()),
             "model or topology mismatch")
+    if allow_any_model:
+        require(isinstance(row.get("model"), str) and bool(row["model"].strip()), "model or topology mismatch")
     peer_width = row["width"]
     require(type(peer_width) is int and 1 <= peer_width <= MAX_ROW and (width is None or peer_width == width),
             "model or topology mismatch")

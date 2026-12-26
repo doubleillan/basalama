@@ -303,3 +303,20 @@ def test_preset_sampling_reaches_the_final_stage_before_first_output():
         f.rear.configure_sampler.assert_called_once_with(1, expected)
         where = f.calls.index("sampler")
         assert f.calls[where - 1:where + 2] == ["step", "sampler", "step"]
+
+
+def test_split_preset_allows_different_rear_model_id_and_quant_or_finetune_hash():
+    with fake_app() as f:
+        # Simulate front using one model/quant ID and rear using another model/quant/finetune ID & hash.
+        preset = f.app.presets.list_presets()[0]
+        preset["layout_rows"][1]["model"] = "qwen4_35b_finetune_q4"
+        f.worker.identity["model"] = "different-quant-or-finetune-sha256"
+        plan = preset_chat.layout(f.app, preset)
+        assert dict(plan.remote_models)[plan.peer] == "qwen4_35b_finetune_q4"
+        split = preset_chat.runtime(f.app, plan)
+        assert split.settings.rear_model == "qwen4_35b_finetune_q4"
+        assert split._prepare_request()["model"] == "qwen4_35b_finetune_q4"
+        events = list(f.local.stream(f.payload, None))
+        assert events[-1]["done"] is True
+        assert "".join(e["message"]["content"] for e in events) == "MOCK 성공"
+

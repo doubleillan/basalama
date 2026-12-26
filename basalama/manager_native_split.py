@@ -80,6 +80,7 @@ class NativeSplitSettings:
     rear_rank: str | None = None
     rear_mtp: str | None = None
     mtp_path: Path | None = None
+    rear_model: str | None = None
 
     @classmethod
     def from_file(cls, path: Path) -> NativeSplitSettings:
@@ -268,7 +269,7 @@ class ManagerNativeSplit:
 
     def _prepare_request(self):
         s = self.settings
-        request = dict(op="prepare", model=s.model, cut=s.cut, context=s.context)
+        request = dict(op="prepare", model=s.rear_model or s.model, cut=s.cut, context=s.context)
         if s.kv_cache != "fp16":
             request["kv_cache"] = s.kv_cache
         if s.expert_prediction:
@@ -551,6 +552,7 @@ class ManagerNativeSplit:
                 raise StageError("saved layout mismatch")
             # 1. Kick off prepare on every unique remote PC concurrently so all PCs load in parallel.
             by_pc = plan.segments_by_pc()
+            remote_model_map = dict(getattr(plan, "remote_models", ()))
             remote_peers = {}
             ready_rows = {}
             pending_peers = {}
@@ -561,21 +563,22 @@ class ManagerNativeSplit:
                 peer = resources.enter_context(
                     _close_stage_resource(Peer((host, port), s.key, timeout=5), f"peer_close_{pc_id}")
                 )
-                status, row = self._kick_segment_peer(peer, s.model, segs, s.context, s.kv_cache, cancel=cancel)
-                remote_peers[pc_id] = (peer, segs)
+                peer_model = remote_model_map.get(pc_id) or s.model
+                status, row = self._kick_segment_peer(peer, peer_model, segs, s.context, s.kv_cache, cancel=cancel)
+                remote_peers[pc_id] = (peer, segs, peer_model)
                 if status == "ready":
                     ready_rows[pc_id] = row
                     if isinstance(getattr(peer, "sock", None), SocketType):
                         peer.close()
                 else:
-                    pending_peers[pc_id] = (peer, segs)
+                    pending_peers[pc_id] = (peer, segs, peer_model)
             pool = resources.enter_context(ThreadPoolExecutor(max_workers=max(1, len(pending_peers)))) if pending_peers else None
             pending_futures = {
                 pc_id: pool.submit(
-                    self._prepare_segment_peer, peer, s.model, segs, s.context, s.kv_cache,
+                    self._prepare_segment_peer, peer, peer_model, segs, s.context, s.kv_cache,
                     cancel=cancel, already_kicked=True,
                 )
-                for pc_id, (peer, segs) in pending_peers.items()
+                for pc_id, (peer, segs, peer_model) in pending_peers.items()
             }
             if cancel:
                 cancel()
@@ -654,7 +657,7 @@ class ManagerNativeSplit:
                     if can_cache_local:
                         remote_eps = tuple(
                             (peer.address[0], peer.address[1], peer.key)
-                            for peer, _ in remote_peers.values()
+                            for peer, _, _ in remote_peers.values()
                             if hasattr(peer, "address") and hasattr(peer, "key")
                         )
                         self.session.set_resident_split(
@@ -671,9 +674,9 @@ class ManagerNativeSplit:
                 peer = remote_peers[pc_id][0]
                 if isinstance(getattr(peer, "sock", None), SocketType):
                     peer.close()
-            for pc_id, (peer, segs) in remote_peers.items():
+            for pc_id, (peer, segs, peer_model) in remote_peers.items():
                 row = ready_rows[pc_id]
-                validate_peer_segments(row, model=model_id, layers=layers, segments=segs,
+                validate_peer_segments(row, model=None, layers=layers, segments=segs,
                                        context=s.context, width=width)
                 if width is None:
                     width = row["width"]
@@ -683,9 +686,9 @@ class ManagerNativeSplit:
             endpoints = {}
             if local_native is not None:
                 endpoints["local"] = local_native
-            for pc_id, (peer, segs) in remote_peers.items():
+            for pc_id, (peer, segs, peer_model) in remote_peers.items():
                 peer.timeout = 130
-                endpoints[pc_id] = PipelinePeer(peer, model_id, layers, segs, s.context, width=width)
+                endpoints[pc_id] = PipelinePeer(peer, None, layers, segs, s.context, width=width)
             ordered_steps = [(endpoints[pc_id], seg_idx, lo, hi) for pc_id, seg_idx, lo, hi in plan.steps]
             coordinator = PipelineCoordinator(ordered_steps, layers, s.context, width)
             load_ns = max(0, time.perf_counter_ns() - t_load_start)
@@ -787,6 +790,7 @@ class ManagerNativeSplit:
                 cancel()
             config, catalog, engine = local
             model, layers, model_id, spec = self._model(catalog)
+            peer_model_id = None if (spec is None and (plan is not None or (s.rear_model and s.rear_model != s.model))) else model_id
             if plan and (model["arch"], layers, s.model, s.cut, s.context) != (
                     plan.arch, plan.layers, plan.model, plan.cut, plan.context):
                 raise StageError("saved layout mismatch")
@@ -798,7 +802,7 @@ class ManagerNativeSplit:
                 rear_future = pool.submit(self._prepare_peer, peer, cancel=cancel, already_kicked=True)
             else:
                 try:
-                    ready = self._describe(peer, layers, model_id, row=row, spec=spec)
+                    ready = self._describe(peer, layers, peer_model_id, row=row, spec=spec)
                 except StageError as mismatch:
                     if not s.allow_prepare:
                         raise
@@ -810,7 +814,7 @@ class ManagerNativeSplit:
                             raise mismatch from None
                         raise
                     if status == "ready":
-                        ready = self._describe(peer, layers, model_id, row=ready_row, spec=spec)
+                        ready = self._describe(peer, layers, peer_model_id, row=ready_row, spec=spec)
                     else:
                         pool = resources.enter_context(ThreadPoolExecutor(max_workers=1))
                         rear_future = pool.submit(
@@ -906,7 +910,7 @@ class ManagerNativeSplit:
                     candidate = front_stack
             if rear_future is not None:
                 rear_row = rear_future.result()
-                ready = self._describe(peer, layers, model_id, row=rear_row, spec=spec)
+                ready = self._describe(peer, layers, peer_model_id, row=rear_row, spec=spec)
                 if isinstance(getattr(peer, "sock", None), SocketType):
                     peer.close()
             if candidate is not None:
@@ -921,7 +925,7 @@ class ManagerNativeSplit:
                 return
             peer.timeout = 130
             try:
-                coordinator = resources.enter_context(_split_session(native, peer, model_id, layers, s.cut))
+                coordinator = resources.enter_context(_split_session(native, peer, peer_model_id, layers, s.cut))
                 yield ready, coordinator, tok, tokens, stop, starts
             finally:
                 if can_cache_front and getattr(native, "broken", False):
