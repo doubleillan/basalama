@@ -2962,9 +2962,30 @@ function rowRank(field,owner,value,revision,onUpdate){
 function layoutValues(){return [...$('layout-rows').querySelectorAll('.layout-row')].sort((a,b)=>Number(a.dataset.index)-Number(b.dataset.index)).map(row=>({pc:row.querySelector('.layout-pc').value,model:row.querySelector('.layout-model').value,start:Number(row.querySelector('.layout-start').value),end:Number(row.querySelector('.layout-end').value)+1,memory:row.querySelector('.layout-memory').value,gpu:row.querySelector('.layout-memory').value==='gpu'?Number(row.querySelector('.layout-gpu').value):null,structure:row.querySelector('.layout-structure').value,...moduleValue(row,'draft_model'),...moduleValue(row,'projector'),...rankValue(row),expert_placement:row.querySelector('.layout-experts').checked,...(row.querySelector('.layout-engram').value==='__multiple__'?{engram:JSON.parse(row.querySelector('.layout-engram').dataset.paths)}:row.querySelector('.layout-engram').value==='__none__'?{engram:[]}:row.querySelector('.layout-engram').value?{engram:[row.querySelector('.layout-engram').value]}:{})}));}
 const COLORS=['#8fdcb6','#86baf4','#d6a8ed','#f2c97d','#f39e9e','#83d9e0'];
 function editSequence(rows){renderLayerLayout(rows);dirty();}
+function layoutBaseModel(rows){
+ const localRow=(rows||[]).find(r=>r.pc==='local'&&r.model);
+ const id=localRow?.model||(rows||[])[0]?.model||selectedModel;
+ const localModel=(profile?.models||[]).find(m=>m.id===id);
+ if(localModel)return localModel;
+ return null;
+}
 function layoutSummary(){
  if(!layerLayout)return;
  const rows=layoutValues(),pcs=new Set(rows.map(r=>r.pc)),issues=[];
+ const baseModel=layoutBaseModel(rows);
+ if(baseModel){
+  selectedModel=baseModel.id;
+  if(Number.isInteger(baseModel.layers)&&baseModel.layers>0)layerLayout.layers=baseModel.layers;
+ }
+ const totalLayers=Number.isInteger(layerLayout.layers)&&layerLayout.layers>0?layerLayout.layers:0;
+ const covered=rows.reduce((sum,r)=>sum+(Number.isInteger(r.start)&&Number.isInteger(r.end)&&r.end>r.start?r.end-r.start:0),0);
+ const val=$('layout-validation');
+ if(val){
+  const modelName=baseModel?(baseModel.name||baseModel.id):(rows[0]?.model||selectedModel||'모델 미선택');
+  val.textContent=totalLayers>0
+   ?`기준 모델: ${modelName} · 총 ${totalLayers}층 (레이어 0–${totalLayers-1}) · 현재 배치 ${covered}/${totalLayers}층`
+   :`기준 모델: ${modelName} · 총 레이어 수 미확인`;
+ }
  if(!rows.length||rows.length>256)issues.push('실행 구간을 1~256개 입력하십시오.');
  if(rows.some(r=>!r.model||!Number.isInteger(r.start)||!Number.isInteger(r.end)||r.start<0||r.end<=r.start||r.end>4096))issues.push('각 구간의 모델과 시작·끝 레이어를 확인하십시오.');
  if(rows.some(r=>!['ram','gpu'].includes(r.memory)||(r.memory==='gpu'&&(!Number.isInteger(r.gpu)||r.gpu<0||r.gpu>31))))issues.push('적재 메모리와 GPU 번호를 확인하십시오.');
@@ -2996,9 +3017,9 @@ function layoutSummary(){
  const local=localPresetRows(rows);
  const supported=freeLayout()||local;
  if(rows.some(r=>!layerLayout.pcs.some(p=>p.id===r.pc)))issues.push('등록된 PC를 선택하십시오.');
- if(!local&&rows.length&&layerLayout.layers>0){
-  if(rows.some((r,i)=>r.start!==(i?rows[i-1].end:0))||rows.at(-1).end!==layerLayout.layers){
-   issues.push('레이어는 0부터 끝까지 빈 곳이나 중복 없이 연결하십시오.');
+ if(!local&&rows.length&&totalLayers>0){
+  if(rows.some((r,i)=>r.start!==(i?rows[i-1].end:0))||rows.at(-1).end!==totalLayers){
+   issues.push(`레이어는 0부터 ${totalLayers-1}까지 (총 ${totalLayers}층) 빈 곳이나 중복 없이 연결하십시오.`);
   }
  }
  const help=$('layout-help');
@@ -3112,12 +3133,37 @@ function renderLayerLayout(rows){
   for(const input of [structure,experts,engram])input.addEventListener('change',()=>{describe();layoutSummary();dirty();});
   let models=[],ticket=0;
   function describe(){const m=(infos[index].model=models.find(x=>x.id===(own.value||layoutBaseId()))),base=infos.find(x=>x?.model)?.model,mismatch=m&&base&&['arch','embedding_length','layers'].some(k=>m[k]!=null&&base[k]!=null&&m[k]!==base[k]);infos[index].model=m;structure.options[0].textContent='자동 ('+(m?.structure==='moe'?'MoE':m?.structure==='dense'?'Dense':'미확인')+')';experts.disabled=!freeLayout()||(structure.value==='auto'?m?.structure:structure.value)==='dense';info.textContent=m?`${m.arch} · 구조 ${m.structure||'미확인'}${m.expert_count?' · 전문가 '+m.expert_count+'개/레이어':''} · ${m.layers==null?'레이어 수 미확인':`레이어 ${m.layers}개 (0–${m.layers-1})`}${m.file_layers?` · 이 파일: ${m.file_layers[0]}–${m.file_layers[1]-1}층`:''}${m.mtp_layers?` + MTP ${m.mtp_layers}개(마지막 구간에 자동 포함)`:''} · 폭 ${m.embedding_length??'미확인'}${mismatch?' · 구조가 다른 모델입니다. 저장은 허용하며 실행 시 텐서 호환 오류가 날 수 있습니다.':''}`:'이 구간의 원본 모델을 선택하십시오. 모델이 없으면 실행 시 오류가 납니다.';info.classList.toggle('model-warning',!!mismatch);box.classList.toggle('stratum-warning',!!mismatch);own.title=info.textContent;showFacts();}
-  async function fillModels(){const current=++ticket,keep=own.value;own.disabled=true;try{const result=await pcModels(pc.value);if(revision!==rowRevision||current!==ticket)return;models=result.models.filter(chatModel).filter(x=>!x.recipe_base);own.replaceChildren(def);for(const m of models){const o=el('option','',`${modelLabel(m,models)} · ${m.arch}`);o.value=m.id;own.append(o);}if(keep&&!models.some(m=>m.id===keep)){const o=el('option','',keep+' (해당 PC에서 미확인)');o.value=keep;own.append(o);}own.value=keep;for(const x of infos)x?.describe();layoutSummary();}catch(e){if(revision===rowRevision&&current===ticket){def.textContent='모델 목록을 불러올 수 없음';if(remote&&!keep)own.value='';info.textContent='모델 목록 확인 실패: '+e.message;own.title=info.textContent;info.classList.add('model-warning');box.classList.add('stratum-warning');showFacts();}}finally{if(revision===rowRevision&&current===ticket)own.disabled=false;}}
+  async function fillModels(){const current=++ticket,keep=own.value;own.disabled=true;try{const result=await pcModels(pc.value);if(revision!==rowRevision||current!==ticket)return;models=result.models.filter(chatModel).filter(x=>!x.recipe_base);own.replaceChildren(def);for(const m of models){const o=el('option','',`${modelLabel(m,models)} · ${m.arch}${m.layers!=null?` · ${m.layers}층`:''}`);o.value=m.id;own.append(o);}if(keep&&!models.some(m=>m.id===keep)){const o=el('option','',keep+' (해당 PC에서 미확인)');o.value=keep;own.append(o);}own.value=keep;for(const x of infos)x?.describe();layoutSummary();}catch(e){if(revision===rowRevision&&current===ticket){def.textContent='모델 목록을 불러올 수 없음';if(remote&&!keep)own.value='';info.textContent='모델 목록 확인 실패: '+e.message;own.title=info.textContent;info.classList.add('model-warning');box.classList.add('stratum-warning');showFacts();}}finally{if(revision===rowRevision&&current===ticket)own.disabled=false;}}
   if(!freeLayout()){
    for(const control of [pick,pc,memory,gpu,structure,experts,...grid.querySelectorAll('input')])control.disabled=true;
    handle.onmousedown=null;handle.title='';
   }
-  pc.onchange=()=>{const all=layoutValues();delete all[index].draft_model;delete all[index].projector;delete all[index].engram;delete all[index].expert_rank;all[index].model='';editSequence(all);};own.onchange=()=>{if(!freeLayout()){const model=profile?.models.find(m=>m.id===own.value);if(model){const all=layoutValues();all[index]={pc:'local',model:model.id,start:0,end:model.layers,memory:'gpu',gpu:0};selectedModel=model.id;layerLayout.layers=model.layers;editSequence(all);return;}}for(const x of infos)x?.describe();layoutSummary();dirty();};memory.onchange=()=>{gpu.disabled=memory.value!=='gpu';layoutSummary();dirty();};
+  pc.onchange=()=>{const all=layoutValues();delete all[index].draft_model;delete all[index].projector;delete all[index].engram;delete all[index].expert_rank;all[index].model='';editSequence(all);};own.onchange=()=>{
+   const chosenModel=models.find(m=>m.id===own.value)||(pc.value==='local'?profile?.models.find(m=>m.id===own.value):null);
+   if(!freeLayout()){if(chosenModel){const all=layoutValues();all[index]={pc:'local',model:chosenModel.id,start:0,end:chosenModel.layers,memory:'gpu',gpu:0};selectedModel=chosenModel.id;layerLayout.layers=chosenModel.layers;editSequence(all);return;}}
+   if(pc.value==='local'&&chosenModel&&Number.isInteger(chosenModel.layers)&&chosenModel.layers>0){
+    const prevLayers=layerLayout.layers,newLayers=chosenModel.layers;
+    selectedModel=chosenModel.id;layerLayout.layers=newLayers;
+    if(prevLayers&&prevLayers!==newLayers){
+     const all=layoutValues();
+     if(all.length===1){all[0].start=0;all[0].end=newLayers;editSequence(all);return;}
+     if(all.at(-1).end===prevLayers||all.some(r=>r.end>newLayers)){
+      let cur=0;
+      for(let i=0;i<all.length;i++){
+       const rem=all.length-1-i;
+       if(i===all.length-1){all[i].start=cur;all[i].end=newLayers;}
+       else{
+        const ratio=all[i].end/prevLayers;
+        const nextEnd=Math.max(cur+1,Math.min(newLayers-rem,Math.round(ratio*newLayers)));
+        all[i].start=cur;all[i].end=nextEnd;cur=nextEnd;
+       }
+      }
+      editSequence(all);return;
+     }
+    }
+   }
+   for(const x of infos)x?.describe();layoutSummary();dirty();
+  };memory.onchange=()=>{gpu.disabled=memory.value!=='gpu';layoutSummary();dirty();};
   for(const input of grid.querySelectorAll('input'))input.addEventListener('input',()=>{layoutSummary();dirty();});fillModels();
  });
  // a new layer goes to the bottom, starting where the last one ends
@@ -3149,7 +3195,7 @@ async function savePreset(update){
  if(!layerLayout||profileSaving||$('preset-save').disabled)return;
  const rows=layoutValues(),known=new Set(sourceModels().map(m=>m.id));
  const plan=!localPresetRows(rows)&&profile?.capabilities?.preset_pc_layouts===true;
- const source=plan?selectedModel:([...rows].reverse().find(r=>r.pc==='local'&&known.has(r.model))?.model||selectedModel);
+ const source=rows.find(r=>r.pc==='local'&&known.has(r.model))?.model||selectedModel;
  if(update&&(!editingPreset||$('preset-list').value!==editingPreset))throw Error('갱신할 프리셋을 먼저 불러오십시오.');
  profileSaving=true;layoutSummary();
  try{const result=await api('/api/presets/save',{id:'',name:$('preset-name').value,model:source,rows,...(plan?{plan_only:true}:{}),...(update?{preset_id:editingPreset}:{})});profile=result.profile;modelLists.clear();editingPreset=result.preset.id;selectedModel=result.preset.base_model;layerLayout.model=editingPreset;fillPresets(editingPreset);dirty(false);presetFeedback(`${result.preset.name} 프리셋을 저장했습니다.`);}
