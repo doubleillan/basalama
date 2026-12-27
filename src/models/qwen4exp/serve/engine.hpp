@@ -333,6 +333,7 @@ private:
     static constexpr float promote_load = 0.0f;
     std::vector<int32_t> prof_rank{};
     SwapRanker swap_ranker_;
+    std::vector<uint8_t> rank_protected_;
     std::vector<Swap> ranked_swaps_;
     // the next round's ranking, made while the lone slot's drafts run, with what it read and its arguments
     SwapRankSnapshot ahead_in_;

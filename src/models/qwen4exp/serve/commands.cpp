@@ -96,23 +96,35 @@ std::string Engine::placement_control(const std::string& command) {
         [layer](const auto& s) { return layer >= s.first && layer < s.second; })) return "layer belongs to another stage";
     ba_join();
     if (!kv_drain(reason)) return reason;
+    if (r.op == "SYNC") {
+        if (placement.policy_active && !placement_flush(reason)) return reason;
+        return {};
+    }
+    if (adapt_fast && !xq_drain()) return "an adaptive transfer failed";
+    apply_pending(true);
+    ahead_ready_ = false;
     if (!src.enable_homes()) return "expert backing store unavailable";
-    if (!placement.active) {
-        placement.open((int)g.n_layers, (int)g.n_expert);
+    if (!placement.active) placement.open((int)g.n_layers, (int)g.n_expert);
+    if (placement.policy_active && !placement_flush(reason)) return reason;
+    if (r.op == "POLICY") {
+        if (r.policy_auto) {
+            placement.reset_policy();
+            drive.d.route_priority = nullptr;
+            drive.d.route_observer = nullptr;
+            drive.d.route_user = nullptr;
+            batch_adapt = adapt_fast && !drive.d.usage.empty();
+            ahead_ready_ = false;
+            return {};
+        }
+        placement.configure(r);
         drive.d.route_priority = placement.priority.data();
         batch_adapt = false;
-        ahead_ready_ = false;
         drive.d.route_user = this;
         drive.d.route_observer = [](void* ctx, int l, const int32_t* ids, int rows, int k) {
             static_cast<Engine*>(ctx)->placement_routes(l, ids, rows, k);
         };
-    }
-    if (!placement_flush(reason)) return reason;
-    if (r.op == "POLICY") {
-        placement.configure(r);
         return {};
     }
-    if (r.op == "SYNC") return {};
     r.caps.token = placement.layers[layer].token;
     const auto result = placement_apply(layer, r.pattern, r.caps, false);
     if (result.empty()) {

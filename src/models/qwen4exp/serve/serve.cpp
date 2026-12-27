@@ -553,7 +553,7 @@ int Engine::network_stage_loop() {
     };
     // Runs right after flushing stdout so D2H eviction + H2D promotion copies overlap the peer PC's stage (~15-60 ms).
     auto maybe_adapt = [&] {
-        if (placement.active) {
+        if (placement.policy_active) {
             // Send the result first. Drain this window's transfers while the next
             // PC runs, before reading another command (including RESET or SET).
             std::string error;
@@ -1173,7 +1173,7 @@ int Engine::network_stage_loop() {
         if (activity_on && std::chrono::steady_clock::now() - last_activity >= std::chrono::milliseconds(500))
             report_activity();
         std::fflush(stdout);
-        if (run_adapt_after || (placement.active && !placement.pending.empty())) maybe_adapt();
+        if (run_adapt_after || (placement.policy_active && !placement.pending.empty())) maybe_adapt();
     }
     return 0;
 }

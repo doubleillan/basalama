@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, closing, contextmanager
+import secrets
 import time
 from .native_stage import Peer, StageError
-from .placement_control import current_policy, policy, save_policy
+from .placement_control import current_policy, has_saved_policy, policy, save_policy
 
 
 def _reply(value, pc):
@@ -37,9 +38,11 @@ def bind_split(session, native, plan, peers, *, force=False):
     if not saved and (native is not None and (control is None or not control.ready.is_set())):
         return
     values = current_policy()
+    explicit = has_saved_policy()
 
     def activation(pc):
-        return {"action": "activate", "route": route, "layers": saved.get(pc), "force": force, **values}
+        return {"action": "activate", "route": route, "layers": saved.get(pc), "force": force,
+                "explicit_policy": explicit, "request_id": secrets.token_hex(16), **values}
 
     endpoints = {}
     undo = []
@@ -50,29 +53,38 @@ def bind_split(session, native, plan, peers, *, force=False):
                     raise ValueError("분산 프리셋의 작업기 연결을 확인하십시오.")
                 continue
             peer.timeout = 120
-            result = peer.call({"op": "placement", "request": activation(pc)})
+            act_req = activation(pc)
+            try:
+                result = peer.call({"op": "placement", "request": act_req})
+            except (OSError, ValueError, RuntimeError, EOFError, StageError):
+                undo.append((pc, peer, {"action": "activation_rollback", "target_request_id": act_req["request_id"],
+                                        "request_id": secrets.token_hex(16)}))
+                raise
             if not saved and isinstance(result, dict) and result.get("error") == "invalid session":
                 # Legacy peers can still serve unmodified presets.
                 continue
-            pid = _reply(result, pc).get("pid")
+            reply = _reply(result, pc)
+            pid = reply.get("pid")
             if type(pid) is not int:
                 raise ValueError(f"{pc} · 작업기 PID를 확인할 수 없습니다.")
             endpoints[pc] = (*peer.address, peer.key, pid)
-            if result.get("previous"):
-                undo.append((pc, peer, {"action": "restore", "pid": pid, "layers": result["previous"]}))
+            # The worker checks its current revision under the same lock as the restore.
+            if reply.get("policy_changed") or reply.get("previous") or reply.get("binding_changed"):
+                undo.append((pc, peer, {"action": "activation_rollback", "pid": pid,
+                                        "target_request_id": act_req["request_id"], "request_id": secrets.token_hex(16)}))
         if native is not None:
             if control is None:
                 raise ValueError("현재 엔진에서 전문가 배치를 복원할 수 없습니다.")
             control.execute(native.process, dict(activation("local"), pid=native.process.pid), native.segments)
-    except (OSError, ValueError, RuntimeError, EOFError) as exc:
+    except (OSError, ValueError, RuntimeError, EOFError, StageError) as exc:
         failures = []
         for pc, peer, request in reversed(undo):
             try:
                 _reply(peer.call({"op": "placement", "request": request}), pc)
-            except (OSError, ValueError, RuntimeError, EOFError):
-                failures.append(pc)
+            except (OSError, ValueError, RuntimeError, EOFError, StageError) as rb_exc:
+                failures.append(f"{pc} ({rb_exc})")
         if failures:
-            raise ValueError(f"{exc} · 이전 배치 복원 실패 PC {', '.join(failures)}") from exc
+            raise ValueError(f"{exc} · 이전 배치·정책 복원 실패 PC: {', '.join(failures)}") from exc
         raise
     remote = tuple(ep[:3] for ep in endpoints.values())
     if native is None and endpoints and hasattr(session, "set_resident_split"):
@@ -124,7 +136,7 @@ def _targets(controller):
         elif native is not None and not native.broken and native.process.poll() is None:
             control = native.expert_activity.control
             if control.ready.is_set():
-                calls["local"] = (native.process.pid, lambda req: control.execute(native.process, req, native.segments))
+                calls["local"] = (native.process.pid, lambda req: native.execute_placement(req, native.segments))
         if entry and (native is None or "local" in calls):
             for pc, ep in entry.get("placement_peers", {}).items():
                 calls[pc] = (ep[3], lambda req, pc=pc, ep=ep: _remote(pc, ep, req))
@@ -150,22 +162,30 @@ def dispatch(controller, action, body):
             if pc not in calls or body["pid"] != calls[pc][0]:
                 raise ValueError("선택한 PC의 엔진이 바뀌었거나 연결되지 않았습니다. 새로고침 후 확인하십시오.")
             return calls[pc][1](dict(body, action=action))
-        old = current_policy()
-        values = policy({**old, **body})
-        applied = []
+        values = policy({**current_policy(), **body})
+        attempts = []
+        uncertain_id = None
         try:
-            for pid, call in calls.values():
-                call({"action": "policy", "pid": pid, **values})
-                applied.append((pid, call))
+            for pc, (pid, call) in calls.items():
+                req_id = secrets.token_hex(16)
+                attempts.append((pc, pid, call, req_id))
+                uncertain_id = req_id
+                call({"action": "policy", "pid": pid, "request_id": req_id, **values})
+                uncertain_id = None
             save_policy(values)
-        except (OSError, RuntimeError, ValueError):
-            for pid, call in reversed(applied):
+        except (OSError, RuntimeError, ValueError, EOFError) as exc:
+            rollback_errors = []
+            for pc, pid, call, target_id in reversed(attempts):
                 try:
-                    call({"action": "policy", "pid": pid, **old})
-                except (OSError, RuntimeError, ValueError):
-                    pass
+                    call({"action": "policy_rollback", "pid": pid, "target_request_id": target_id,
+                          "request_id": secrets.token_hex(16)})
+                except (OSError, RuntimeError, ValueError, EOFError) as rb_exc:
+                    note = "응답 유실·복구 미확정: " if target_id == uncertain_id else ""
+                    rollback_errors.append(f"{pc} ({note}{rb_exc})")
+            if rollback_errors:
+                raise ValueError(f"{exc} · 이전 정책 복원 실패: {', '.join(rollback_errors)}") from exc
             raise
-        return {"ok": True, "applied_live": bool(applied), **values}
+        return {"ok": True, "applied_live": bool(attempts), **values}
 
 
 def save_current(controller, name):

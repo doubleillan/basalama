@@ -1349,9 +1349,10 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             }
             lk.again[i] = s_.admit_uses > 0 ? core::policy::count_use(uses_[idx], s_.admit_uses)
                                             : core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
-            if (placement_.active) {
-                lk.again[i] = !lk.reading[i] && pinned(layer, e) && !placement_.layers[layer].limited() &&
-                              placement_.admit(idx, token_);
+            if (placement_.auto_blocked(layer, e, n_expert_)) {
+                lk.again[i] = false;
+            } else if (placement_.policy_active) {
+                lk.again[i] = !lk.reading[i] && pinned(layer, e) && placement_.admit(idx, token_);
             }
             ++(pinned(layer, e) && !lk.reading[i] ? ram_hits_ : file_hits_);
             last_miss_[idx] = token_ + 1;
@@ -1423,6 +1424,11 @@ std::string ExpertTier::placement_control(const ExpertPlacement::Request& r, int
     if (!await_reads(err)) return err;
     settle();
     if (cudaDeviceSynchronize() != cudaSuccess) return "expert stream synchronization failed";
+    if (r.op == "SYNC") return {};
+    if (r.op == "POLICY" && r.policy_auto) {
+        if (placement_.active) placement_.reset_policy();
+        return {};
+    }
     if (!placement_.active) {
         placement_.open(n_layers_, n_expert_);
         extra_spare_.resize(n_layers_);
@@ -1430,7 +1436,6 @@ std::string ExpertTier::placement_control(const ExpertPlacement::Request& r, int
         free_ram_.resize(n_layers_);
     }
     if (r.op == "POLICY") { placement_.configure(r); return {}; }
-    if (r.op == "SYNC") return {};
     if (layer < 0 || layer >= n_layers_ || (int)r.pattern.size() != n_expert_ || !s_.layers[layer].blob_bytes)
         return "layer has no routed experts";
 
@@ -2024,7 +2029,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     fetch_scratch_used_ = false;
     // with the RAM tier caching the file the bus stays with the reads and the promotions
     if (s_.diag_tier_frozen) return 0;
-    if (placement_.active) {
+    if (placement_.policy_active) {
         if (placement_.cpu_first) return 0;
         int copied = 0;
         for (int i = 0; i < lk.k; ++i) {
@@ -2053,6 +2058,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // Without scratch, only an expert that earned a permanent slot goes over the bus; with non-evicting fetch scratch,
     // every pinned RAM miss is eligible (hot ones claim a permanent slot, cold ones stage in scratch without thrashing LRU).
     const auto eligible = [&](int i) {
+        if (placement_.auto_blocked(layer, lk.experts[i], n_expert_))
+            return false;
         return !lk.dropped[i] && pinned(layer, lk.experts[i]) && (use_scratch || s_.admit_uses == 0 || lk.again[i]);
     };
     for (int i = 0; i < lk.k; ++i)
@@ -2193,7 +2200,8 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
     if (s_.diag_tier_frozen) return;
     for (int i = 0; i < lk.k; ++i) {
         if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i])) continue;   // pinned sources only
-        if (placement_.active) {
+        if (placement_.auto_blocked(layer, lk.experts[i], n_expert_)) continue;
+        if (placement_.policy_active) {
             if (placement_.cpu_first && lk.again[i])
                 claim(layer, lk.experts[i], lk.host[i], copy_stream_, true, false, true);
             continue;

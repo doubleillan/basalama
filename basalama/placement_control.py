@@ -1,6 +1,7 @@
 """Expert placement commands, serialized with the owning engine's decode loop."""
 from __future__ import annotations
 
+import copy
 import json
 import secrets
 import threading
@@ -20,6 +21,16 @@ def policy(values):
     if type(win) is not int or not 1 <= win <= 4096 or type(misses) is not int or not 1 <= misses <= 16 or type(first) is not bool:
         raise ValueError("토큰 창은 1~4096, Miss 횟수는 1~16이어야 합니다.")
     return {"win": win, "min_miss": misses, "cpu_first": first}
+
+
+def has_saved_policy() -> bool:
+    try:
+        if not POLICY.is_file():
+            return False
+        policy(json.loads(POLICY.read_text("utf8")))
+        return True
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def current_policy():
@@ -151,7 +162,37 @@ class Control:
         self.defaults = {}
         self.pins = {}
         self.policy = current_policy()
+        self.policy_explicit = has_saved_policy()
         self.bound = None
+        self._recent_replies = {}
+        self._state_seq = 0
+
+    @staticmethod
+    def _request_signature(request):
+        normalized = {k: v for k, v in request.items() if k != "request_id"}
+        return json.dumps(normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+    def has_cached_reply(self, req_id):
+        if not (isinstance(req_id, str) and req_id):
+            return False
+        entry = self._recent_replies.get(req_id)
+        return entry is not None and entry.get("reply") is not None
+
+    def _remember(self, req_id, sig, result, *, rollback_meta=None):
+        if isinstance(req_id, str) and req_id:
+            self._recent_replies[req_id] = {
+                "sig": sig,
+                "reply": copy.deepcopy(result),
+                "meta": copy.deepcopy(rollback_meta) if rollback_meta is not None else None,
+            }
+            while len(self._recent_replies) > 64:
+                self._recent_replies.pop(next(iter(self._recent_replies)))
+        return result
+
+    def _policy_state_desc(self):
+        if self.policy_explicit:
+            return "명시적 POLICY {win} {min_miss} {cpu_first:d}".format(**self.policy)
+        return "자동 모드(POLICY AUTO)"
 
     def reply(self, line):
         fields = line.split(" ", 2)
@@ -195,27 +236,158 @@ class Control:
         with self.lock:
             if not isinstance(request, dict) or type(request.get("pid")) is not int or request["pid"] != proc.pid:
                 raise ValueError("실행 중인 엔진 PID가 달라졌습니다.")
+            req_id = request.get("request_id")
+            sig = self._request_signature(request) if isinstance(req_id, str) and req_id else None
+            if isinstance(req_id, str) and req_id and req_id in self._recent_replies:
+                cached = self._recent_replies[req_id]
+                if cached["sig"] != sig:
+                    raise ValueError("요청 ID와 요청 내용이 일치하지 않습니다.")
+                if cached["reply"] is not None:
+                    return copy.deepcopy(cached["reply"])
             action = request.get("action")
+            if action in ("policy_rollback", "activation_rollback"):
+                target_id = request.get("target_request_id")
+                rec_entry = self._recent_replies.get(target_id) if isinstance(target_id, str) and target_id else None
+                if rec_entry is None or rec_entry.get("meta") is None:
+                    raise ValueError("복구 대상 요청 정보를 찾을 수 없습니다(만료되었거나 적용 여부 불확실).")
+                meta = rec_entry["meta"]
+                if meta.get("after_seq") != self._state_seq:
+                    raise ValueError("이후 새로운 배치·정책 변경이 적용되어 지연된 복구를 중단했습니다.")
+                restored_layers = False
+                restored_policy = False
+                if action == "activation_rollback" and meta.get("previous_layers"):
+                    self.execute(proc, {"action": "restore", "layers": meta["previous_layers"], "pid": proc.pid},
+                                 spans, binary=binary)
+                    restored_layers = True
+                if action == "activation_rollback" and "previous_bound" in meta:
+                    self.bound = copy.deepcopy(meta["previous_bound"])
+                if meta.get("policy_changed") and "previous_explicit" in meta:
+                    prev_explicit = bool(meta["previous_explicit"])
+                    prev_policy = policy(meta.get("previous_policy") or DEFAULT)
+                    if prev_explicit:
+                        self._send(proc, "POLICY {win} {min_miss} {cpu_first:d}".format(**prev_policy), binary)
+                        self.policy = prev_policy
+                        self.policy_explicit = True
+                    else:
+                        self._send(proc, "POLICY AUTO", binary)
+                        self.policy = DEFAULT.copy()
+                        self.policy_explicit = False
+                    restored_policy = True
+                if restored_layers or restored_policy or (action == "activation_rollback" and "previous_bound" in meta):
+                    self._state_seq += 1
+                return self._remember(req_id, sig, {
+                    "ok": True,
+                    "rolled_back": restored_layers or restored_policy,
+                    "restored_layers": restored_layers,
+                    "restored_policy": restored_policy,
+                    "policy_explicit": self.policy_explicit,
+                    **self.policy,
+                })
             if action == "activate":
                 # A cached stage must keep edits and LRU history across successive chat turns.
                 marker = (request.get("route"), request.get("layers"))
+                explicit = bool(request.get("explicit_policy", False))
                 values = policy(request)
-                if values != self.policy:
-                    self.execute(proc, {"action": "policy", "pid": proc.pid, **values}, spans, binary=binary)
-                result = {"ok": True, "pid": proc.pid}
+                prev_policy = dict(self.policy)
+                prev_explicit = self.policy_explicit
+                prev_bound = copy.deepcopy(self.bound)
+                policy_changed = False
+                if explicit:
+                    if not self.policy_explicit or values != self.policy:
+                        self.execute(proc, {"action": "policy", "pid": proc.pid, **values}, spans, binary=binary)
+                        policy_changed = True
+                elif self.policy_explicit:
+                    self.execute(proc, {"action": "policy_auto", "pid": proc.pid}, spans, binary=binary)
+                    policy_changed = True
+                result = {
+                    "ok": True, "pid": proc.pid,
+                    "policy_changed": policy_changed,
+                    "binding_changed": self.bound != marker,
+                    "previous_policy": prev_policy,
+                    "previous_explicit": prev_explicit,
+                }
+                prev_layers = None
                 if self.bound != marker or request.get("force") is True:
                     if marker[1] is not None:
-                        response = self.execute(proc, {"action": "restore", "layers": marker[1], "pid": proc.pid},
-                                                spans, binary=binary)
+                        try:
+                            response = self.execute(proc, {"action": "restore", "layers": marker[1], "pid": proc.pid},
+                                                    spans, binary=binary)
+                        except Exception as exc:
+                            if policy_changed:
+                                try:
+                                    if prev_explicit:
+                                        self._send(proc, "POLICY {win} {min_miss} {cpu_first:d}".format(**prev_policy), binary)
+                                        self.policy = prev_policy
+                                        self.policy_explicit = True
+                                    else:
+                                        self._send(proc, "POLICY AUTO", binary)
+                                        self.policy = DEFAULT.copy()
+                                        self.policy_explicit = False
+                                    self._state_seq += 1
+                                except Exception as rb_exc:
+                                    if isinstance(req_id, str) and req_id:
+                                        self._recent_replies[req_id] = {
+                                            "sig": sig,
+                                            "reply": None,
+                                            "meta": {
+                                                "policy_changed": True,
+                                                "previous_policy": copy.deepcopy(prev_policy),
+                                                "previous_explicit": prev_explicit,
+                                                "previous_bound": copy.deepcopy(prev_bound),
+                                                "previous_layers": None,
+                                                "after_seq": self._state_seq,
+                                            },
+                                        }
+                                    raise ValueError(
+                                        f"레이어 복원 실패: {exc} · 정책 롤백 실패: {rb_exc} · 현재 정책 상태: {self._policy_state_desc()}"
+                                    ) from exc
+                            raise
                         if response["completed"]:
-                            result["previous"] = response["previous"]
+                            prev_layers = response["previous"]
+                            result["previous"] = prev_layers
                     self.bound = marker
-                return result
+                    self._state_seq += 1
+                return self._remember(req_id, sig, result, rollback_meta={
+                    "policy_changed": policy_changed,
+                    "previous_policy": prev_policy,
+                    "previous_explicit": prev_explicit,
+                    "previous_bound": prev_bound,
+                    "previous_layers": prev_layers,
+                    "after_seq": self._state_seq,
+                })
             if action == "policy":
                 values = policy(request)
+                prev_policy = dict(self.policy)
+                prev_explicit = self.policy_explicit
                 self._send(proc, "POLICY {win} {min_miss} {cpu_first:d}".format(**values), binary)
                 self.policy = values
-                return {"ok": True, **values, "applied_live": True}
+                self.policy_explicit = True
+                self._state_seq += 1
+                return self._remember(req_id, sig, {
+                    "ok": True, **values, "policy_explicit": True, "applied_live": True,
+                    "previous_policy": prev_policy, "previous_explicit": prev_explicit,
+                }, rollback_meta={
+                    "policy_changed": True,
+                    "previous_policy": prev_policy,
+                    "previous_explicit": prev_explicit,
+                    "after_seq": self._state_seq,
+                })
+            if action == "policy_auto":
+                prev_policy = dict(self.policy)
+                prev_explicit = self.policy_explicit
+                self._send(proc, "POLICY AUTO", binary)
+                self.policy = DEFAULT.copy()
+                self.policy_explicit = False
+                self._state_seq += 1
+                return self._remember(req_id, sig, {
+                    "ok": True, **self.policy, "policy_explicit": False, "applied_live": True,
+                    "previous_policy": prev_policy, "previous_explicit": prev_explicit,
+                }, rollback_meta={
+                    "policy_changed": True,
+                    "previous_policy": prev_policy,
+                    "previous_explicit": prev_explicit,
+                    "after_seq": self._state_seq,
+                })
             if not (action == "limits" and "limits" not in request and "jobs" not in request):
                 self._send(proc, "SYNC", binary)
             rows = {row["layer"]: row for row in self.activity.view()["layers"]
@@ -228,7 +400,8 @@ class Control:
             for l, row in rows.items():
                 self.defaults.setdefault(l, counts(row["tier"]))
             if action == "snapshot":
-                return {"layers": {str(l): entry(l) for l in rows}, "policy": self.policy.copy()}
+                return {"layers": {str(l): entry(l) for l in rows}, "policy": self.policy.copy(),
+                        "policy_explicit": self.policy_explicit}
             changes = {}
             requested = {}
             if action == "restore":
@@ -279,6 +452,8 @@ class Control:
                             self._apply(proc, done, rows[done], original[done], binary)
                         completed.clear()
                     raise ValueError(f"{len(completed)}/{len(changes)}개 완료 · 레이어 {l}: {exc}") from exc
+                # A later job can fail after an earlier layer is already live.
+                self._state_seq += 1
                 completed.append(l)
             result = {"ok": True, "completed": completed}
             if action == "restore":
@@ -291,4 +466,4 @@ class Control:
                               supported=True, writable=True)
                 if action == "move":
                     result.update(target=request["target"], moved=list(dict.fromkeys(request["experts"])))
-            return result
+            return self._remember(req_id, sig, result)

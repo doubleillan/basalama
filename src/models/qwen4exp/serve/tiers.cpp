@@ -181,7 +181,23 @@ void Engine::apply_pending(bool wait, bool exchanges) {
 
 SwapRankInput Engine::rank_input() {
     const std::span<const int32_t> peers = peer.valid() ? std::span<const int32_t>(peer.residency()) : std::span<const int32_t>{};
-    return {g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers, loan_return_.state.protected_experts};
+    std::span<const uint8_t> prot = loan_return_.state.protected_experts;
+    if (placement.active && !placement.policy_active) {
+        const size_t total = (size_t) g.n_layers * (size_t) g.n_expert;
+        rank_protected_.assign(total, 0);
+        if (prot.size() == total) std::copy(prot.begin(), prot.end(), rank_protected_.begin());
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const size_t base = (size_t) l * (size_t) g.n_expert;
+            if (placement.layers[(size_t) l].limited()) {
+                std::fill(rank_protected_.begin() + base, rank_protected_.begin() + base + g.n_expert, (uint8_t) 1);
+            } else {
+                for (int64_t e = 0; e < g.n_expert; ++e)
+                    if (placement.pinned[base + (size_t) e]) rank_protected_[base + (size_t) e] = 1;
+            }
+        }
+        prot = rank_protected_;
+    }
+    return {g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers, prot};
 }
 
 bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,

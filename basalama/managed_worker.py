@@ -2,7 +2,7 @@
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
-from threading import Event, RLock, Thread
+from threading import Condition, Event, RLock, Thread
 import os
 import time
 
@@ -73,20 +73,42 @@ class ManagedLink(WorkerLink):
     def __init__(self, prepare_request, unload_request=None):
         super().__init__()
         self.lock = RLock()
+        self._cond = Condition(self.lock)
+        self._inflight = 0
+        self._replacing = False
         self.prepare_request = prepare_request
         self.unload_request = unload_request
 
     def replace(self, adapter):
-        with self.lock:
-            self.adapter = adapter
+        with self._cond:
+            self._replacing = True
+            old = self.adapter
+            if old is not None and hasattr(old, "abort_waiting_placements"):
+                old.abort_waiting_placements()
+            while self._inflight > 0:
+                self._cond.wait(timeout=0.05)
+            try:
+                self.adapter = adapter
+            finally:
+                self._replacing = False
+                self._cond.notify_all()
 
     def handle(self, request):
         if request.get("op") == "prepare":
             return self.prepare_request(request)
         if request.get("op") == "unload" and self.unload_request is not None:
             return self.unload_request(request)
-        with self.lock:
+        with self._cond:
+            while self._replacing:
+                self._cond.wait(timeout=0.05)
+            self._inflight += 1
+        try:
             return super().handle(request)
+        finally:
+            with self._cond:
+                self._inflight -= 1
+                if self._inflight == 0:
+                    self._cond.notify_all()
 
 
 class ManagedWorker:

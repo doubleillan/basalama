@@ -178,6 +178,9 @@ class NativeStage:
                 self.commit_piggyback = False
                 self.last_mtp_drafts = []
                 self._deferred_commits = {}
+                self._unconfirmed_verify = set()
+                self._placement_waiters = 0
+                self._commit_cond = threading.Condition(self.expert_activity.control.lock)
                 if caps:
                     try:
                         cap_parts = [int(x) for x in caps[5:].split(",")]
@@ -223,7 +226,7 @@ class NativeStage:
                 else:
                     raise StageError("native protocol mismatch")
             control = self.expert_activity.control
-            if control.ready.is_set():
+            if control.ready.is_set() and control.policy_explicit:
                 control.execute(self.process, {"action": "policy", "pid": self.process.pid, **control.policy})
         except BaseException:
             self.close()
@@ -287,7 +290,9 @@ class NativeStage:
     def _call(self, command, reply):
         # Keep each stage transaction together. Placement can enter between steps;
         # its output goes directly to Control, never to the inference reply queue.
-        with self.expert_activity.control.lock:
+        with self._commit_cond:
+            while self._placement_waiters > 0 and not self._unconfirmed_verify and not self.broken:
+                self._commit_cond.wait(timeout=0.05)
             return self._exchange_stage(command, reply)
 
     def _exchange_stage(self, command, reply):
@@ -322,39 +327,71 @@ class NativeStage:
         exact_int(keep, 1, MAX_PREFILL)
         if not self.commit_piggyback:
             return self.commit_segment(seg_idx, keep)
-        if seg_idx in self._deferred_commits:
-            prev_keep = self._deferred_commits.pop(seg_idx)
-            self._send_commit_segment(seg_idx, prev_keep)
-        self._deferred_commits[seg_idx] = keep
+        with self._commit_cond:
+            self._unconfirmed_verify.discard(seg_idx)
+            if seg_idx in self._deferred_commits:
+                prev_keep = self._deferred_commits.pop(seg_idx)
+                self._send_commit_segment_locked(seg_idx, prev_keep)
+            self._deferred_commits[seg_idx] = keep
+            if self._placement_waiters > 0 and not self._unconfirmed_verify:
+                self._commit_cond.notify_all()
         return None
 
-    def _send_commit_segment(self, seg_idx, keep):
-        fields = self._call(f"COMMIT {seg_idx} {keep}", "STAGE_COMMIT").split()
+    def _send_commit_segment_locked(self, seg_idx, keep):
+        fields = self._exchange_stage(f"COMMIT {seg_idx} {keep}", "STAGE_COMMIT").split()
         require(len(fields) >= 2, "invalid native commit reply")
         self.last_mtp_drafts = self._parse_draft_tail(fields, 2)
         return exact_int(int(fields[1]), 0, self.shape["context"])
 
-    def flush_deferred_commits(self, seg_idx=None):
+    def _flush_deferred_commits_locked(self, seg_idx=None):
         if not self._deferred_commits:
             return
         if seg_idx is not None:
             keep = self._deferred_commits.pop(seg_idx, None)
             if keep is not None:
-                self._send_commit_segment(seg_idx, keep)
+                self._send_commit_segment_locked(seg_idx, keep)
             return
         for s_idx in list(self._deferred_commits.keys()):
             keep = self._deferred_commits.pop(s_idx)
-            self._send_commit_segment(s_idx, keep)
+            self._send_commit_segment_locked(s_idx, keep)
+
+    def flush_deferred_commits(self, seg_idx=None):
+        with self._commit_cond:
+            self._flush_deferred_commits_locked(seg_idx)
+
+    def execute_placement(self, request, spans=(), *, wait_unconfirmed=True):
+        deadline = time.monotonic() + 15.0
+        with self._commit_cond:
+            self._placement_waiters += 1
+            try:
+                while self._unconfirmed_verify and not self.broken and self.process.poll() is None:
+                    if not wait_unconfirmed:
+                        raise ValueError("stage busy")
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise ValueError("stage busy")
+                    self._commit_cond.wait(timeout=min(0.05, rem))
+                if self.broken or self.process.poll() is not None:
+                    raise ValueError("실행 중인 엔진의 배치 제어를 확인하십시오.")
+                if self._deferred_commits:
+                    self._flush_deferred_commits_locked()
+                return self.expert_activity.control.execute(self.process, request, spans)
+            finally:
+                self._placement_waiters -= 1
+                self._commit_cond.notify_all()
 
     def step(self, pos, token, hidden="-"):
         kind = "STAGE_HAND" if self.stage == 1 else "STAGE_TOKEN"
-        piggy = self._deferred_commits.pop(0, None) if (self.stage == 1 and self.commit_piggyback) else None
-        if self._deferred_commits:
-            self.flush_deferred_commits()
-        cmd = (f"COMMIT_STEP 0 {piggy} {pos} {token} {hidden}" if piggy is not None
-               else f"STEP {pos} {token} {hidden}")
         try:
-            fields = self._call(cmd, kind).split()
+            with self._commit_cond:
+                while self._placement_waiters > 0 and not self._unconfirmed_verify and not self.broken:
+                    self._commit_cond.wait(timeout=0.05)
+                piggy = self._deferred_commits.pop(0, None) if (self.stage == 1 and self.commit_piggyback) else None
+                if self._deferred_commits:
+                    self._flush_deferred_commits_locked()
+                cmd = (f"COMMIT_STEP 0 {piggy} {pos} {token} {hidden}" if piggy is not None
+                       else f"STEP {pos} {token} {hidden}")
+                fields = self._exchange_stage(cmd, kind).split()
             if self.stage == 1:
                 require(len(fields) == 3 and int(fields[1]) == pos, "native position mismatch")
                 self.last_mtp_drafts = []
@@ -369,17 +406,20 @@ class NativeStage:
     def step_segment(self, seg_idx, pos, token, hidden="-", *, emits_token=False):
         require(0 <= seg_idx < len(self.segments), "invalid native segment")
         kind = "STAGE_TOKEN" if emits_token else "STAGE_HAND"
-        piggy = (self._deferred_commits.pop(seg_idx, None)
-                 if (not emits_token and self.commit_piggyback) else None)
-        if piggy is None and seg_idx in self._deferred_commits:
-            self.flush_deferred_commits(seg_idx)
-        if piggy is not None:
-            cmd = f"COMMIT_STEP {seg_idx} {piggy} {pos} {token} {hidden}"
-        else:
-            cmd = (f"STEP {pos} {token} {hidden}" if len(self.segments) == 1 and seg_idx == 0
-                   else f"STEP_SEG {seg_idx} {pos} {token} {hidden}")
         try:
-            fields = self._call(cmd, kind).split()
+            with self._commit_cond:
+                while self._placement_waiters > 0 and not self._unconfirmed_verify and not self.broken:
+                    self._commit_cond.wait(timeout=0.05)
+                piggy = (self._deferred_commits.pop(seg_idx, None)
+                         if (not emits_token and self.commit_piggyback) else None)
+                if piggy is None and seg_idx in self._deferred_commits:
+                    self._flush_deferred_commits_locked(seg_idx)
+                if piggy is not None:
+                    cmd = f"COMMIT_STEP {seg_idx} {piggy} {pos} {token} {hidden}"
+                else:
+                    cmd = (f"STEP {pos} {token} {hidden}" if len(self.segments) == 1 and seg_idx == 0
+                           else f"STEP_SEG {seg_idx} {pos} {token} {hidden}")
+                fields = self._exchange_stage(cmd, kind).split()
             if not emits_token:
                 require(len(fields) == 3 and int(fields[1]) == pos, "native position mismatch")
                 self.last_mtp_drafts = []
@@ -434,16 +474,21 @@ class NativeStage:
         require(0 <= seg_idx < len(self.segments), "invalid native segment")
         require(self.verify, "native stage does not support speculative verify")
         _prefill_rows(pos, tokens, self.shape["context"], _prefill_limit(self.shape["width"], self.prefill))
-        piggy = (self._deferred_commits.pop(seg_idx, None)
-                 if (not emits_token and self.commit_piggyback) else None)
-        if piggy is None and seg_idx in self._deferred_commits:
-            self.flush_deferred_commits(seg_idx)
         encoded = " ".join(map(str, tokens))
         expected_tag = "STAGE_VERIFY_TOKENS" if emits_token else "STAGE_VERIFY"
-        cmd = (f"COMMIT_VERIFY {seg_idx} {piggy} {pos} {len(tokens)} {encoded} {hidden}"
-               if piggy is not None
-               else f"VERIFY {seg_idx} {pos} {len(tokens)} {encoded} {hidden}")
-        fields = self._call(cmd, expected_tag).split()
+        with self._commit_cond:
+            while self._placement_waiters > 0 and not self._unconfirmed_verify and not self.broken:
+                self._commit_cond.wait(timeout=0.05)
+            piggy = (self._deferred_commits.pop(seg_idx, None)
+                     if (not emits_token and self.commit_piggyback) else None)
+            if piggy is None and seg_idx in self._deferred_commits:
+                self._flush_deferred_commits_locked(seg_idx)
+            cmd = (f"COMMIT_VERIFY {seg_idx} {piggy} {pos} {len(tokens)} {encoded} {hidden}"
+                   if piggy is not None
+                   else f"VERIFY {seg_idx} {pos} {len(tokens)} {encoded} {hidden}")
+            fields = self._exchange_stage(cmd, expected_tag).split()
+            if not emits_token:
+                self._unconfirmed_verify.add(seg_idx)
         if emits_token:
             require(len(fields) == 3 + len(tokens) and fields[1:3] == [str(pos), str(len(tokens))],
                     "native verify token reply mismatch")
@@ -471,12 +516,21 @@ class NativeStage:
         require(0 <= seg_idx < len(self.segments), "invalid native segment")
         require(self.verify, "native stage does not support speculative commit")
         exact_int(keep, 1, MAX_PREFILL)
-        self.flush_deferred_commits(seg_idx)
-        return self._send_commit_segment(seg_idx, keep)
+        with self._commit_cond:
+            self._unconfirmed_verify.discard(seg_idx)
+            self._flush_deferred_commits_locked(seg_idx)
+            result = self._send_commit_segment_locked(seg_idx, keep)
+            if self._placement_waiters > 0 and not self._unconfirmed_verify:
+                self._commit_cond.notify_all()
+            return result
 
     def reset(self):
-        self._deferred_commits.clear()
-        require(self._call("RESET", "STAGE_RESET") == "STAGE_RESET", "invalid reset reply")
+        with self._commit_cond:
+            self._deferred_commits.clear()
+            self._unconfirmed_verify.clear()
+            reply = self._exchange_stage("RESET", "STAGE_RESET")
+            self._commit_cond.notify_all()
+        require(reply == "STAGE_RESET", "invalid reset reply")
 
     def close(self):
         with phase("native_exit"):
@@ -617,6 +671,12 @@ class StageWorker:
         self.lease_seconds = lease_seconds
         self.clock = clock
         self.lock = threading.Lock()
+        self._placement_cond = threading.Condition(self.lock)
+        self._placement_waiters = 0
+        self._generation = 0
+        self._closing = False
+        self._placement_claims = {}
+        self._placement_cancelled = {}
         self.owner = None
         self.lease_until = None
         self.retired = deque(maxlen=RETIRED_SESSIONS)
@@ -636,22 +696,43 @@ class StageWorker:
     def _renew(self):
         self.lease_until = self.clock() + self.lease_seconds
 
+    def abort_waiting_placements(self):
+        with self._placement_cond:
+            self._closing = True
+            self._placement_cond.notify_all()
+
     def _clear_owner(self):
         self.retired.append(self.owner)
         self.owner = None
         self.lease_until = None
+        self._generation += 1
 
     def _reset_native(self):
         try:
             self.native.reset()
         except (StageError, ValueError, OSError):
             self.poisoned = self.recovery_failed = True
+            self._generation += 1
+            self._placement_cond.notify_all()
             return False
         self.pos = 0
         self.seg_pos = [0] * len(self.segments)
         self.pending_verify = [0] * len(self.segments)
         self.poisoned = False
+        self._generation += 1
+        self._placement_cond.notify_all()
         return True
+
+    @staticmethod
+    def _remember_bounded(store, key, value, limit=128):
+        store[key] = value
+        while len(store) > limit:
+            store.pop(next(iter(store)))
+
+    @staticmethod
+    def _placement_sig(request):
+        normalized = {k: v for k, v in request.items() if k != "request_id"}
+        return json.dumps(normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
     def handle(self, req):
         op = req.get("op")
@@ -662,19 +743,77 @@ class StageWorker:
             return {"error": "remote preparation is disabled"}
         if op == "placement":
             require(req.keys() == {"op", "request"} and type(req["request"]) is dict, "invalid placement")
-            with self.lock:
-                require(self.model_ready(), "stage unavailable")
+            deadline = time.monotonic() + 15.0
+            with self._placement_cond:
+                require(not self._closing and self.model_ready(), "stage unavailable")
                 request = req["request"]
                 process = self.native.process
+                allowed_owned = ("move", "policy", "policy_auto", "policy_rollback", "activation_rollback",
+                                 "limits", "snapshot")
                 if self.owner is not None:
-                    require(request.get("action") in ("move", "policy", "limits", "snapshot")
+                    require(request.get("action") in allowed_owned
                             and request.get("pid") == process.pid, "stage is in use")
-                if request.get("action") in ("policy", "snapshot", "restore", "activate") and "pid" not in request:
+                if request.get("action") in ("policy", "policy_auto", "policy_rollback", "activation_rollback",
+                                             "snapshot", "restore", "activate") and "pid" not in request:
                     request = dict(request, pid=process.pid)
+                req_id = request.get("request_id")
+                has_req_id = isinstance(req_id, str) and bool(req_id)
+                sig = self._placement_sig(request) if has_req_id else None
+                if has_req_id and req_id in self._placement_cancelled:
+                    c_sig, reason = self._placement_cancelled[req_id]
+                    require(c_sig == sig, "요청 ID와 요청 내용이 일치하지 않습니다.")
+                    raise StageError(reason)
+                control = getattr(getattr(self.native, "expert_activity", None), "control", None)
+                if has_req_id and control is not None and control.has_cached_reply(req_id):
+                    try:
+                        return control.execute(process, request, self.segments)
+                    except (ValueError, OSError) as exc:
+                        raise StageError(str(exc)) from exc
+                if has_req_id:
+                    claim = self._placement_claims.get(req_id)
+                    if claim is not None:
+                        prev_sig, orig_owner, orig_gen = claim
+                        require(prev_sig == sig, "요청 ID와 요청 내용이 일치하지 않습니다.")
+                        if self.owner != orig_owner or self._generation != orig_gen:
+                            self._remember_bounded(self._placement_cancelled, req_id, (sig, "stage session changed"))
+                            raise StageError("stage session changed")
+                        wait_owner, wait_gen = orig_owner, orig_gen
+                    else:
+                        wait_owner, wait_gen = self.owner, self._generation
+                        self._remember_bounded(self._placement_claims, req_id, (sig, wait_owner, wait_gen))
+                else:
+                    wait_owner, wait_gen = self.owner, self._generation
+                self._placement_waiters += 1
                 try:
-                    return self.native.expert_activity.control.execute(process, request, self.segments)
-                except (ValueError, OSError) as exc:
-                    raise StageError(str(exc)) from exc
+                    while (any(self.pending_verify) or bool(getattr(self.native, "_unconfirmed_verify", ()))) \
+                            and not self._closing and self.model_ready() \
+                            and self.owner == wait_owner and self._generation == wait_gen:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            raise StageError("stage busy")
+                        self._placement_cond.wait(timeout=min(0.05, rem))
+                    if self._closing or not self.model_ready():
+                        if self._closing and has_req_id:
+                            self._remember_bounded(self._placement_cancelled, req_id, (sig, "stage unavailable"))
+                        raise StageError("stage unavailable")
+                    if self.owner != wait_owner or self._generation != wait_gen:
+                        if has_req_id:
+                            self._remember_bounded(self._placement_cancelled, req_id, (sig, "stage session changed"))
+                        raise StageError("stage session changed")
+                    process = self.native.process
+                    if self.owner is not None:
+                        require(request.get("action") in allowed_owned
+                                and request.get("pid") == process.pid, "stage is in use")
+                    try:
+                        run_placement = getattr(self.native, "execute_placement", None)
+                        if callable(run_placement):
+                            return run_placement(request, self.segments, wait_unconfirmed=False)
+                        return self.native.expert_activity.control.execute(process, request, self.segments)
+                    except (ValueError, OSError) as exc:
+                        raise StageError(str(exc)) from exc
+                finally:
+                    self._placement_waiters -= 1
+                    self._placement_cond.notify_all()
         sid = req.get("session")
         require(isinstance(sid, str) and len(sid) == 32 and
                 all(c in "0123456789abcdef" for c in sid), "invalid session")
@@ -774,7 +913,10 @@ class StageWorker:
         else:
             require(op in ("reset", "release"), "unknown operation")
             require(req.keys() == common | {"id"}, "invalid reset or release request")
-        with self.lock:
+        with self._placement_cond:
+            if op in ("verify", "verify_commit", "step", "step_seg"):
+                while self._placement_waiters > 0 and not any(self.pending_verify) and not self.poisoned:
+                    self._placement_cond.wait(timeout=0.05)
             expired = self.owner is not None and self.clock() >= self.lease_until
             if op == "heartbeat":
                 require(sid == self.owner and not expired and not self.recovery_failed,
@@ -809,9 +951,11 @@ class StageWorker:
                     self._clear_owner()
                 require(not self.poisoned, "worker requires restart")
                 self.owner = sid
+                self._generation += 1
                 self.pos = 0
                 self.seg_pos = [0] * len(self.segments)
                 self.pending_verify = [0] * len(self.segments)
+                self._placement_cond.notify_all()
                 response = {"opened": True}
             else:
                 require(sid == self.owner, "session does not own worker")
@@ -945,6 +1089,8 @@ class StageWorker:
                         dr = getattr(self.native, "last_mtp_drafts", None)
                         if isinstance(dr, (list, tuple)) and dr:
                             response["drafts"] = list(dr)
+                        if self._placement_waiters > 0 and not any(self.pending_verify):
+                            self._placement_cond.notify_all()
                 elif op in ("reset", "release"):
                     if not self._reset_native():
                         response = {"error": "worker reset failed; worker restart required", "consumed": True}
@@ -952,6 +1098,7 @@ class StageWorker:
                         if op == "release":
                             self._clear_owner()
                         response = {"reset": True}
+                    self._placement_cond.notify_all()
             self.last_id = sequence
             self.last_request, self.last_response = dict(req), response
             if self.owner is not None and not self.recovery_failed:

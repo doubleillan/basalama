@@ -21,13 +21,23 @@ struct ExpertPlacement {
     struct Request {
         std::string op, pattern, mask;
         int layer = -1, win = 0, misses = 0, order = -1;
+        bool policy_auto = false;
         Layer caps;
         std::string parse(const std::string& command, int layers, int width) {
             std::istringstream in(command);
             std::string extra;
             in >> op;
             if (op == "POLICY") {
-                if (!(in >> win >> misses >> order) || win < 1 || win > 4096 || misses < 1 || misses > 16 ||
+                std::string first;
+                if (!(in >> first)) return "invalid swap policy";
+                if (first == "AUTO") {
+                    if (in >> extra) return "invalid swap policy";
+                    policy_auto = true;
+                    return {};
+                }
+                std::istringstream nums(first);
+                if (!(nums >> win) || !(nums.eof()) || !(in >> misses >> order) ||
+                    win < 1 || win > 4096 || misses < 1 || misses > 16 ||
                     (order != 0 && order != 1) || in >> extra) return "invalid swap policy";
             } else if (op == "SET") {
                 if (!(in >> layer >> caps.gpu >> caps.ram >> caps.file >> pattern >> mask) || in >> extra ||
@@ -47,7 +57,7 @@ struct ExpertPlacement {
     };
 
     int win = 4, misses = 2;
-    bool cpu_first = true, active = false;
+    bool cpu_first = true, active = false, policy_active = false;
     std::vector<Layer> layers;
     std::vector<std::vector<uint64_t>> history;
     std::vector<uint64_t> last;
@@ -70,7 +80,30 @@ struct ExpertPlacement {
         win = r.win;
         misses = r.misses;
         cpu_first = r.order != 0;
+        policy_active = true;
         for (auto& h : history) h.clear();
+    }
+
+    // Return to the engine's default automatic swap mode while keeping manual pins and layer caps.
+    void reset_policy() {
+        policy_active = false;
+        win = 4;
+        misses = 2;
+        cpu_first = true;
+        for (auto& h : history) h.clear();
+        std::fill(priority.begin(), priority.end(), (uint8_t) 0);
+        pending.clear();
+    }
+
+    // True when automatic promotion/exchange must not touch (layer, expert)
+    // because the layer has explicit slot caps or the expert is manually pinned.
+    bool auto_blocked(int layer, int expert, int width) const {
+        if (!active) return false;
+        if (layer < 0 || (size_t)layer >= layers.size()) return false;
+        if (layers[(size_t)layer].limited()) return true;
+        if (expert < 0 || width <= 0) return false;
+        const size_t idx = (size_t)layer * (size_t)width + (size_t)expert;
+        return idx < pinned.size() && pinned[idx] != 0;
     }
 
     bool admit(size_t index, uint64_t token) {
