@@ -367,6 +367,17 @@ def save(app, route, settings):
             else:
                 engine_settings[key] = val
 
+    # An unchanged selection can be retained while the rear is offline. New
+    # selections must be available on the PC that owns the output layer.
+    mtp = engine_settings.get("mtp-module")
+    if mtp not in (None, "", "auto", "none") and mtp != (preset.get("engine_settings") or {}).get("mtp-module"):
+        choices = view(app, route)["modules"]
+        target = choices.get("mtp_target") or {}
+        if (not isinstance(mtp, str) or target.get("disabled", True) or target.get("offline")
+                or not any(row.get("id") == mtp and row.get("compatibility") == "compatible"
+                           for row in choices.get("mtp", []))):
+            raise ValueError("출력 구간 PC에서 사용할 수 있는 MTP 모듈을 선택하십시오.")
+
     updated = {**preset, "kv": new_kv, "layout_rows": rows}
     if engine_settings:
         updated["engine_settings"] = engine_settings

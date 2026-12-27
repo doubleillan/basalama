@@ -124,7 +124,7 @@ def test_qwen_tools_use_native_constraint_and_emit_openai_tool_calls(server, str
 
 def test_public_presets_use_same_stream_and_publish_usage(server, monkeypatch):
     _, request = server
-    plan = SimpleNamespace(arch="qwen35", layers=32, context=256)
+    plan = api_compat.preset_chat.Layout("qwen", "qwen35", 32, 16, 256, "rear", False)
     monkeypatch.setattr(api_compat.preset_chat, "layout", lambda *_: plan)
     monkeypatch.setattr(api_compat.preset_chat, "runtime", lambda *_: object())
     stream = Mock(side_effect=lambda *_: iter_stream())

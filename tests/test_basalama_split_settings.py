@@ -78,6 +78,27 @@ def test_shared_split_settings_rejects_unapplied_values(pair):
     assert "engram" not in app.presets.get(pid)["layout_rows"][0]
 
 
+def test_saved_mtp_follows_output_pc_availability_and_compatibility(pair):
+    request, app, pid, _ = pair
+    app.local_model_view = lambda _: {"modules": {}}
+    app.remote_module_assets = lambda pc: {"mtp": [
+        {"method": "mtp", "arch": "qwen4exp-mtp", "filename": "compatible.gguf"},
+        {"method": "mtp", "arch": "other", "filename": "wrong.gguf"},
+    ]} if pc == "rear" else {}
+    for invalid in ("on", "missing.gguf", "wrong.gguf"):
+        with pytest.raises(LocalInferenceError):
+            request({"settings": {"mtp-module": invalid}})
+    assert not (app.presets.get(pid).get("engine_settings") or {}).get("mtp-module")
+    request({"settings": {"distributed_modules": {"mtp": "compatible.gguf"}}})
+    app.remote_module_assets = lambda _: None
+    request({"settings": {"mtp-module": "compatible.gguf"}})
+    with pytest.raises(LocalInferenceError):
+        request({"settings": {"distributed_modules": {"mtp": "new.gguf"}}})
+    assert app.presets.get(pid)["engine_settings"]["mtp-module"] == "compatible.gguf"
+    request({"settings": {"mtp-module": "none"}})
+    assert app.presets.get(pid)["engine_settings"]["mtp-module"] == "none"
+
+
 def test_shared_rank_and_engram_are_saved_to_the_selected_front_only(pair):
     request, app, pid, engram_id = pair
     rank = "rank:" + "a" * 24
