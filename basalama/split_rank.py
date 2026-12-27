@@ -19,10 +19,31 @@ def selector(front, rear, model):
         return None
     if type(selected) is not str or not re.fullmatch(r"rank:[0-9a-f]{24}", selected):
         raise SplitRankError("앞단의 모듈 목록에서 전문가 순위 하나를 선택하십시오.")
-    if (model.get("arch") != "qwen4exp" or type(model.get("expert_count")) is not int
+    if (model.get("arch") not in ("qwen4exp", "deepseek41") or type(model.get("expert_count")) is not int
             or model["expert_count"] <= 0):
         raise SplitRankError("이 분산 모델은 전문가 순위 선택을 지원하지 않습니다.")
     return selected
+
+
+def deepseek_default(model):
+    """Prefer a single compatible full rank. Keep partial legacy profiles stage-local."""
+    source = Path(model["path"]).resolve()
+    complete, local = [], []
+    for item in modules.deepseek_attachments(source, "rank", model.get("_modules_dir")):
+        try:
+            row = modules.inspect_rank_file(item)
+        except (OSError, ValueError, struct.error):
+            continue
+        if (row["layers"], row["experts"]) != (model.get("layers"), model.get("expert_count")):
+            continue
+        if len(row["covered_layers"]) == row["layers"]:
+            complete.append(item)
+        elif item.parent == source.parent and row["format"] == "basalt":
+            local.append(item)
+    candidates = complete or local
+    if len(candidates) > 1:
+        raise SplitRankError("호환되는 DeepSeek 전문가 순위가 여러 개입니다. 사용할 순위를 직접 선택하십시오.")
+    return candidates[0] if candidates else None
 
 
 def resolve(catalog, model, asset_id):

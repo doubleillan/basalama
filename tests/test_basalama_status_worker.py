@@ -76,6 +76,34 @@ class StatusWorkerTests(unittest.TestCase):
             self.assertEqual(self._response_code(req), 401)
             self.assertEqual(self.telemetry.call_count, 1)
 
+    def test_stage_bounds_reach_the_signed_catalog_without_paths(self):
+        from basalama_app import _status_catalog
+        ctl = Mock()
+        base = dict(arch="deepseek41", layers=40, path="private-location")
+        ctl.catalog.refresh.return_value = {
+            "front": dict(base, id="front", stage=[0, 31]),
+            "rear": dict(base, id="rear", stage=[20, 40]),
+            "overlap": dict(base, id="overlap", stage=[0, 31], stage_members=[
+                {"stage": [20, 40], "path": "private-location"},
+                {"stage": [0, 31]}, {"stage": [0, 31]}]),
+            "unknown": dict(base, id="unknown", stage=None),
+            "invalid": dict(base, id="invalid", stage=[False, 40]),
+        }
+        self.provider.side_effect = lambda: _status_catalog(ctl)
+        with _listener(self._server()) as url:
+            wire = worker._read_response(url, worker.CATALOG_PATH, self.key, 3)
+            rows = {r["id"]: r for r in worker._public_models(wire["models"])}
+        self.assertNotIn("private-location", str(wire))
+        self.assertNotIn("stage_members", str(wire))
+        self.assertEqual(rows["front"]["file_layers"], [0, 31])
+        self.assertEqual(rows["rear"]["file_layers"], [20, 40])
+        self.assertEqual(rows["rear"]["layers"], 40)
+        self.assertEqual(rows["overlap"]["file_layer_ranges"], [[0, 31], [20, 40]])
+        for mid in ("unknown", "invalid", "overlap"):
+            self.assertNotIn("file_layers", rows[mid])
+        for span in ([0, 41], [22, 22], [-1, 31], [0, "31"]):
+            self.assertEqual(worker.file_layer_fields(dict(base, stage=span)), {})
+
     def test_only_read_status_and_catalog_are_exposed(self):
         with _listener(self._server()) as url:
             for path in ("/worker/reset", "/worker/stage", "/"):

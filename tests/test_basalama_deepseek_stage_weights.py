@@ -105,6 +105,58 @@ class DeepseekStageWeightsTest(unittest.TestCase):
             self.assertNotIn(f"blk.{plan.begin}.exp_probs_b_vl.bias", names)
             self.assertIn(f"blk.{plan.begin}.exp_probs_b_vl.bias", plan.unassigned)
 
+    def test_shared_engram_matches_by_header_and_explicit_choice_is_strict(self):
+        # The directory and both stems deliberately have nothing in common.
+        model = self.front.parent / "models" / "blue" / "island.gguf"
+        module = model.parents[1] / "attachments" / "engram" / "sub" / "forest.GGUF"
+        for file in (model, module):
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.touch()
+        r = self.headers[model] = reference_fixture(model, 0, 31)
+        r["source_signatures"] = ["body"]
+        name = "per_layer_token_embd.weight"
+        item = r["tensors"].pop(name)
+        table = self.headers[module] = dict(r, sources=[str(module)], source_signatures=["disk"],
+                                            tensors={name: dict(item, path=str(module))})
+        plan = plan_deepseek1214_stage_weights(model, "front", cut=31)
+        self.assertEqual(plan.external_engram, module)
+        self.assertEqual(plan.source_signatures, ("body", "disk"))
+        other = module.with_name("different.gguf")
+        other.touch()
+        self.headers[other] = dict(table, sources=[str(other)], tensors={name: dict(item, path=str(other))},
+                                   engram_hash={**r["engram_hash"], "engram.pad_token_id": 3})
+        self.assertEqual(plan_deepseek1214_stage_weights(model, "front").external_engram, module)
+        with self.assertRaisesRegex(ValueError, "single matching"):
+            plan_deepseek1214_stage_weights(model, "front", engram=other)
+        self.headers[other]["engram_hash"] = r["engram_hash"]
+        with self.assertRaisesRegex(ValueError, "single matching"):
+            plan_deepseek1214_stage_weights(model, "front")
+        self.assertEqual(plan_deepseek1214_stage_weights(model, "front", engram=other).external_engram, other)
+        with self.assertRaises(ValueError):
+            plan_deepseek1214_stage_weights(self.front, "front", engram=other)
+        with self.assertRaises(ValueError):
+            plan_deepseek1214_stage_weights(self.rear, "rear", engram=other)
+
+    def test_custom_module_directory_deduplicates_the_same_table(self):
+        folder = self.front.parent / "custom" / "engram"
+        folder.mkdir(parents=True)
+        original = folder / "a.gguf"
+        original.touch()
+        alias = folder / "b.gguf"
+        try:
+            alias.hardlink_to(original)
+        except PermissionError:
+            self.skipTest("hard links unavailable in this temporary directory")
+        r = self.headers[self.front]
+        r["source_signatures"] = ["front"]
+        name = "per_layer_token_embd.weight"
+        item = r["tensors"].pop(name)
+        for path in (original, alias):
+            self.headers[path] = dict(r, sources=[str(path)], source_signatures=["disk"],
+                                      tensors={name: dict(item, path=str(path))})
+        result = plan_deepseek1214_stage_weights(self.front, "front", modules_dir=folder.parent)
+        self.assertTrue(original.samefile(result.external_engram))
+
     def test_front_external_engram_requires_one_matching_table(self):
         main = self.front.with_name("front-external-engram.gguf")
         main.touch()

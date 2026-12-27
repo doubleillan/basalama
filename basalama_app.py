@@ -40,7 +40,7 @@ from basalama.config import LOCAL_DIR
 from basalama import manager_stage_config, placement_manager, preset_chat, residency
 from basalama.expert_activity import merge_activity
 from basalama.status_worker import (
-    EXPERT_ACTIVITY_PATH, EXPERT_RANKS_PATH, MODULE_ASSETS_PATH, RANK_ASSETS_PATH, make_status_server, status_key,
+    EXPERT_ACTIVITY_PATH, EXPERT_RANKS_PATH, MODULE_ASSETS_PATH, RANK_ASSETS_PATH, file_layer_fields, make_status_server, status_key,
 )
 from basalama.manager_native_split import ManagerNativeSplit, NativeSplitSettings
 from basalama.managed_worker import ManagedWorker, configured_key, rear_config
@@ -91,9 +91,9 @@ def _monitor_memory(ram: dict[str, Any], gpu_rows: list[dict[str, Any]]) -> dict
 
 
 def _status_catalog(controller: BasalamaController) -> list[dict[str, Any]]:
-    fields = ("id", "arch", "layers", "embedding_length", "structure", "expert_count", "file_layers")
+    fields = ("id", "arch", "layers", "embedding_length", "structure", "expert_count")
     return [
-        {**{k: model[k] for k in fields if model.get(k) is not None},
+        {**{k: model[k] for k in fields if model.get(k) is not None}, **file_layer_fields(model),
          "name": model["id"], "size": model.get("size_label") or ""}
         for model in sorted(controller.catalog.refresh().values(), key=lambda row: row["id"].casefold())
     ]
@@ -415,6 +415,7 @@ def _pc_web_profile(controller: BasalamaController) -> dict[str, Any]:
                 "path": m["path"],
                 "engine": "llama",
                 "layers": m.get("layers"),
+                **file_layer_fields(m),
                 "mtp_layers": 0,
                 "embedding_length": m.get("embedding_length"),
                 "structure": m.get("structure", "unknown"),

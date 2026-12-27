@@ -29,7 +29,6 @@ from . import stage_model
 
 _MAX_PROMPT_CHARS = 16000
 _MAX_NEW = 128
-_DEEPSEEK_RANK = "deepseek41-1214-radiance-decode-40x384.prof"
 
 
 def _paced_tokens(tokens, rate, cancel, count):
@@ -160,9 +159,7 @@ def stage_engine_options(command, model, settings, layers, cache, *, legacy, rea
         raise ValueError("이 분산 경로는 전문가 순위 파일을 사용하지 않습니다.")
     selected = settings.expert_profile
     if selected is None and arch == "deepseek41":
-        source = Path(model["path"]).resolve().with_name(_DEEPSEEK_RANK)
-        if source.is_file():
-            selected = source
+        selected = split_rank.deepseek_default(model)
     if selected is not None:
         profile = basalt_expert_profile(selected, cache, layers, experts or 0)
     elif arch == "deepseek41" or legacy:
@@ -238,11 +235,16 @@ class ManagerNativeSplit:
         self.session = session
         self.settings = settings
 
-    def _model(self, catalog, *, rear=False):
+    def _model(self, catalog, *, rear=False, engram_id=None):
         catalog.refresh()
         model = catalog.get(self.settings.model)
         if not model:
             raise ValueError("Configured stage model not found")
+        if model["arch"] == "deepseek41":
+            modules_dir = getattr(getattr(catalog, "config", None), "modules_dir", None)
+            model = dict(model, _modules_dir=modules_dir)
+            if not rear and engram_id:
+                model = split_engram.apply(catalog, model, engram_id, self.settings.cut)
         if model.get("stage_members"):
             if model["arch"] != "deepseek41":
                 raise ValueError("Unsupported segmented model")
@@ -805,7 +807,7 @@ class ManagerNativeSplit:
             if cancel:
                 cancel()
             config, catalog, engine = local
-            model, layers, model_id, spec = self._model(catalog)
+            model, layers, model_id, spec = self._model(catalog, engram_id=getattr(plan, "engram_id", None))
             peer_model_id = None if (spec is None and (plan is not None or (s.rear_model and s.rear_model != s.model))) else model_id
             if plan and (model["arch"], layers, s.model, s.cut, s.context) != (
                     plan.arch, plan.layers, plan.model, plan.cut, plan.context):
@@ -844,6 +846,8 @@ class ManagerNativeSplit:
             if cancel:
                 cancel()
             applied, engram = model, None
+            if spec is not None and model["arch"] == "deepseek41":
+                engram = getattr(spec.deepseek_source.plan, "external_engram", None)
             if spec is None:
                 if plan is not None and plan.engram_id:
                     applied = split_engram.apply(catalog, model, plan.engram_id, s.cut)

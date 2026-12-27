@@ -30,10 +30,13 @@ def inspect_deepseek_reference(path: str | Path, *, runtime_header: bool = False
     from model_sections import ConvertError, GGUFFile, check_split, expand_shards
 
     first = Path(path).resolve(strict=True)
-    shards = expand_shards(first)
-    signatures = tuple(source_signature(p) for p in shards) if runtime_header else ()
-    files = [GGUFFile(p) for p in shards]
-    check_split(files)
+    try:
+        shards = expand_shards(first)
+        signatures = tuple(source_signature(p) for p in shards) if runtime_header else ()
+        files = [GGUFFile(p) for p in shards]
+        check_split(files)
+    except ConvertError as exc:
+        raise ValueError(str(exc)) from exc
     metadata = files[0].metadata
     if metadata.get("general.architecture") != "deepseek41":
         raise ValueError("expected a DeepSeek41 GGUF")

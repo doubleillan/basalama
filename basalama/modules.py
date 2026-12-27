@@ -223,6 +223,29 @@ def _walk_attachments(folder: Path, extensions: tuple[str, ...], *, max_depth: i
     return found
 
 
+def deepseek_attachments(source: Path, kind: str, modules_dir: Path | None = None):
+    """Yield each physical asset once, including legacy stage-local files."""
+    extensions = {"engram": (".gguf",), "rank": (".bin", ".prof")}[kind]
+    key = source.resolve()
+    roots = ([Path(modules_dir)] if modules_dir is not None else
+             [key.parent / "attachments", key.parent.parent / "attachments"])
+    seen = set()
+    for folder in [*(p / kind for p in roots), key.parent]:
+        local = folder == key.parent
+        for entry in _walk_attachments(folder, extensions, max_depth=0 if local else 6):
+            try:
+                path = entry.resolve(strict=True)
+                if path == key or (local and path.parent != key.parent):
+                    continue
+                stat = path.stat()
+                identity = (stat.st_dev, stat.st_ino) if stat.st_ino else path
+            except OSError:
+                continue
+            if identity not in seen:
+                seen.add(identity)
+                yield path
+
+
 def library(catalog: ModelCatalog, *, refresh: bool = False) -> dict[str, list[dict[str, Any]]]:
     """Return the shared attachment library under configured `modules_dir` (default: `<models_dir>/attachments/`)."""
     attachments = catalog.config.modules_dir

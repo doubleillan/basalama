@@ -122,7 +122,7 @@ def rig(tmp_path, monkeypatch, request):
                          struct.pack(f"<{slots}i", *ranks))
         return path
 
-    front_rank = rank(front / manager._DEEPSEEK_RANK, 0)
+    front_rank = rank(front / "unrelated-words.prof", 0)
     rear_rank = rank(rear / "selected.prof", 20)
     settings = manager.NativeSplitSettings.parse(
         {"host": "192.168.10.7", "port": 19549, "model": "DeepSeek-1214",

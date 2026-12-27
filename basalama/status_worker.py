@@ -145,6 +145,27 @@ def _read_response(url: str, path: str, key: bytes, timeout: float) -> Any:
     return json.loads(raw.decode("utf-8"))
 
 
+def file_layer_fields(row: dict[str, Any]) -> dict[str, Any]:
+    """Export only validated half-open physical ranges, never paths or a guessed split."""
+    members = row.get("stage_members")
+    if isinstance(members, (list, tuple)) and members:
+        spans = [part.get("stage") for part in members if isinstance(part, dict)]
+    elif isinstance(row.get("file_layer_ranges"), (list, tuple)):
+        spans = row["file_layer_ranges"]
+    else:
+        spans = [row.get("stage") or row.get("file_layers")]
+    total = row.get("layers")
+    upper = min(total, 2**31 - 1) if type(total) is int else 2**31 - 1
+    valid = sorted({tuple(span) for span in spans
+                    if isinstance(span, (tuple, list)) and len(span) == 2
+                    and all(type(n) is int for n in span) and 0 <= span[0] < span[1] <= upper})
+    if len(valid) == 1:
+        return {"file_layers": list(valid[0])}
+    if valid:
+        return {"file_layer_ranges": [list(span) for span in valid]}
+    return {}
+
+
 def _public_models(rows) -> list[dict[str, Any]]:
     """Allowlist metadata; a debug path or file list can never slip into JSON."""
     result = []
@@ -163,10 +184,7 @@ def _public_models(rows) -> list[dict[str, Any]]:
             val = row.get(key)
             if type(val) is int and 0 <= val <= 2**63 - 1:
                 item[key] = val
-        span = row.get("file_layers")
-        if (isinstance(span, (tuple, list)) and len(span) == 2
-                and all(type(n) is int for n in span) and 0 <= span[0] < span[1] <= 2**31 - 1):
-            item["file_layers"] = list(span)
+        item.update(file_layer_fields(row))
         result.append(item)
     return result
 

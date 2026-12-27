@@ -93,12 +93,18 @@ class BoundStageSource:
         return digest
 
 
-def bind_stage_source(path: str | Path, role: str, *, cut: int = LAYER_CUT) -> BoundStageSource:
+def bind_stage_source(path: str | Path, role: str, *, cut: int = LAYER_CUT,
+                      engram: str | Path | None = None, modules_dir: Path | None = None) -> BoundStageSource:
     from .deepseek_stage_weights import plan_deepseek1214_stage_weights
 
     root = Path(path).resolve(strict=True)
     first = SourceStamp.capture(root)
-    plan = plan_deepseek1214_stage_weights(root, role, cut=cut)
+    options = {}
+    if engram is not None:
+        options["engram"] = engram
+    if modules_dir is not None and role == "front":
+        options["modules_dir"] = modules_dir
+    plan = plan_deepseek1214_stage_weights(root, role, cut=cut, **options)
     stamps = tuple(SourceStamp.capture(Path(p)) for p, _ in plan.shards)
     # A separate disk table is part of the pinned source but not a shard of the dense tensor recipe.
     if external := getattr(plan, "external_engram", None):
@@ -119,9 +125,12 @@ def main() -> None:
     parser.add_argument("gguf", type=Path, help="the local source GGUF for this role")
     parser.add_argument("--cut", type=int, choices=(LAYER_CUT, CACHE_LAYER_CUT), default=LAYER_CUT,
                         help="the first layer on the rear")
+    parser.add_argument("--engram", type=Path, help="exact external GGUF table to pin with the front")
+    parser.add_argument("--modules-dir", type=Path, help="shared attachment root containing engram/")
     args = parser.parse_args()
     try:
-        print(bind_stage_source(args.gguf, args.role, cut=args.cut).pin())
+        print(bind_stage_source(args.gguf, args.role, cut=args.cut,
+                                engram=args.engram, modules_dir=args.modules_dir).pin())
     except (OSError, ValueError) as exc:
         parser.exit(2, f"DeepSeek stage pin: {exc}\n")
 

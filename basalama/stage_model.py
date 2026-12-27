@@ -232,6 +232,15 @@ def validate_stage_selection(model, settings, *, rear=False):
     return kv, None
 
 
+def _bind_deepseek(model, role, **options):
+    if role == "front":
+        if model.get("engram_path"):
+            options["engram"] = model["engram_path"]
+        if model.get("_modules_dir"):
+            options["modules_dir"] = model["_modules_dir"]
+    return bind_stage_source(Path(model["path"]), role, **options)
+
+
 def contract(model, settings, rear=False):
     kv, handoff = validate_stage_selection(model, settings, rear=rear)
     arch = model["arch"]
@@ -245,7 +254,7 @@ def contract(model, settings, rear=False):
         size = handoff.payload_bytes
         if not 0 < size <= MAX_ROW:
             raise ValueError("Invalid network payload width")
-        bound = bind_stage_source(path, "rear" if rear else "front", cut=settings.cut)
+        bound = _bind_deepseek(model, "rear" if rear else "front", cut=settings.cut)
         if bound.pin() != settings.stage_pair[int(rear)]:
             raise StageSourceMismatch("DeepSeek stage source digest mismatch")
         source = settings.stage_pair
@@ -280,7 +289,7 @@ def deepseek_manifest(model, cache, rear, *, spec=None):
     from tools.model_file import ModelWriter
 
     role = "rear" if rear else "front"
-    bound = bind_stage_source(model["path"], role) if spec is None else spec.deepseek_source
+    bound = _bind_deepseek(model, role) if spec is None else spec.deepseek_source
     if bound is None or bound.role != role or Path(model["path"]).resolve(strict=True) != bound.path:
         raise ValueError("DeepSeek manifest source does not match the verified stage contract")
     bound.check()

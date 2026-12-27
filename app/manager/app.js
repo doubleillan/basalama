@@ -3142,6 +3142,11 @@ function localPresetRows(rows){
  return profile?.capabilities?.local_full_model_presets===true&&rows.length===1&&row.pc==='local'&&
   row.start===0&&row.end===model?.layers&&row.memory==='gpu'&&row.gpu===0&&row.structure==='auto'&&row.expert_placement===true;
 }
+function layerFileText(m){
+ const spans=m.file_layer_ranges||(m.file_layers?[m.file_layers]:[]);
+ if(!spans.length)return m.arch==='deepseek41'?' · 보유 구간 미확인':'';
+ return ' · 보유 구간 '+spans.map(([lo,hi])=>lo+'–'+(hi-1)+'층').join(', ');
+}
 async function pcModels(pc){
  if(!modelLists.has(pc)){
   const pending=pc==='local'?Promise.resolve(profile):api('/api/layout/models',{id:profileId,pc});
@@ -3238,7 +3243,7 @@ function renderLayerLayout(rows){
   showEngrams();if(index===0||r.engram?.length)fillEngrams();
   for(const input of [structure,experts,engram])input.addEventListener('change',()=>{describe();layoutSummary();dirty();});
   let models=[],ticket=0;
-  function describe(){const m=(infos[index].model=models.find(x=>x.id===(own.value||layoutBaseId()))),base=infos.find(x=>x?.model)?.model,mismatch=m&&base&&['arch','embedding_length','layers'].some(k=>m[k]!=null&&base[k]!=null&&m[k]!==base[k]);infos[index].model=m;structure.options[0].textContent='자동 ('+(m?.structure==='moe'?'MoE':m?.structure==='dense'?'Dense':'미확인')+')';experts.disabled=!freeLayout()||(structure.value==='auto'?m?.structure:structure.value)==='dense';info.textContent=m?`${m.arch} · 구조 ${m.structure||'미확인'}${m.expert_count?' · 전문가 '+m.expert_count+'개/레이어':''} · ${m.layers==null?'레이어 수 미확인':`레이어 ${m.layers}개 (0–${m.layers-1})`}${m.file_layers?` · 이 파일: ${m.file_layers[0]}–${m.file_layers[1]-1}층`:''}${m.mtp_layers?` + MTP ${m.mtp_layers}개(마지막 구간에 자동 포함)`:''} · 폭 ${m.embedding_length??'미확인'}${mismatch?' · 구조가 다른 모델입니다. 저장은 허용하며 실행 시 텐서 호환 오류가 날 수 있습니다.':''}`:'이 구간의 원본 모델을 선택하십시오. 모델이 없으면 실행 시 오류가 납니다.';info.classList.toggle('model-warning',!!mismatch);box.classList.toggle('stratum-warning',!!mismatch);own.title=info.textContent;showFacts();}
+  function describe(){const m=(infos[index].model=models.find(x=>x.id===(own.value||layoutBaseId()))),base=infos.find(x=>x?.model)?.model,mismatch=m&&base&&['arch','embedding_length','layers'].some(k=>m[k]!=null&&base[k]!=null&&m[k]!==base[k]);infos[index].model=m;structure.options[0].textContent='자동 ('+(m?.structure==='moe'?'MoE':m?.structure==='dense'?'Dense':'미확인')+')';experts.disabled=!freeLayout()||(structure.value==='auto'?m?.structure:structure.value)==='dense';info.textContent=m?`${m.arch} · 구조 ${m.structure||'미확인'}${m.expert_count?' · 전문가 '+m.expert_count+'개/레이어':''} · ${m.layers==null?'레이어 수 미확인':`레이어 ${m.layers}개 (0–${m.layers-1})`}${layerFileText(m)}${m.mtp_layers?` + MTP ${m.mtp_layers}개(마지막 구간에 자동 포함)`:''} · 폭 ${m.embedding_length??'미확인'}${mismatch?' · 구조가 다른 모델입니다. 저장은 허용하며 실행 시 텐서 호환 오류가 날 수 있습니다.':''}`:'이 구간의 원본 모델을 선택하십시오. 모델이 없으면 실행 시 오류가 납니다.';info.classList.toggle('model-warning',!!mismatch);box.classList.toggle('stratum-warning',!!mismatch);own.title=info.textContent;showFacts();}
   async function fillModels(){const current=++ticket,keep=own.value;own.disabled=true;try{const result=await pcModels(pc.value);if(revision!==rowRevision||current!==ticket)return;models=result.models.filter(chatModel).filter(x=>!x.recipe_base);own.replaceChildren(def);for(const m of models){const o=el('option','',`${modelLabel(m,models)} · ${m.arch}${m.layers!=null?` · ${m.layers}층`:''}`);o.value=m.id;own.append(o);}if(keep&&!models.some(m=>m.id===keep)){const o=el('option','',keep+' (해당 PC에서 미확인)');o.value=keep;own.append(o);}own.value=keep;for(const x of infos)x?.describe();layoutSummary();}catch(e){if(revision===rowRevision&&current===ticket){def.textContent='모델 목록을 불러올 수 없음';if(remote&&!keep)own.value='';info.textContent='모델 목록 확인 실패: '+e.message;own.title=info.textContent;info.classList.add('model-warning');box.classList.add('stratum-warning');showFacts();}}finally{if(revision===rowRevision&&current===ticket)own.disabled=false;}}
   if(!freeLayout()){
    for(const control of [pick,pc,memory,gpu,structure,experts,...grid.querySelectorAll('input')])control.disabled=true;

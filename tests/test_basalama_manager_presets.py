@@ -59,6 +59,17 @@ class BasalamaManagerPresetTest(TestCase):
                                                   mtp=None, context=8192, kv="k8v4", spec_mode="lookup")
         self.assertEqual(self.post("presets/delete", {"preset_id": pid})[1]["name"], "Preset A")
 
+    def test_layout_reports_local_physical_range_separately_from_total(self):
+        self.model.update(arch="deepseek41", stage=[0, 31])
+        code, body = self.post("layout/models", {"pc": "local"})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["models"][0]["file_layers"], [0, 31])
+        self.assertEqual(body["models"][0]["layers"], 40)
+        self.model["stage_members"] = [{"stage": [0, 31]}, {"stage": [20, 40]}]
+        code, body = self.post("profile/info")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["models"][0]["file_layer_ranges"], [[0, 31], [20, 40]])
+
     def test_no_silent_local_fallback_or_mock_mutation(self):
         for row in ({**self.local, "pc": "peer"}, {**self.local, "end": 39},
                     {**self.local, "memory": "ram"}, {**self.local, "start": False},

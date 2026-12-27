@@ -172,33 +172,41 @@ def _disk_engram(extent: EngramExtent | None, layers, metadata) -> DiskEngram:
     return DiskEngram(extent, tuple(layers), token_map, mult, sizes, offsets, n_gram, n_head, pad)
 
 
-def _front_source(key, report):
-    """Recognize a 1214 external-Engram export only when its original headers match."""
+def _front_source(key, report, engram=None, modules_dir=None):
+    """An explicit choice must match. Automatic selection requires a unique table."""
+    import struct
+    from .modules import deepseek_attachments
+
     table = "per_layer_token_embd.weight"
-    if table in report["tensors"] or not key.name.lower().endswith("-external-engram.gguf"):
+    if table in report["tensors"]:
+        if engram is not None:
+            raise ValueError("DeepSeek 1214: the front already has an embedded Engram table")
         return report
+    paths = ((Path(engram).resolve(strict=True),) if engram is not None
+             else deepseek_attachments(key, "engram", modules_dir))
     candidates = []
-    for path in key.parent.glob("engram-*.gguf"):
-        path = path.resolve(strict=True)
-        if path.parent != key.parent:
-            continue
+    for path in paths:
         try:
             other = inspect_deepseek_reference(path, runtime_header=True)
-        except (OSError, ValueError):
+        except (OSError, ValueError, struct.error, EOFError):
             continue
         if (len(other["sources"]) == 1 and set(other["tensors"]) == {table}
+                and other["tensors"][table]["type_id"] == 20
                 and all(other[k] == report[k] for k in ("native_geometry", "vocab_size", "engram_hash",
-                                                          "engram_layers", "declared_stage_bounds"))):
+                                                       "engram_layers", "declared_stage_bounds"))):
             candidates.append(other)
+            if len(candidates) > 1:
+                break
     if len(candidates) != 1:
-        raise ValueError("DeepSeek 1214: a single matching external Engram table is required")
+        raise ValueError("DeepSeek 1214: source has no Engram table; a single matching external Engram table is required")
     external, = candidates
     return {**report, "tensors": {**report["tensors"], **external["tensors"]},
             "source_signatures": (*report["source_signatures"], *external["source_signatures"])}
 
 
 def plan_deepseek1214_stage_weights(source: str | Path, role: Literal["front", "rear"], *,
-                                    cut: int = LAYER_CUT) -> NativeStageWeightPlan:
+                                    cut: int = LAYER_CUT, engram: str | Path | None = None,
+                                    modules_dir: Path | None = None) -> NativeStageWeightPlan:
     """Plan stage-local extents; do not load weights, build caches, or verify GPU support."""
     if role not in ("front", "rear"):
         raise ValueError("DeepSeek 1214: stage role must be front or rear")
@@ -211,13 +219,18 @@ def plan_deepseek1214_stage_weights(source: str | Path, role: Literal["front", "
     report = inspect_deepseek_reference(key, runtime_header=True)
     if report["declared_stage_bounds"] is None:
         raise ValueError("DeepSeek 1214: explicit source stage bounds are required")
+    first, end = report["declared_stage_bounds"]
+    if lo < first or hi > end:
+        raise ValueError("assigned DeepSeek41 layer exceeds the source's declared stage bounds")
     geometry = report["native_geometry"]
     if (any(type(geometry.get(k)) is not int or geometry[k] != v for k, v in _GEOMETRY.items()) or
             tuple(geometry.get("attention.compress_ratios") or ())[:_LAYERS] != _RATIOS or
             tuple(report["engram_layers"]) != _ENGRAM_LAYERS or report.get("vocab_size") != _VOCAB):
         raise ValueError(f"DeepSeek 1214: source does not match the cut{cut} native header geometry")
     if front:
-        report = _front_source(key, report)
+        report = _front_source(key, report, engram, modules_dir)
+    elif engram is not None:
+        raise ValueError("DeepSeek 1214: only the front stage accepts an external Engram")
     experts = _plan_deepseek_experts((part,), {key: report})
     import_data = cut == CACHE_LAYER_CUT and not front
     stage = _select_stage(part, report, experts, geometry, _ENGRAM_LAYERS, front=front, last=not front,

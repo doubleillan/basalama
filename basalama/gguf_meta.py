@@ -7,7 +7,7 @@ import struct
 from pathlib import Path
 from typing import Any, Optional
 
-HEADER_SCHEMA = 2  # Explicit DeepSeek stage metadata was absent in schema 1.
+HEADER_SCHEMA = 3  # DeepSeek gate weights alone do not contain the Engram lookup table.
 
 # Standard GGML tensor type IDs relevant to model/module inspection
 GGML_TYPES = {
@@ -153,7 +153,7 @@ def read_gguf_header(path: str | Path) -> Optional[dict[str, Any]]:
                     "type_name": GGML_TYPES.get(ttype, f"TYPE_{ttype}"),
                     "offset": toffset,
                 }
-            elif "engram" in tname.lower():
+            elif meta.get("general.architecture") != "deepseek41" and "engram" in tname.lower():
                 engram_embedded = True
 
         alignment = int(meta.get("general.alignment", 32) or 32)

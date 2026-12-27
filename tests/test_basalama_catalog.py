@@ -16,6 +16,7 @@ if _REPO not in sys.path:
     sys.path.insert(0, _REPO)
 
 from basalama.catalog import ModelCatalog
+from basalama.gguf_meta import HEADER_SCHEMA
 from basalama.config import BasalamaConfig, resolve_config
 from basalama.modules import apply as apply_modules
 from basalama.modules import basalt_expert_profile, inspect_rank_file
@@ -126,7 +127,42 @@ class BasalamaCatalogAndModulesTest(unittest.TestCase):
             found = cat.refresh()
             self.assertEqual(found["deepseek1214"]["stage_members"], [
                 {"path":str(front), "stage":[0,31]}, {"path":str(rear), "stage":[20,40]}])
-            self.assertEqual(cat.heads[str(front)][1]["schema"], 2)
+            self.assertEqual(cat.heads[str(front)][1]["schema"], HEADER_SCHEMA)
+
+    def test_shared_rank_is_selected_by_contents_and_never_breaks_a_tie_by_name(self):
+        from basalama import split_rank
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            body = root / "model" / "unnamed.gguf"
+            body.parent.mkdir()
+            body.touch()
+            modules = root / "central"
+            folder = modules / "rank" / "subfolder"
+            folder.mkdir(parents=True)
+            profile = folder / "arbitrary.prof"
+            profile.write_bytes(struct.pack("<5I8H4i", 1, 2, 2, 4, 4, 1, 0, 0, 1, 0, 0, 1, 1, 2, 1, 0, 3))
+            (folder / "mismatch.prof").write_bytes(struct.pack("<5I2Hi", 1, 1, 1, 1, 1, 0, 0, 0))
+            (folder / "broken.bin").write_bytes(b"bad")
+            model = dict(path=str(body), arch="deepseek41", layers=2, expert_count=2, _modules_dir=modules)
+            self.assertEqual(split_rank.deepseek_default(model), profile.resolve())
+            (folder / "second.prof").write_bytes(profile.read_bytes())
+            with self.assertRaises(split_rank.SplitRankError):
+                split_rank.deepseek_default(model)
+            catalog = SimpleNamespace(config=SimpleNamespace(modules_dir=modules, models_dir=root / "model"))
+            self.assertEqual(split_rank.resolve(catalog, model, inspect_rank_file(profile)["id"]), profile)
+
+    def test_deepseek_gate_without_lookup_table_is_external(self):
+        from basalama.gguf_meta import read_gguf_header
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "front.gguf"
+            _write_minimal_gguf(path, arch="deepseek41", name="front", deepseek_bounds=(0, 2))
+            path.write_bytes(path.read_bytes().replace(_pack_gguf_str("token_embd.weight"),
+                                                       _pack_gguf_str("blk.1.engram_gate.weight")))
+            head = read_gguf_header(path)
+            self.assertFalse(head["engram_embedded"])
+            self.assertIsNone(head["ple_tensor"])
+            self.assertEqual(head["stage"], [0, 3])
 
     def test_invalid_deepseek_bounds_are_not_cataloged_as_a_full_model(self) -> None:
         with tempfile.TemporaryDirectory() as td:
