@@ -14,6 +14,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/deepseek41/attn_dense.hpp"
 #include "models/deepseek41/model.hpp"
+#include "models/deepseek41/prefill_plan.hpp"
 
 #include <cuda_runtime.h>
 
@@ -37,14 +38,14 @@ int index_source(int il) {
 }
 IndexMode index_mode(int il) { return il == 20 ? IndexMode::Level1 : il > 20 ? IndexMode::Level2 : IndexMode::Full; }
 
-constexpr int kSub = 1024;   // tokens per dense sub-chunk
+constexpr int kSub = prefillp::kShortChunk;   // tokens per dense sub-chunk
 constexpr int kMqaT = kSub;  // single fused sparse-attention launch per sub-chunk (zero workspace)
 constexpr int kStageSlots = kSub + kWindow;   // staged window ring: a sub-chunk plus the rows before it
 constexpr size_t kIndexBudget = 160u << 20;   // bytes of indexer workspace
 
 // Device bytes of the buffers that do not grow with the chunk, in the order init allocates them.
 struct Sizes {
-    size_t xq, kvraw, qr, q, attn, oa, ident, stage, mws, cws, iws, fixed;
+    size_t xq, kvraw, qr, oa, ident, stage, mws, cws, iws, fixed;
 };
 Sizes sizes(CacheFormat f) {
     namespace mmq = basalt::prefill::mmq;
@@ -55,7 +56,6 @@ Sizes sizes(CacheFormat f) {
                      mmq::q8_bytes((int64_t) S, kAttnGroups * kAttnOutRank), (size_t) 1 << 16});
     z.kvraw = S * kLatent * 4;
     z.qr = S * kAttnQRank * 4;
-    z.q = z.attn = S * kAttnHeads * kAttnHeadDim * 4;
     z.oa = S * kAttnGroups * kAttnOutRank * 4;
     z.ident = S * 4;
     z.stage = (size_t) kStageSlots * win_row_bytes(f);
@@ -87,8 +87,9 @@ public:
         namespace mmq = basalt::prefill::mmq;
         const size_t C = (size_t) cap_, S = kSub;
         const Sizes z = sizes(c_.format);
-        bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && alloc(&q_, z.q) &&
-                  alloc(&attn_, z.attn) && alloc(&oa_, z.oa) && alloc(&ident_, z.ident) && alloc(&stage_, z.stage) &&
+        const size_t dense = std::min(C, S) * (kAttnDenseRowBytes / 2);
+        bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && alloc(&q_, dense) &&
+                  alloc(&attn_, dense) && alloc(&oa_, z.oa) && alloc(&ident_, z.ident) && alloc(&stage_, z.stage) &&
                   alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && alloc(&iws_, z.iws) &&
                   alloc(&d_pos_buf_, 5 * C * 4) && alloc(&ids_, C * kTopK * 4) && alloc(&idn_, C * 4) &&
                   alloc(&cand_, C * kMaxCandBlocks * 4) && alloc(&cand_n_, C * 4) &&
@@ -418,7 +419,7 @@ private:
 
 uint64_t attn_batch_fixed_bytes(CacheFormat format) {
     const Sizes z = sizes(format);
-    return z.xq + z.kvraw + z.qr + z.q + z.attn + z.oa + z.ident + z.stage + z.mws + z.cws + z.iws + 2 * z.fixed;
+    return z.xq + z.kvraw + z.qr + z.oa + z.ident + z.stage + z.mws + z.cws + z.iws + 2 * z.fixed;
 }
 
 uint64_t attn_batch_token_bytes() { return kTokenBytes; }

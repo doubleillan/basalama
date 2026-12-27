@@ -201,7 +201,7 @@ public:
             ok = ok && pin(h_tok_[i], E * 4) && pin(h_map_[i], E * 4) && pin(h_bnd_[i], bnd_cap * 4) &&
                  cudaEventCreateWithFlags(&h_done_[i], cudaEventDisableTiming) == cudaSuccess;
         }
-        const size_t stage_cap = all_stq_ ? 1 : (size_t) kStageExperts;
+        const size_t stage_cap = all_stq_ ? 1 : (size_t) prefillp::stage_experts(cap_);
         for (int i = 0; i < 2; ++i) {
             Stage& b = stage_[i];
             b.host = host.stage[i];
@@ -346,11 +346,12 @@ public:
         // the main card's rows first, in launch order; the second card's and the CPU's blocks after them
         int64_t pos = 0;
         size_t bnd_off = 0;
+        const int stage_cap = prefillp::stage_experts(cap_);
         for (size_t b0 = 0; b0 < used.size();) {
-            // experts of this launch: up to kStageExperts, up to max_rows_ rows
+            // Bound the group by both the allocated blob bank and the row scratch.
             int nb = 0;
             int64_t rows = 0, max_rows = 0;
-            while (b0 + (size_t) nb < used.size() && nb < kStageExperts) {
+            while (b0 + (size_t) nb < used.size() && nb < stage_cap) {
                 const int64_t c = (int64_t) by[(size_t) used[b0 + (size_t) nb]].size();
                 if (nb > 0 && rows + c > max_rows_) break;
                 rows += c;

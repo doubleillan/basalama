@@ -64,7 +64,11 @@ the sequential path. Reset clears the sampling history and replica cursor.
 A batch stores all FP32 residual rows, all FP32 mix rows, one cache delta per
 position where required, then the selected IQ4_NL rows grouped by Engram
 layer. Each GPU can split these arrays into smaller windows to fit its own
-workspace. The front can work one batch ahead while the rear runs. Only
+workspace. A network stage budgets for one batch alongside its full KV
+cache when sizing permanent expert slots. If memory is tight, the GPU
+can process a 1,024-token batch in 512- or 256-token windows with
+smaller attention buffers and groups of 16 or 8 staged MMQ experts.
+The front can work one batch ahead while the rear runs. Only
 the coordinator sends requests and advances the shared position on a
 successful reply. It joins the front task before recovery or release.
 

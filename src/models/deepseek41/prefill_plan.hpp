@@ -52,6 +52,7 @@ struct Dims {
     uint64_t expert_blob_bytes = 0;   // the largest expert
     uint64_t engram_row_bytes = 0;    // one token's raw Engram rows, staged for the card to expand
     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
+    uint64_t attn_dense_row_bytes = 0;   // Q and attention output for at most one dense sub-chunk
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
 };
 
@@ -71,14 +72,20 @@ inline int64_t stage_rows(int64_t n_used, int chunk) {
     return rows < least ? least : rows > kStageRows ? kStageRows : rows;
 }
 
-/// Device bytes that do not: the expert launch buffers and the staged blobs, the attention's sub-chunk buffers.
+// The short MMQ path uses two banks. A reduced workspace stages fewer experts per launch in both banks.
+// Full-size chunks and the long prompt's read-ahead path retain their normal group size.
+constexpr int stage_experts(int chunk) {
+    return std::clamp(chunk, kMinChunk, kShortChunk) * kStageExperts / kShortChunk;
+}
+
+/// Expert launch buffers, staged blobs and the attention sub-chunk buffers.
 inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk);
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
     // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ), freeing ~960 MiB/card.
-    const uint64_t stage_exp = d.stq_dq_bytes > 0 ? 1ull : (uint64_t) kStageExperts;
+    const uint64_t stage_exp = d.stq_dq_bytes > 0 ? 1ull : (uint64_t) stage_experts(chunk);
     return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
-           d.stq_dq_bytes;
+           d.attn_dense_row_bytes * (uint64_t) std::min(chunk, kShortChunk) + d.stq_dq_bytes;
 }
 
 inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk; }
@@ -96,6 +103,14 @@ inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     const int64_t pairs = (int64_t) (chunk < tokens ? chunk : tokens) * d.n_used;
     // STQ/EXL3 packs do not run the MMQ read-ahead ring, so they do not allocate ahead_bytes(d).
     return workspace_bytes(d, chunk) + (d.stq_dq_bytes == 0 && pairs >= kAheadPairs ? ahead_bytes(d) : 0);
+}
+
+// A network stage cannot start a larger prompt than one received batch, even for a full context.
+// Its cache may grow to the context limit while that batch's workspace is still resident.
+inline uint64_t prompt_room(const Dims& d, uint64_t cache_bytes, int context, int stage_limit) {
+    if (stage_limit > 0) return cache_bytes + chunk_bytes(d, stage_limit, stage_limit);
+    return std::max(cache_bytes + workspace_bytes(d, kHomeChunk), workspace_bytes(d, std::min(kMaxChunk, context))) +
+           ahead_bytes(d);
 }
 
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.

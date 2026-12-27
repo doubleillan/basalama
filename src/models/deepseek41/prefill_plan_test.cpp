@@ -45,6 +45,27 @@ int main() {
     CHECK(stage_rows(6, 2048) == 2048 * 6 && stage_rows(6, 16384) == kStageRows);
     CHECK(fixed_bytes(d, 1024) < fixed_bytes(d, 4096));
 
+    // Shrinking a workspace reduces the two staged banks and the Q/output buffers, independently of wire size.
+    {
+        Dims a = d;
+        a.attn_dense_row_bytes = 2ull * 64 * 512 * 4;
+        CHECK(stage_experts(256) == 8 && stage_experts(512) == 16);
+        CHECK(stage_experts(1024) == kStageExperts && stage_experts(8192) == kStageExperts);
+        CHECK(fixed_bytes(a, 1024) - fixed_bytes(a, 256) ==
+              2 * 24 * d.expert_blob_bytes + 768 * a.attn_dense_row_bytes);
+        CHECK(fixed_bytes(a, 8192) - fixed_bytes(d, 8192) == kShortChunk * a.attn_dense_row_bytes);
+        const uint64_t min_room = workspace_bytes(a, kMinChunk) + kShortMargin;
+        CHECK(plan_chunk(a, min_room, kShortMargin, kShortChunk).chunk == kMinChunk);
+        CHECK(!plan_chunk(a, min_room - 1, kShortMargin, kShortChunk).chunk);
+        CHECK(plan_chunk(a, workspace_bytes(a, 512) + kShortMargin, kShortMargin, kShortChunk).chunk == 512);
+        const uint64_t full = prompt_room(a, 2 * GiB, 262144, 0);
+        const uint64_t stage = prompt_room(a, 2 * GiB, 262144, kShortChunk);
+        CHECK(stage == 2 * GiB + workspace_bytes(a, kShortChunk) && stage < full);
+        CHECK(full == std::max(2 * GiB + workspace_bytes(a, kHomeChunk), workspace_bytes(a, kMaxChunk)) + ahead_bytes(a));
+        a.stq_dq_bytes = 1ull << 28;
+        CHECK(fixed_bytes(a, 1024) - fixed_bytes(a, 256) == 768 * a.attn_dense_row_bytes);
+    }
+
     constexpr int kLong = 1 << 20;   // tokens of a prompt longer than any chunk
     // plenty of memory: the full chunk
     Fit f = plan_chunk(d, 24 * GiB, kMargin, kLong);

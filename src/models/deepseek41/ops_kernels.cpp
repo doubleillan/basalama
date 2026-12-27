@@ -19,6 +19,7 @@
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 #include "models/deepseek41/stage_cache.hpp"
+#include "models/deepseek41/stage_handoff.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
@@ -967,11 +968,8 @@ public:
         // come from the KV pool as they grow, the tier giving its copies way); a prompt borrows the copies; a card of a
         // split counts only its own layers' caches, and the image encoder opens with the first card's tier alone
         r.copies = m_.context_bytes(card_) + mod_room;
-        // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
-        // caches are small) the largest chunk the context allows
-        const uint64_t prompt_room = std::max(m_.context_bytes(card_) + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
-                                              prefillp::workspace_bytes(d, std::min(prefillp::kMaxChunk, ctx_)));
-        r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room +
+        const int stage_limit = m_.network_stage() ? stage_handoff::kBatchRows : 0;
+        r.homes = prefillp::prompt_room(d, m_.context_bytes(card_), ctx_, stage_limit) + prefillp::kMargin + mod_room +
                   (card_ == 0 && m_.pack().vision.bytes ? kVisionRoom : 0);
         r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
         r.modules = mod_room;

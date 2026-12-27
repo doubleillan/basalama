@@ -466,6 +466,7 @@ prefillp::Dims DsModel::prompt_dims() const {
         d.stq_dq_bytes = 2ull * (3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff_exp * 2ull) + (32ull << 20);
     }
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_);
+    d.attn_dense_row_bytes = kAttnDenseRowBytes;
     d.attn_token_bytes = attn_batch_token_bytes();
     return d;
 }
