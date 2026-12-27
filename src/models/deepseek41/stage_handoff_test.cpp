@@ -85,7 +85,6 @@ void test_commit_and_reset() {
 }
 
 void test_cache_cut(int cut) {
-    assert(!Layout::make(0, 2, 1024, cut));
     const auto original = Layout::make(0, 1, 1024);
     const auto candidate = Layout::make(0, 1, 1024, cut);
     assert(original && candidate && candidate->mix_slot() == ((cut - 1) & 1));
@@ -111,8 +110,61 @@ void test_cache_cut(int cut) {
     assert(ticket && seq->commit(*ticket) && seq->next_pos() == 1);
 }
 
+void test_stage_batches() {
+    for (int cut = 1; cut < 40; ++cut) {
+        const auto single = *Layout::make(0, 1, 262144, cut);
+        auto cursor = *Cursor::make(262144, cut);
+        for (const int n : {52, 1, 256, 31, 1, 1024}) {
+            const int64_t start = cursor.next_pos();
+            const auto batch = *Layout::make(start, n, 262144, cut);
+            assert(batch.cache_bytes() == n * single.cache_bytes());
+            assert(batch.wire_bytes() == n * single.wire_bytes());
+            assert(batch.deltas() == n * ds::stage_handoff::delta_bytes(cut));
+            assert(batch.wire_bytes() <= (96u << 20));
+            const auto ticket = cursor.begin(batch);
+            assert(ticket && cursor.commit(*ticket) && cursor.next_pos() == start + n);
+        }
+    }
+    assert(!Layout::make(1024 - 51, 52, 1024, 24));
+}
+
+void test_workspace_slices() {
+    namespace sh = ds::stage_handoff;
+    // A producer and a consumer using different chunk sizes must agree on every column.
+    for (int cut : {1, 11, 20, 24, 39}) {
+        constexpr int rows = 513;
+        const auto batch = *Layout::make(17, rows, 262144, cut);
+        std::vector<uint8_t> payload(batch.wire_bytes(), 0);
+        assert(!batch.window(payload, -1, 1) && !batch.window(payload, 0, 0) &&
+               !batch.window(payload, rows - 1, 2) && !batch.window(std::span(payload).first(1), 0, 1));
+        const auto one = *Layout::make(0, 1, 262144, cut);
+        for (int step : {512, 256}) {
+            for (int off = 0; off < rows; off += step) {
+                const int n = std::min(rows - off, step);
+                auto w = batch.window(payload, off, n);
+                assert(w && w->layers == (size_t) ((cut <= 1) + (cut <= 14)));
+                auto visit = [&](std::span<uint8_t> field, size_t pitch, int id) {
+                    assert(field.size() == n * pitch);
+                    if (!pitch) return;
+                    for (int i = 0; i < n; ++i) {
+                        const auto v = (uint8_t) ((off + i) * 7 + id);
+                        if (step == 512) field[i * pitch] = v;
+                        else assert(field[i * pitch] == v);
+                    }
+                };
+                visit(w->residuals, one.bytes().residuals, 1);
+                visit(w->previous_mix, one.bytes().previous_mix, 2);
+                visit(w->deltas, one.deltas(), 3);
+                for (size_t k = 0; k < w->layers; ++k) visit(w->engram[k], sh::kEngramBytes, (int) k + 4);
+            }
+        }
+    }
+}
+
 int main() {
     test_wire();
+    test_workspace_slices();
+    test_stage_batches();
     test_commit_and_reset();
     assert(!ds::stage_handoff::supported_cut(21.5) && !Layout::make(0, 1, 1024, 40));
     for (int cut = 21; cut < 40; ++cut) test_cache_cut(cut);

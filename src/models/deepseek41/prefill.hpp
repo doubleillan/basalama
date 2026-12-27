@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,9 @@ public:
     /// that layer's compressor. `hist` is the session's token history (extended here).
     virtual bool run(const int32_t* tokens, int n, int64_t pos0, int64_t rows_after, std::vector<int32_t>& hist,
                      std::string& err, const int32_t* next_tokens = nullptr, int next_n = 0) = 0;
+    /// Exactly one stage-local chunk. The front fills the wire frame, the rear consumes it.
+    virtual bool run_stage(std::span<const int32_t> tokens, int64_t pos, std::span<uint8_t> wire,
+                           std::vector<int32_t>& hist, std::string& err) = 0;
     /// The last run left rows short of the last layers.
     virtual bool left_rows() const = 0;
     /// The same for n rows of input embeddings [n][n_embd] (an encoded picture) in place of token embeddings. The

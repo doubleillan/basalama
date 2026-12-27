@@ -11,6 +11,7 @@ import argparse
 import base64
 import binascii
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 import ipaddress
@@ -35,6 +36,7 @@ else:
 
 LINK_PROTOCOL = 1
 MAX_FRAME = 32 * 1024 * 1024
+MAX_BATCH_BYTES = 96 * 1024 * 1024  # total across individually authenticated frames
 MAX_ROW = 512 * 1024
 MAX_TOKEN = 2**31 - 1
 MAX_PREFILL = 32
@@ -154,6 +156,7 @@ class NativeStage:
         from .expert_activity import ExpertActivity
         self.expert_activity = ExpertActivity()
         self.expert_activity_supported = False
+        self.batch_bytes = False
         with phase("native_spawn"):
             self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                             env=_stage_process_env(command))
@@ -184,7 +187,7 @@ class NativeStage:
                 if caps:
                     try:
                         cap_parts = [int(x) for x in caps[5:].split(",")]
-                        require(len(cap_parts) in (2, 3, 4, 5, 6, 7), "invalid native capabilities")
+                        require(2 <= len(cap_parts) <= 8, "invalid native capabilities")
                         self.sampler = bool(exact_int(cap_parts[0], 0, 1))
                         self.prefill = exact_int(cap_parts[1], 1, MAX_PREFILL)
                         if len(cap_parts) >= 3:
@@ -197,6 +200,8 @@ class NativeStage:
                             self.verify_commit = bool(exact_int(cap_parts[5], 0, 1))
                         if len(cap_parts) >= 7:
                             self.commit_piggyback = bool(exact_int(cap_parts[6], 0, 1))
+                        if len(cap_parts) >= 8:
+                            self.batch_bytes = bool(exact_int(cap_parts[7], 0, 1))
                     except ValueError:
                         raise StageError("invalid native capabilities") from None
                 if len(fields) == 6 and fields[1] == "1":
@@ -206,8 +211,11 @@ class NativeStage:
                         raise StageError("invalid native shape") from None
                     require(0 <= lo < hi and 0 < width <= MAX_ROW and context > 0, "invalid native shape")
                     self.segments = [(lo, hi)]
+                    if self.batch_bytes:
+                        require(32 <= self.batch_prefill and width * self.batch_prefill <= MAX_BATCH_BYTES,
+                                "invalid native batch geometry")
                     self.shape = dict(lo=lo, hi=hi, width=width, context=context)
-                elif len(fields) == 5 and fields[1] == "2":
+                elif len(fields) == 5 and fields[1] == "2" and not self.batch_bytes:
                     try:
                         segs = []
                         prev = 0
@@ -240,7 +248,20 @@ class NativeStage:
                 raw = self.process.stdout.readline(MAX_FRAME)
                 if not raw or not raw.endswith(b"\n"):
                     break
-                if raw.startswith(b"STAGE_"):
+                if self.batch_bytes and raw.startswith(b"STAGE_BATCH_PREFILL ") and raw.rstrip().endswith(b" raw"):
+                    fields = raw.split()
+                    if len(fields) != 4 or not fields[2].isdigit() or len(fields[2]) > 4:
+                        break
+                    count = int(fields[2])
+                    if self.stage != 1 or not 1 <= count <= self.batch_prefill:
+                        break
+                    size = count * self.shape["width"]
+                    payload = self.process.stdout.read(size)
+                    if len(payload) != size:
+                        break
+                    self.lines.put((raw.decode("ascii").strip(), payload))
+                    del payload
+                elif raw.startswith(b"STAGE_"):
                     self.lines.put(raw.decode("ascii").strip())
                 elif raw.strip() == b"INFO placement=1":
                     self.expert_activity.control.ready.set()
@@ -272,7 +293,8 @@ class NativeStage:
         if line is None and name == "STAGE_READY":
             mark("native_ready_eof", "failed")
         require(line is not None, "native stage exited")
-        require(line.split(" ", 1)[0] == name, "unexpected native reply")
+        header = line[0] if isinstance(line, tuple) else line
+        require(header.split(" ", 1)[0] == name, "unexpected native reply")
         return line
 
     def _write_loop(self):
@@ -281,8 +303,13 @@ class NativeStage:
             if payload is None:
                 return
             try:
-                self.process.stdin.write(payload)
+                if isinstance(payload, tuple):
+                    self.process.stdin.write(payload[0])
+                    self.process.stdin.write(payload[1])
+                else:
+                    self.process.stdin.write(payload)
                 self.process.stdin.flush()
+                del payload
                 self._write_done.put(None)
             except (OSError, ValueError) as exc:
                 self._write_done.put(exc)
@@ -299,7 +326,8 @@ class NativeStage:
         require(not self.broken, "native stage requires restart")
         try:
             # Persistent writer thread avoids per-command OS thread creation while keeping writes bounded.
-            self._write_q.put(command.encode("ascii") + b"\n", timeout=self.timeout)
+            outbound = command if isinstance(command, tuple) else command.encode("ascii") + b"\n"
+            self._write_q.put(outbound, timeout=self.timeout)
             failure = self._write_done.get(timeout=self.timeout)
             if failure:
                 raise failure
@@ -461,13 +489,24 @@ class NativeStage:
         self.flush_deferred_commits(seg_idx)
         _prefill_rows(pos, tokens, self.shape["context"], self.batch_prefill)
         encoded = " ".join(map(str, tokens))
-        fields = self._call(f"BATCH_PREFILL {seg_idx} {pos} {len(tokens)} {encoded} {hidden}",
-                            "STAGE_BATCH_PREFILL").split()
+        cmd = f"BATCH_PREFILL {seg_idx} {pos} {len(tokens)} {encoded} "
+        if self.batch_bytes and emits_token:
+            valid_batch_hidden(hidden, len(tokens) * self.shape["width"])
+            request = ((cmd + "raw\n").encode("ascii"), hidden)
+        else:
+            require(not self.batch_bytes or hidden == "-", "invalid front batch payload")
+            request = cmd + hidden
+        response = self._call(request, "STAGE_BATCH_PREFILL")
+        line, data = response if isinstance(response, tuple) else (response, None)
+        fields = line.split()
         require(len(fields) == 4 and fields[1:3] == [str(pos), str(len(tokens))],
                 "native batch prefill position mismatch")
         if emits_token:
-            require(fields[3] == "-", "invalid native batch prefill reply")
+            require(fields[3] == "-" and data is None, "invalid native batch prefill reply")
             return "-"
+        if self.batch_bytes:
+            require(fields[3] == "raw", "missing binary batch reply")
+            return valid_batch_hidden(data, len(tokens) * self.shape["width"])
         return valid_batch_hidden(fields[3])
 
     def verify_segment(self, seg_idx, pos, tokens, hidden="-", *, emits_token=False):
@@ -551,7 +590,11 @@ class NativeStage:
         self.writer.join(timeout=1)
 
 
-def valid_batch_hidden(value):
+def valid_batch_hidden(value, byte_count=None):
+    if byte_count is not None:
+        require(type(value) is bytes and 0 < len(value) == byte_count <= MAX_BATCH_BYTES,
+                "invalid binary batch hidden-state size")
+        return value
     require(isinstance(value, str) and value.startswith("b:") and 2 < len(value) <= MAX_FRAME,
             "invalid batch hidden-state size")
     try:
@@ -609,10 +652,73 @@ def frame_write(sock, payload, timeout):
     sock.sendall(struct.pack("!I", len(payload)) + payload)
 
 
+# The JSON request signs the total length. Each body frame is independently
+# bound to that request, direction, connection, sequence and byte offset.
+def _batch_mac(key, nonce, tag, header_mac, offset, block):
+    digest = hmac.new(key, nonce + tag + b"batch" + header_mac + struct.pack("!I", offset), "sha256")
+    digest.update(block)
+    return digest.digest()
+
+
+def _batch_blocks(size):
+    if type(size) is not int or not 0 < size <= MAX_BATCH_BYTES:
+        raise _PeerFrameError("binary batch size out of bounds")
+    for pos in range(0, size, MAX_FRAME - 32):
+        yield pos, min(size - pos, MAX_FRAME - 32)
+
+
+def _batch_read(sock, size, key, nonce, tag, header_mac, timeout):
+    deadline = time.monotonic() + timeout
+
+    def fill(view):
+        while view:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _PeerFrameTimeout("binary batch timed out")
+            sock.settimeout(remaining)
+            count = sock.recv_into(view)
+            if not count:
+                raise _PeerEOF(at_frame_boundary=False)
+            view = view[count:]
+
+    # Receive each authenticated fragment straight into its final position. The
+    # signed size is bounded by _batch_blocks before the first allocation.
+    result = None
+    header = bytearray(36)
+    for offset, length in _batch_blocks(size):
+        fill(memoryview(header))
+        if struct.unpack_from("!I", header)[0] != length + 32:
+            raise _PeerFrameError("binary batch frame length mismatch")
+        if result is None:
+            result = bytearray(size)
+        block = memoryview(result)[offset:offset + length]
+        fill(block)
+        if not hmac.compare_digest(header[4:], _batch_mac(key, nonce, tag, header_mac, offset, block)):
+            raise _PeerAuthError("authentication failed")
+    return bytes(result)
+
+
 def signed_send(sock, value, key, nonce, tag, timeout):
+    payload = None
+    if value.get("op") == "batch_prefill" and type(value.get("hidden")) is bytes:
+        payload = memoryview(value["hidden"])
+        if not tag.startswith(b"Q") or not 0 < len(payload) <= MAX_BATCH_BYTES:
+            raise _PeerFrameError("invalid binary batch request")
+        value = dict(value, hidden={"bytes": len(payload)})
     body = json.dumps(value, separators=(",", ":")).encode()
     mac = hmac.digest(key, nonce + tag + body, "sha256")
     frame_write(sock, mac + body, timeout)
+    if payload is not None:
+        deadline = time.monotonic() + timeout
+        for offset, length in _batch_blocks(len(payload)):
+            block = payload[offset:offset + length]
+            signature = _batch_mac(key, nonce, tag, mac, offset, block)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _PeerFrameTimeout("binary batch timed out")
+            sock.settimeout(remaining)
+            sock.sendall(struct.pack("!I", length + 32) + signature)
+            sock.sendall(block)
 
 
 def signed_read(sock, key, nonce, tag, timeout):
@@ -624,6 +730,10 @@ def signed_read(sock, key, nonce, tag, timeout):
     value = json.loads(raw[32:])
     if not isinstance(value, dict):
         raise _PeerFrameError("invalid message")
+    if value.get("op") == "batch_prefill" and type(value.get("hidden")) is dict:
+        if not tag.startswith(b"Q") or value["hidden"].keys() != {"bytes"}:
+            raise _PeerFrameError("invalid binary batch request")
+        value["hidden"] = _batch_read(sock, value["hidden"]["bytes"], key, nonce, tag, raw[:32], timeout)
     return value
 
 
@@ -878,7 +988,8 @@ class StageWorker:
                 require(req["hidden"] == "-", "invalid hidden-state encoding")
                 hidden = "-"
             else:
-                hidden = valid_batch_hidden(req["hidden"])
+                raw_size = len(tokens) * self.identity["width"] if getattr(self.native, "batch_bytes", False) else None
+                hidden = valid_batch_hidden(req["hidden"], raw_size)
         elif op == "verify":
             require(req.keys() == common | {"id", "seg", "pos", "tokens", "hidden"} and self.identity.get("verify") is True,
                     "invalid verify request")
@@ -1502,6 +1613,9 @@ def _generate(coordinator, prompt, count, stop, check_cancel, sampling, *,
         require(coordinator.sampler, SAMPLER_UNAVAILABLE)
     pos, end = 0, len(prompt) - 1
     bp_limit = getattr(coordinator, "batch_prefill_limit", 0)
+    if bp_limit >= 32 and end > bp_limit and getattr(coordinator, "overlap_prefill", False):
+        coordinator.prefill_batches(prompt, end, check_cancel)
+        pos = coordinator.pos
     while pos < end:
         if check_cancel:
             check_cancel()
@@ -1848,6 +1962,7 @@ class PipelineCoordinator:
 class Coordinator:
     def __init__(self, native, peer, model, layers, cut):
         self.native, self.peer = native, peer
+        self.overlap_prefill = False
         local = native.shape
         require(native.stage == 1 and local["lo"] == 0 and local["hi"] == cut and 0 < cut < layers,
                 "wrong coordinator range")
@@ -1916,18 +2031,56 @@ class Coordinator:
     def configure_sampler(self, settings):
         require(self._op("sampler", pos=self.pos, settings=settings) == {"configured": True}, "invalid sampler reply")
 
+    def _batch_front(self, pos, tokens):
+        _prefill_rows(pos, tokens, self.context, self.batch_prefill_limit)
+        hidden = self.native.batch_prefill_segment(0, pos, tokens)
+        size = len(tokens) * self.native.shape["width"] if getattr(self.native, "batch_bytes", False) else None
+        return valid_batch_hidden(hidden, size)
+
+    def _batch_rear(self, tokens, hidden):
+        reply = self._op("batch_prefill", seg=0, pos=self.pos, tokens=tokens, hidden=hidden)
+        require(reply.keys() == {"hidden"} and reply["hidden"] == "-", "invalid worker batch prefill reply")
+        self.pos += len(tokens)
+
     def batch_prefill(self, tokens):
         require(not self.closed and not self.poisoned and self.batch_prefill_limit >= 32,
                 "session closed, poisoned, or batch_prefill unsupported")
-        _prefill_rows(self.pos, tokens, self.context, self.batch_prefill_limit)
         try:
-            hidden = valid_batch_hidden(self.native.batch_prefill_segment(0, self.pos, tokens))
-            reply = self._op("batch_prefill", seg=0, pos=self.pos, tokens=tokens, hidden=hidden)
-            require(reply.keys() == {"hidden"} and reply["hidden"] == "-", "invalid worker batch prefill reply")
+            self._batch_rear(tokens, self._batch_front(self.pos, tokens))
         except BaseException:
             self.poisoned = True
             raise
-        self.pos += len(tokens)
+
+    def prefill_batches(self, prompt, end, check_cancel):
+        """Run at most one local chunk ahead. Only the caller owns the peer and its replay cursor."""
+        cap = self.batch_prefill_limit
+        require(not self.closed and not self.poisoned and self.pos == 0 and cap >= 32 and cap < end < len(prompt),
+                "invalid pipelined prefill")
+        # Balance the last two chunks too, so a one-token remainder never needs a sampled STEP.
+        chunks = (end + cap - 1) // cap
+        size = (end + chunks - 1) // chunks
+        try:
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="stage-prompt") as pool:
+                if check_cancel:
+                    check_cancel()
+                tokens = prompt[:size]
+                future = pool.submit(self._batch_front, 0, tokens)
+                while True:
+                    hidden = future.result()
+                    if check_cancel:
+                        check_cancel()
+                    ahead = self.pos + len(tokens)
+                    following = prompt[ahead:min(end, ahead + size)]
+                    if following:
+                        future = pool.submit(self._batch_front, ahead, following)
+                    self._batch_rear(tokens, hidden)
+                    if not following:
+                        break
+                    tokens = following
+        except BaseException:
+            # The executor is joined before reset or release can touch the advanced front.
+            self.poisoned = True
+            raise
 
     def prefill(self, tokens):
         require(not self.closed and not self.poisoned, "session closed or poisoned")

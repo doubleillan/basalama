@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <cstdio>
 #include <istream>
 #include <sstream>
@@ -61,6 +62,33 @@ inline std::string_view stage_field(std::istringstream& command) {
     text = text.substr(first, text.find_last_not_of(ws) - first + 1);
     for (unsigned char c : text) if (c <= ' ') return {};
     return text;
+}
+
+// STEP and the short PREFILL share the legacy hex format. Batches travel as raw
+// bytes after a bounded command header so marker bytes cannot split the stream.
+inline void stage_encode(std::span<const uint8_t> bytes, std::string& out) {
+    constexpr char hex[] = "0123456789abcdef";
+    out.resize(2 * bytes.size());
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        out[2*i] = hex[bytes[i] >> 4];
+        out[2*i+1] = hex[bytes[i] & 15];
+    }
+}
+
+inline bool stage_decode(std::string_view in, std::span<uint8_t> bytes) {
+    if (in.size() != 2 * bytes.size()) return false;
+    auto digit = [](char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        const int a = digit(in[2*i]), b = digit(in[2*i+1]);
+        if (a < 0 || b < 0) return false;
+        bytes[i] = (uint8_t) (16*a+b);
+    }
+    return true;
 }
 
 } // namespace basalt::model

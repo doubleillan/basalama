@@ -53,7 +53,8 @@ def split_capabilities(row=None):
     """Advertise only confirmed rear capabilities. Manager diagnostic prompts remain greedy."""
     return {"decode": "sampled" if row and row.get("sampler") is True else "greedy", "stream": False, "speculative": False, "vision": False,
             "live_pause": False, "exact_resume": False, "live_input": False,
-            "thinking_budget": False, "expert_telemetry": False}
+            "thinking_budget": False, "expert_telemetry": False,
+            "batch_prefill": row.get("batch_prefill", 0) if row else 0}
 
 
 def _integer(value, lo: int, hi: int, name: str) -> int:
@@ -174,7 +175,7 @@ def stage_engine_options(command, model, settings, layers, cache, *, legacy, rea
     arch = model["arch"]
     experts = model.get("expert_count")
     if arch == "deepseek41" and not legacy:
-        # Native stages process one handoff row per step and cannot use a solo suffix drafter.
+        # Prompt batches do not enable a solo suffix drafter for distributed decode.
         command += ["--suffix-draft", "0"]
     if settings.expert_profile is not None and arch not in {"deepseek41", "qwen4exp"}:
         raise ValueError("이 분산 경로는 전문가 순위 파일을 사용하지 않습니다.")
@@ -999,6 +1000,8 @@ class ManagerNativeSplit:
             peer.timeout = 130
             try:
                 coordinator = resources.enter_context(_split_session(native, peer, peer_model_id, layers, s.cut))
+                if arch == "deepseek41":
+                    coordinator.overlap_prefill = True
                 yield ready, coordinator, tok, tokens, stop, starts
             finally:
                 if can_cache_front and getattr(native, "broken", False):

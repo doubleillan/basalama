@@ -97,13 +97,9 @@ public:
         (void) pos; (void) n_tokens; (void) stream; (void) err;
         return true;
     }
-    /// Private stage cache delta at the currently staged single position.
-    virtual bool export_stage_cache(int64_t, std::span<uint8_t>, void*, std::string& err) {
-        err = "stage cache export unavailable";
-        return false;
-    }
-    virtual bool import_stage_cache(int64_t, std::span<const uint8_t>, void*, std::string& err) {
-        err = "stage cache import unavailable";
+    /// The front exports a complete frame, the rear validates and installs it before its first layer.
+    virtual bool stage_cache_rows(int64_t, int, std::span<uint8_t>, bool, void*, std::string& err) {
+        err = "stage cache handoff unavailable";
         return false;
     }
     /// The rows of the last window before `next_pos` join the carried state; the rest leave no trace.

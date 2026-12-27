@@ -13,6 +13,7 @@
 #include "basalt/artifact/dequant.hpp"
 #include "models/deepseek41/engram_rows.hpp"
 #include "models/deepseek41/handoff_layout.hpp"
+#include "models/deepseek41/stage_handoff.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -31,6 +32,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -218,6 +220,19 @@ public:
         left_rows_ = cut_ > pos0;
         return run_rows(tokens, nullptr, n, pos0, hist, err, next_tokens, next_n);
     }
+    bool run_stage(std::span<const int32_t> tokens, int64_t pos, std::span<uint8_t> wire,
+                   std::vector<int32_t>& hist, std::string& err) override {
+        const int cut = m_.tier_lo() ? m_.tier_lo() : m_.tier_layers();
+        const auto shape = stage_handoff::Layout::make(pos, (int) tokens.size(), m_.context(), cut);
+        if (!m_.network_stage() || nc_ != 1 || !shape || shape->wire_bytes() != wire.size() ||
+            shape->rows() > stage_handoff::kBatchRows) {
+            err = "deepseek41: invalid network prompt frame";
+            return false;
+        }
+        cut_ = 0;   // every position is needed by the next stage
+        return run_rows(tokens.data(), nullptr, shape->rows(), pos, hist, err, nullptr, 0, wire, &*shape);
+    }
+
     bool run_embeddings(const float* rows, int n, int64_t pos0, std::vector<int32_t>& hist, std::string& err) override {
         cancel_ahead();
         cut_ = 0;
@@ -322,7 +337,8 @@ public:
     }
 
     bool run_rows(const int32_t* tokens, const float* embd, int n, int64_t pos0, std::vector<int32_t>& hist,
-                  std::string& err, const int32_t* next_tokens = nullptr, int next_n = 0) {
+                  std::string& err, const int32_t* next_tokens = nullptr, int next_n = 0, std::span<uint8_t> wire = {},
+                  const stage_handoff::Layout* layout = nullptr) {
         if (pos0 == 0) {
             cancel_ahead();
             hist.clear();
@@ -347,8 +363,17 @@ public:
                     next_T = std::min(cap_, next_n);
                 }
             }
+            stage_handoff::Window window;
+            if (layout) {
+                const auto slice = layout->window(wire, off, T);
+                if (!slice) {
+                    err = "deepseek41: invalid prompt subrange";
+                    return false;
+                }
+                window = *slice;
+            }
             if (!chunk(tokens ? tokens + off : nullptr, embd ? embd + (size_t) off * g_.n_embd : nullptr, T, pos0 + off,
-                       off, hist, next_ptr, next_T)) {
+                       off, hist, next_ptr, next_T, window)) {
                 sync_streams();   // the layer ticks queued so far still point at this object
                 err = err_.empty() ? "deepseek41: prefill failed" : err_;
                 return false;
@@ -448,9 +473,11 @@ private:
         const size_t nr = (size_t) T * (size_t) n_cols;
         const size_t piece = (size_t) (prefillp::kEngramRows / 2) * (size_t) n_cols;   // rows one host piece holds
         float* const base = host_->engram_rows;
-        cur.open[k] = 0;
         const auto io0 = std::chrono::steady_clock::now();
-        if (!m_.engram_reader().collect(cur.tickets[k], err_)) return false;
+        if (cur.open[k]) {
+            cur.open[k] = 0;
+            if (!m_.engram_reader().collect(cur.tickets[k], err_)) return false;
+        }
         t.io += ms_since(io0, std::chrono::steady_clock::now());
         const size_t raw_bytes = nr * en.row_bytes;
         DS_CUDA(cudaStreamWaitEvent(cd.stage_st, cd.stage_free, 0));
@@ -583,8 +610,12 @@ private:
     // `embd` set: the chunk is input embeddings, not tokens (picture rows).
     // `next` and `next_T`: the chunk after this one, whose Engram reads start now.
     bool chunk(const int32_t* tokens_in, const float* embd, int T, int64_t pos0, int off, std::vector<int32_t>& hist,
-               const int32_t* next, int next_T) {
+               const int32_t* next, int next_T, const stage_handoff::Window& wire) {
         const size_t n = (size_t) g_.n_embd;
+        const bool network = !wire.residuals.empty();
+        const int first = network ? m_.tier_lo() : 0;
+        const int end = network ? first + m_.tier_layers() : g_.n_layers;
+        const auto deltas = wire.deltas;
         std::string err;
         const std::vector<int32_t> dead((size_t) (embd ? T : 0), -1);
         const int32_t* tokens = embd ? dead.data() : tokens_in;
@@ -598,8 +629,14 @@ private:
             }
         } rollback{hist, hist_before, false};
 
-        // embeddings, repeated into the four streams, kEmbedRows tokens at a time (the first layer is card 0's)
-        {
+        // Rear begins with the residual streams and the PRE mix produced by the last front FFN.
+        float* pre_prev = nullptr;
+        if (first) {
+            pre_prev = cd_[0].coef_f[hc_handoff_mix_slot(first)];
+            if (!deltas.empty() && !op_[0]->stage_cache_rows(pos0, T, deltas, true, st_[0], err)) return fail(err);
+            DS_CUDA(cudaMemcpyAsync(cd_[0].x, wire.residuals.data(), wire.residuals.size(), cudaMemcpyHostToDevice, st_[0]));
+            DS_CUDA(cudaMemcpyAsync(pre_prev, wire.previous_mix.data(), wire.previous_mix.size(), cudaMemcpyHostToDevice, st_[0]));
+        } else {
             core::OnDevice here(dev_[0]);
             const int rows = prefillp::kEmbedRows;
             float* const emb = host_->embed.data();
@@ -628,7 +665,17 @@ private:
             EngramReads* r;
             ~Close() { s->finish_reads(*r); }
         } close_reads{this, &cur};
-        if (!en.layers.empty() && !embd) {
+        if (first) {
+            // Only the front owns the hash and the reader. The selected IQ4_NL blocks are already in layer order.
+            cur.set = 0;
+            cur.open.assign(en.layers.size(), 0);
+            if (wire.layers != en.layers.size()) return fail("invalid prompt Engram layer count");
+            for (size_t k = 0; k < en.layers.size(); ++k) {
+                const size_t bytes = (size_t) T * n_cols * en.row_bytes;
+                if (bytes != wire.engram[k].size() || bytes > host_->engram_layer) return fail("invalid prompt Engram payload");
+                std::memcpy(raw(cur, k), wire.engram[k].data(), bytes);
+            }
+        } else if (!en.layers.empty() && !embd) {
             const uint64_t cur_hash = engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
             if (ahead_.pos0 == pos0 && ahead_.T == T && ahead_.hash == cur_hash) {
                 cur = std::move(ahead_);
@@ -644,14 +691,14 @@ private:
         // rows before `cut` stop at layer yl's compressor; with every row before it the chunk ends there
         const int yl = skip_layer();
         const int cut = yl > 0 && cut_ > pos0 ? (int) std::min<int64_t>(cut_ - pos0, T) : 0;
-        const int n_run = cut == T ? yl + 1 : g_.n_layers;
+        const int n_run = cut == T ? yl + 1 : end;
         {
-            std::vector<int> layer_tokens((size_t) (cut == T ? yl : g_.n_layers));
+            std::vector<int> layer_tokens((size_t) (cut == T ? yl : end));
             for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0);
             // the FFNs take their card's layers in its order: card 0's entries are layer 0 up, card 1's the cut up
             const size_t n0 = std::min(layer_tokens.size(), nc_ > 1 ? (size_t) xcut_ : layer_tokens.size());
-            if (cd_[0].ffn && n0 > 0)
-                cd_[0].ffn->chunk_layers(std::vector<int>(layer_tokens.begin(), layer_tokens.begin() + (ptrdiff_t) n0));
+            if (cd_[0].ffn && n0 > (size_t) first)
+                cd_[0].ffn->chunk_layers(std::vector<int>(layer_tokens.begin() + first, layer_tokens.begin() + (ptrdiff_t) n0));
             if (nc_ > 1 && cd_[1].ffn && layer_tokens.size() > (size_t) xcut_)
                 cd_[1].ffn->chunk_layers(std::vector<int>(layer_tokens.begin() + xcut_, layer_tokens.end()));
         }
@@ -678,12 +725,11 @@ private:
             const size_t nk = next_unstaged();
             if (nk >= en.layers.size() || en.layers[nk] == il) return true;
             const int c = m_.card_of(en.layers[nk]);
-            if (held[c] || !m_.engram_reader().ready(cur.tickets[nk])) return true;
+            if (held[c] || (cur.open[nk] && !m_.engram_reader().ready(cur.tickets[nk]))) return true;
             if (!stage_one(nk)) return false;
             held[c] = true;
             return true;
         };
-        float* pre_prev = nullptr;
         HcArgs hca;
         hca.n_embd = (int) n;
         hca.rms_eps = 1e-20f;
@@ -705,7 +751,7 @@ private:
 
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
         ticks_.resize((size_t) n_run);
-        for (int il = 0; il < n_run; ++il) {
+        for (int il = first; il < n_run; ++il) {
             const int card = m_.card_of(il);
             core::OnDevice here(dev_[(size_t) card]);
             Card& cd = cd_[(size_t) card];
@@ -799,6 +845,22 @@ private:
                 cudaLaunchHostFunc(st, &PrefillImpl::tick, &ticks_[(size_t) il]);
             }
         }
+        if (network && !first) {
+            DS_CUDA(cudaMemcpyAsync(wire.residuals.data(), cd_[0].x, wire.residuals.size(), cudaMemcpyDeviceToHost, st_[0]));
+            DS_CUDA(cudaMemcpyAsync(wire.previous_mix.data(), pre_prev, wire.previous_mix.size(), cudaMemcpyDeviceToHost, st_[0]));
+            size_t out = 0;
+            for (size_t k = 0; k < en.layers.size(); ++k) {
+                if (en.layers[k] < end) continue;
+                const size_t bytes = (size_t) T * n_cols * en.row_bytes;
+                if (out >= wire.layers || bytes != wire.engram[out].size() || bytes > host_->engram_layer || !cur.open[k])
+                    return fail("invalid front prompt Engram rows");
+                cur.open[k] = 0;
+                if (!m_.engram_reader().collect(cur.tickets[k], err_)) return false;
+                std::memcpy(wire.engram[out++].data(), raw(cur, k), bytes);
+            }
+            if (out != wire.layers) return fail("missing front prompt Engram rows");
+            if (!deltas.empty() && !op_[0]->stage_cache_rows(pos0, T, deltas, true, st_[0], err)) return fail(err);
+        }
         DS_CUDA(cudaStreamSynchronize(st_[0]));
         if (nc_ > 1) DS_CUDA(cudaStreamSynchronize(st_[1]));
         auto elapsed_ms = [](cudaEvent_t a, cudaEvent_t b) -> float {
@@ -817,7 +879,7 @@ private:
         if (chunk_done && !chunk_done(T, pos0, err)) return fail(err);
         {
             float attn_ms = 0, ffn_ms = 0, all_ms = 0;
-            for (int il = 0; il < n_run; ++il) {
+            for (int il = first; il < n_run; ++il) {
                 attn_ms += elapsed_ms(ev_[(size_t) il * 3], ev_[(size_t) il * 3 + 1]);
                 ffn_ms += elapsed_ms(ev_[(size_t) il * 3 + 1], ev_[(size_t) il * 3 + 2]);
             }
@@ -826,13 +888,14 @@ private:
             all_ms = elapsed_ms(ev_.back(), ev_[(size_t) last0 * 3 + 2]);
             // the first layer also carries the one-time tier load; the rest scale to a whole pass
             float rest_ms = all_ms;
-            if (last0 > 0) rest_ms = elapsed_ms(ev_[2], ev_[(size_t) last0 * 3 + 2]);
+            if (last0 > first) rest_ms = elapsed_ms(ev_[(size_t) first * 3 + 2], ev_[(size_t) last0 * 3 + 2]);
             if (nc_ > 1 && n_run > xcut_) {
                 const float t = elapsed_ms(ev_in_, ev_[(size_t) (n_run - 1) * 3 + 2]);
                 all_ms += t;
                 rest_ms += t;
             }
-            const float pass_ms = n_run > 1 ? rest_ms * (float) n_run / (float) (n_run - 1) : all_ms;
+            const int ran = n_run - first;
+            const float pass_ms = ran > 1 ? rest_ms * (float) ran / (float) (ran - 1) : all_ms;
             char far_note[48] = "";   // not `far`: a macro on Windows
             if (cut > 0) std::snprintf(far_note, sizeof far_note, ", %d of them to layer %d", cut, yl);
             basalt::log::info("basalt deepseek41", "prefill chunk of %d tokens%s: attention %.0f ms, ffn %.0f ms, engram %.0f ms "

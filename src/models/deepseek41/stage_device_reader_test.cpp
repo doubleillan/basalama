@@ -127,6 +127,44 @@ void check_compression_metadata() {
     assert(!ds::stage_meta::compression_ratios(&raw));
 }
 
+void check_cache_batch() {
+    using namespace ds::stage_cache;
+    ReplicaCursor cursor;
+    assert(cursor.commit(0, 52) && cursor.ready(52));
+    assert(!cursor.commit(51, 2) && !cursor.commit(52, 0) && !cursor.commit(52, 1048576));
+    assert(cursor.commit(52, 256) && cursor.commit(308) && cursor.ready(309));
+    cursor.reset();
+    assert(cursor.ready(0));
+    for (int ratio : {1, 2}) {
+        for (int pos : {0, 1, 17, 255}) {
+            for (int count : {1, 2, 3, 31, 52, 256, 1024}) {
+                const Rows frame{pos, count, ratio};
+                std::vector<uint8_t> data(frame.stride() * count, 0xff);
+                int complete = 0;
+                for (int t = 0; t < count; ++t) {
+                    const int visible = (pos + t + 1) / ratio;
+                    if ((pos + t + 1) % ratio == 0) {
+                        assert(t == frame.first_complete() + ratio * complete);
+                        assert(visible - 1 == frame.first_cache_row() + complete);
+                        ++complete;
+                    }
+                    const int32_t last = visible - 1, zero = 0;
+                    auto* row = data.data() + t * frame.stride();
+                    std::memcpy(row + Tail::kSelectedOffset, &last, 4);
+                    if (ratio == 1) std::memcpy(row + Tail::kCandidateCountOffset, &zero, 4);
+                }
+                assert(frame.complete_count() == complete && frame.validate(data));
+                assert(!frame.validate(std::span<const uint8_t>(data).subspan(1)));
+                // A middle position cannot select a row made visible only later in this frame.
+                const int t = count / 2;
+                const int32_t future = (pos + t + 1) / ratio;
+                std::memcpy(data.data() + t * frame.stride() + Tail::kSelectedOffset, &future, 4);
+                assert(!frame.validate(data));
+            }
+        }
+    }
+}
+
 void check_cache_tail() {
     using namespace ds::stage_cache;
     ReplicaCursor cursor;
@@ -164,6 +202,7 @@ void check_cache_tail() {
 int main(int argc, char** argv) {
     check_compression_metadata();
     check_cache_tail();
+    check_cache_batch();
     // Optional gate for a local generated real descriptor: headers and open only, never a payload read.
     if (argc == 2) {
         std::string err, metadata;

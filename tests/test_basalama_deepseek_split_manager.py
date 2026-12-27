@@ -28,6 +28,12 @@ class Buffer:
         del self.data[:count]
         return value
 
+    def recv_into(self, view):
+        size = min(len(self.data), len(view))
+        view[:size] = self.data[:size]
+        del self.data[:size]
+        return size
+
     def sendall(self, data):
         self.data.extend(data)
 
@@ -36,6 +42,7 @@ class InMemoryConnection:
     """Exercise the real Peer, HMAC framing and WorkerLink, without a socket."""
     def __init__(self, link, key, audit):
         self.incoming = Buffer()
+        self.outgoing = Buffer()
         self.link, self.key, self.audit = link, key, audit
         self.nonce = bytes([len(audit.connections) + 1]) * 32
         self.index = 0
@@ -49,11 +56,15 @@ class InMemoryConnection:
         pass
 
     def recv(self, count):
+        if not self.incoming.data and self.outgoing.data:
+            self._reply()
         return self.incoming.recv(count)
 
     def sendall(self, data):
-        frame = Buffer()
-        frame.sendall(data)
+        self.outgoing.sendall(data)
+
+    def _reply(self):
+        frame, self.outgoing = self.outgoing, Buffer()
         tag = struct.pack("!Q", self.index)
         req = wire.signed_read(frame, self.key, self.nonce, b"Q" + tag, 5)
         self.audit.ops.append(req["op"])
@@ -274,6 +285,36 @@ def test_deepseek_common_manager_signed_split(rig):
         assert any(prompt[lo:hi] == "<think>" for lo, hi in plain)
     assert rig.closes == [1, 2]
     assert all(s.closed for s in rig.connections)
+
+
+@pytest.mark.parametrize("rig", [24], indirect=True)
+def test_saved_deepseek_split_uses_negotiated_batch_prefill(rig, monkeypatch):
+    native = manager.NativeStage
+    monkeypatch.setattr(native, "batch_prefill", 32, raising=False)
+    monkeypatch.setattr(native, "batch_bytes", True, raising=False)
+    monkeypatch.setattr(rig.tokenizer, "encode", lambda *args, **kwargs: list(range(67)))
+    batches = {1: [], 2: []}
+
+    def batch(self, seg, pos, tokens, hidden="-", *, emits_token=False):
+        assert pos == self.pos and seg == 0
+        payload = b"".join(bytes([t]) * self.shape["width"] for t in tokens)
+        self.pos += len(tokens)
+        batches[self.stage].append((pos, len(tokens)))
+        if self.stage == 1:
+            assert hidden == "-" and not emits_token
+            return payload
+        assert hidden == payload and emits_token
+        return "-"
+
+    monkeypatch.setattr(native, "batch_prefill_segment", batch, raising=False)
+    with rig.rear() as adapter:
+        rig.link.adapter = adapter
+        result = rig.front.generate("Batch prompt", 3)
+        assert result["capabilities"]["batch_prefill"] == 32
+        assert batches[1] == batches[2] == [(0, 22), (22, 22), (44, 22)]
+        assert rig.ops.count("batch_prefill") == 3 and rig.ops.count("step") == 3
+        assert result["executed_steps"] == 69 and result["prompt_tokens"] == 67
+        assert result["text"] == "67/68/69" and adapter.owner is None
 
 
 def test_wrong_local_or_peer_identity_never_starts_front(rig):

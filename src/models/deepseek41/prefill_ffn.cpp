@@ -135,6 +135,7 @@ public:
         namespace mmq = basalt::prefill::mmq;
         all_stq_ = !m_.pack().experts.empty();
         for (const ExpertLayer& e : m_.pack().experts) {
+            if (m_.network_stage() && !e.blob_bytes) continue;   // layers owned by the other endpoint
             if (layer_is_exl3(e)) {
                 has_stq_ = true;
                 continue;
@@ -227,7 +228,7 @@ public:
             if (std::find(v.begin(), v.end(), std::make_pair(t, rows)) == v.end()) v.emplace_back(t, rows);
         };
         for (const ExpertLayer& e : m_.pack().experts) {
-            if (layer_is_exl3(e)) continue;
+            if ((m_.network_stage() && !e.blob_bytes) || layer_is_exl3(e)) continue;
             add(routed, e.gu_type, 2 * (int64_t) g_.n_ff_exp);
             add(routed, e.d_type, g_.n_embd);
         }

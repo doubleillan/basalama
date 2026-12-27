@@ -195,6 +195,31 @@ public:
             }
             return ok;
         };
+        auto prompt = [&](int64_t pos, std::span<const int32_t> tokens, std::span<uint8_t> wire) {
+            std::string err;
+            sync_rewind(pos);
+            settle_tier();
+            if (!pos) forget_tier_use();
+            open_prompt_path((int) tokens.size());
+            // The two endpoints may fit different workspace sizes for the same wire batch.
+            bool ok = ensure_positions(pos + (int64_t) tokens.size(), err);
+            if (ok && !prefill_ && !make_prefill_fit(stage_handoff::kBatchRows, err)) {
+                // Long-lived KV can crowd out the workspace. Use the normal tier loan only before any row is run.
+                err.clear();
+                short_prompt_ = false;
+                lend_tiers();
+                ok = make_prefill_fit(stage_handoff::kBatchRows, err);
+            }
+            if (ok) ok = prefill_->run_stage(tokens, pos, wire, hist_, err);
+            if (!ok) {
+                cudaStreamSynchronize(stream_);
+                basalt::log::error("basalt deepseek41 stage", "prompt at %lld: %s", (long long) pos, err.c_str());
+                return false;
+            }
+            kv_valid_ = (int64_t) hist_.size();
+            close_prompt_path();
+            return true;
+        };
         auto report = [this] {
             std::vector<uint8_t> homes;
             std::vector<uint32_t> counts;
@@ -210,7 +235,8 @@ public:
                         (unsigned long long)(card.bytes >> 20));
         }
         return model::stage_pipe(lo, hi, m_.context(), g_.n_vocab, shape->wire_bytes(), run, reset,
-                                 [this](const auto& cmd) { return placement_control(cmd); }, report);
+                                 [this](const auto& cmd) { return placement_control(cmd); }, report,
+                                 prompt, stage_handoff::kBatchRows);
     }
 
     bool init(std::string& err) {
@@ -2367,8 +2393,8 @@ private:
             }
             if (stage_handoff::needs_cache(first_layer)) {
                 std::string err;
-                if (!ops_->import_stage_cache(pos, {network_row_ + residual + mix, stage_handoff::delta_bytes(first_layer)},
-                                              stream_, err)) return fail(err);
+                if (!ops_->stage_cache_rows(pos, 1, {network_row_ + residual + mix, stage_handoff::delta_bytes(first_layer)},
+                                            false, stream_, err)) return fail(err);
             }
             DS_CUDA(cudaMemcpyAsync(x_, network_row_, residual, cudaMemcpyHostToDevice, stream_));
             DS_CUDA(cudaMemcpyAsync(coef_f_[hc_handoff_mix_slot(first_layer)], network_row_ + residual,
@@ -2508,8 +2534,8 @@ private:
                               true, err)) return fail(err);
             if (stage_handoff::needs_cache(end_layer)) {
                 std::string err;
-                if (!ops_->export_stage_cache(pos, {network_row_ + residual + mix, stage_handoff::delta_bytes(end_layer)},
-                                              stream_, err)) return fail(err);
+                if (!ops_->stage_cache_rows(pos, 1, {network_row_ + residual + mix, stage_handoff::delta_bytes(end_layer)},
+                                            false, stream_, err)) return fail(err);
             }
         }
         if (!want_out && !next && !logits_out) {

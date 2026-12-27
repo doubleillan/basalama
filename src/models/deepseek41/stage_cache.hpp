@@ -15,10 +15,12 @@ static_assert(ctxp::replica_source(31) == 20 && ctxp::replica_source(11) == 8);
 // each reader's visible limit to pos + 1; each row 0..pos must have been replaced first.
 class ReplicaCursor {
 public:
-    bool ready(int64_t pos) const { return 0 <= pos && pos < stage_handoff::kMaxContext && pos == next_; }
-    bool commit(int64_t pos) {
-        if (!ready(pos)) return false;
-        ++next_;
+    bool ready(int64_t pos, int rows = 1) const {
+        return rows > 0 && pos == next_ && pos <= stage_handoff::kMaxContext - rows;
+    }
+    bool commit(int64_t pos, int rows = 1) {
+        if (!ready(pos, rows)) return false;
+        next_ += rows;
         return true;
     }
     void reset() { next_ = 0; }
@@ -62,5 +64,28 @@ inline bool valid(std::span<const uint8_t> tail, int64_t pos, int ratio = 1) {
     }
     return true;
 }
+
+// A ratio-two group that straddles frames is copied only in the frame that finishes it.
+struct Rows {
+    int64_t pos;
+    int count;
+    int ratio;
+
+    constexpr size_t stride() const { return ratio == 1 ? Tail::kBytes : Tail::kCandidateCountOffset; }
+    constexpr int64_t first_cache_row() const { return pos / ratio; }
+    constexpr int first_complete() const { return ratio - 1 - (int) (pos % ratio); }
+    constexpr int complete_count() const { return (int) ((pos + count) / ratio - first_cache_row()); }
+
+    bool fits(size_t bytes) const {
+        return (ratio == 1 || ratio == 2) && count > 0 && count <= stage_handoff::kBatchRows &&
+               pos >= 0 && pos <= stage_handoff::kMaxContext - count && bytes == stride() * count;
+    }
+    bool validate(std::span<const uint8_t> bytes) const {
+        if (!fits(bytes.size())) return false;
+        for (int t = 0; t < count; ++t)
+            if (!valid(bytes.subspan(t * stride(), stride()), pos + t, ratio)) return false;
+        return true;
+    }
+};
 
 }  // namespace basalt::models::deepseek41::stage_cache

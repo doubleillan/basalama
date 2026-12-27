@@ -114,6 +114,11 @@ public:
         return ok;
     }
 
+    AttnSelections selections(int rows) override {
+        if (rows < 1 || rows > cap_) return {};
+        return {ids_, cand_, cand_n_};
+    }
+
     bool run(int il, int64_t pos0, int T, const float* x, float* out, void* stream, std::string& err) override {
         cudaStream_t st = (cudaStream_t) stream;
         if (pos0 + T > max_pos_ || T > cap_) {

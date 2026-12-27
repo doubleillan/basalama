@@ -25,9 +25,15 @@ struct AttnCaches {
     const RopeTable* rope = nullptr;             ///< [2]
 };
 
+struct AttnSelections {
+    int32_t *ids, *candidates, *counts;
+};
+
 class AttnBatch {
 public:
     virtual ~AttnBatch() = default;
+    /// Previous indexer's selected rows and the Level1 candidates, shared across a stage cut.
+    virtual AttnSelections selections(int rows) = 0;
     /// Attention of `layer` over T tokens at pos0.. (x: normed input [T][n_embd]; out: [T][n_embd]). Layers run in order
     /// 0..n-1 for one chunk; the layer-0 call starts a chunk.
     virtual bool run(int layer, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;

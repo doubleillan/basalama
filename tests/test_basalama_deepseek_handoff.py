@@ -47,9 +47,11 @@ class DeepseekHandoffTest(unittest.TestCase):
             delta = 11524 if cut > 20 else 0 if cut in (1, 2, 8, 14, 20) else 3328
             self.assertEqual(wire.payload_bytes, 82016 + delta + 3456 * ((cut <= 1) + (cut <= 14)))
             self.assertEqual(wire.previous_mix_slot, (cut - 1) % 2)
-            if cut != 20:
-                with self.assertRaises(ValueError):
-                    DeepseekHandoff(0, 2, 1024, cut)
+            for n in (2, 31, 52, 256):
+                batch = DeepseekHandoff(17, n, 262144, cut)
+                self.assertEqual(batch.payload_bytes, n * wire.payload_bytes)
+                self.assertEqual(batch.cache_bytes, n * wire.cache_bytes)
+                self.assertLess(4 * ((batch.payload_bytes + 2) // 3) + 8192, 32 * 1024 * 1024)
         self.assertEqual(DeepseekHandoff(0, 1, 1024, 1).engram_layers, (1, 14))
         self.assertEqual(DeepseekHandoff(0, 1, 1024, 11).cache_source, 8)
         self.assertEqual(DeepseekHandoff(0, 1, 1024, 39).selection_layer, 36)
@@ -81,4 +83,16 @@ class DeepseekHandoffTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             original.decode_parts(payload)
         with self.assertRaises(ValueError):
-            DeepseekHandoff(0, 2, 1024, 31)
+            DeepseekHandoff(1023, 2, 1024, 31)
+
+    def test_batch_wire_groups_residuals_mixes_deltas_and_engram_rows(self):
+        for cut in (1, 11, 20, 24, 39):
+            h = DeepseekHandoff(19, 3, 1024, cut)
+            residuals = b"x" * h.residual_bytes
+            mix = b"m" * h.previous_mix_bytes
+            tails = b"".join(bytes([row]) * h.delta_bytes for row in range(h.rows))
+            ple = b"".join(bytes([layer]) * (3456 * h.rows) for layer in h.engram_layers)
+            frame = h.encode(residuals, mix, cache=tails + ple)
+            self.assertEqual(tuple(h.decode_parts(frame)), (residuals, mix, tails + ple))
+            with self.assertRaises(ValueError):
+                h.decode_parts(frame[:-1])

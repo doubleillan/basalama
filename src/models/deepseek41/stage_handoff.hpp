@@ -5,6 +5,7 @@
 #include "models/deepseek41/handoff_layout.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -15,6 +16,7 @@
 namespace basalt::models::deepseek41::stage_handoff {
 
 inline constexpr int kStageCut = 20, kStageLayers = 40, kWidth = 5120;
+inline constexpr int kBatchRows = prefillp::kShortChunk;  // endpoints may take smaller internal chunks
 inline constexpr int kCacheStageCut = 31;  // original cache-enabled preset
 // The CLI supplies doubles. Reject fractional boundaries before narrowing.
 constexpr bool supported_cut(double cut) noexcept {
@@ -49,10 +51,18 @@ struct Parts {
     std::span<const std::byte> cache{};       ///< cache delta, then requested Engram rows in layer order
 };
 
+// Both sides can slice the same transferred batch at different GPU workspace boundaries.
+// The residual, mix, delta and per-layer Engram arrays have independent strides.
+struct Window {
+    std::span<uint8_t> residuals, previous_mix, deltas;
+    std::array<std::span<uint8_t>, 2> engram{};
+    size_t layers = 0;
+};
+
 class Layout {
 public:
     static std::optional<Layout> make(int64_t first_pos, int rows, int64_t context, int cut = kStageCut) noexcept {
-        if (!supported_cut(cut) || (cut != kStageCut && rows != 1) ||
+        if (!supported_cut(cut) ||
             context < kMinContext || context > kMaxContext || rows < 1 ||
             rows > prefillp::kMaxChunk || first_pos < 0 || first_pos > context - rows) return std::nullopt;
         return Layout(first_pos, rows, context, cut);
@@ -65,8 +75,27 @@ public:
     constexpr int cut() const noexcept { return cut_; }
     constexpr int mix_slot() const noexcept { return hc_handoff_mix_slot(cut_); }
     constexpr HcHandoffBytes bytes() const noexcept { return hc_handoff_bytes((size_t) rows_, kWidth); }
-    constexpr size_t cache_bytes() const noexcept { return delta_bytes(cut_) + engram_bytes(cut_); }
+    // One delta per position, followed by all the requested IQ4_NL rows grouped by Engram layer.
+    constexpr size_t deltas() const noexcept { return (size_t) rows_ * delta_bytes(cut_); }
+    constexpr size_t cache_bytes() const noexcept { return deltas() + (size_t) rows_ * engram_bytes(cut_); }
     constexpr size_t wire_bytes() const noexcept { return bytes().total() + cache_bytes(); }
+
+    std::optional<Window> window(std::span<uint8_t> payload, int off, int n) const noexcept {
+        if (payload.size() != wire_bytes() || off < 0 || n < 1 || off > rows_ - n) return std::nullopt;
+        const auto stride = hc_handoff_bytes(1, kWidth);
+        auto slice = [&](size_t start, size_t pitch) {
+            return payload.subspan(start + (size_t) off * pitch, (size_t) n * pitch);
+        };
+        Window w;
+        w.residuals = slice(0, stride.residuals);
+        w.previous_mix = slice(bytes().residuals, stride.previous_mix);
+        w.deltas = slice(bytes().total(), delta_bytes(cut_));
+        w.layers = engram_bytes(cut_) / kEngramBytes;
+        const size_t tables = bytes().total() + deltas();
+        for (size_t i = 0; i < w.layers; ++i)
+            w.engram[i] = slice(tables + i * rows_ * kEngramBytes, kEngramBytes);
+        return w;
+    }
 
     std::optional<Parts> decode(std::span<const std::byte> payload) const noexcept {
         const auto size = bytes();

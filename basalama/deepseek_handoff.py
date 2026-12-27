@@ -47,7 +47,6 @@ class DeepseekHandoff:
                 type(self.first_pos) is not int or
                 type(self.rows) is not int or type(self.context) is not int or self.first_pos < 0 or
                 not 1 <= self.rows <= NATIVE_PREFILL_ROWS_MAX or
-                (self.cut != LAYER_CUT and self.rows != 1) or
                 not MODEL_CONTEXT_MIN <= self.context <= MODEL_CONTEXT_MAX or self.next_pos > self.context):
             raise ValueError("invalid DeepSeek41 cut or row/position geometry")
 
@@ -99,7 +98,8 @@ class DeepseekHandoff:
 
     @property
     def cache_bytes(self) -> int:
-        return self.delta_bytes + len(self.engram_layers) * ENGRAM_ROW_BYTES
+        # One cache delta per position, then one [rows, IQ4_NL] block per rear Engram layer.
+        return self.rows * (self.delta_bytes + len(self.engram_layers) * ENGRAM_ROW_BYTES)
 
     @property
     def wire_layout(self) -> str:
