@@ -50,7 +50,8 @@ public:
         const bool front = role == StageEnd::Front;
         if (!stage_handoff::supported_cut(cut)) return fail("unsupported cut");
         const int lo = front ? 0 : cut, hi = front ? cut : stage_handoff::kStageLayers;
-        constexpr size_t kMaxDescriptor = 256 * 1024;  // current recipe < 100 KiB
+        constexpr size_t kMaxDescriptor = 256 * 1024;
+        const size_t max_tensors = size_t(hi - lo) * std::size(kNames) + (front ? 0u : 2u);
         Json root;
         std::string why;
         if (descriptor.empty() || descriptor.size() > kMaxDescriptor ||
@@ -64,7 +65,7 @@ public:
             !get_u(root.get("begin"), begin) || begin != (uint64_t) lo ||
             !get_u(root.get("end"), end) || end != (uint64_t) hi ||
             !files || !files->is_array() || files->count != model.size() || files->items.size() != model.size() ||
-            !tensors || !tensors->is_object() || tensors->members.empty() || tensors->members.size() > 800)
+            !tensors || !tensors->is_object() || tensors->members.empty() || tensors->members.size() > max_tensors)
             return fail("invalid schema, role, shard count or tensor list");
 
         const MetaValue* arch = model.meta().get("general.architecture");
@@ -204,6 +205,17 @@ private:
         }
     }
 
+    // Keep in step with the verified text-only _LAYOUT in deepseek_stage_weights.py.
+    static constexpr std::string_view kNames[] = {
+        "attn_norm.weight", "attn_kv.weight", "attn_kv_a_norm.weight", "attn_q_a.weight", "attn_q_a_norm.weight",
+        "attn_q_b.weight", "attn_output_a.weight", "attn_output_b.weight", "attn_sinks.weight", "ffn_norm.weight",
+        "ffn_gate_inp.weight", "exp_probs_b.bias", "ffn_gate_shexp.weight", "ffn_up_shexp.weight",
+        "ffn_down_shexp.weight", "hc_attn_fn.weight", "hc_ffn_fn.weight", "hc_attn_base.weight",
+        "hc_ffn_base.weight", "hc_attn_scale.weight", "hc_ffn_scale.weight", "engram_gate.weight",
+        "engram_kv.weight", "attn_compressor_kv.weight", "attn_compressor_gate.weight", "attn_compressor_norm.weight",
+        "indexer.attn_k.weight", "indexer.k_norm.weight", "indexer.attn_q_b.weight", "indexer.proj.weight",
+    };
+
     static bool owned_name(std::string_view name, StageEnd role, int cut) {
         if (name == "output.weight" || name == "output_norm.weight") return role == StageEnd::Rear;
         if (!name.starts_with("blk.")) return false;
@@ -216,17 +228,7 @@ private:
             ((layer >= (uint32_t) cut) != (role == StageEnd::Rear)))
             return false;
         const auto suffix = name.substr(dot + 1);
-        // Keep in step with the verified text-only _LAYOUT in deepseek_stage_weights.py.
-        static constexpr std::string_view kNames[] = {
-            "attn_norm.weight", "attn_kv.weight", "attn_kv_a_norm.weight", "attn_q_a.weight", "attn_q_a_norm.weight",
-            "attn_q_b.weight", "attn_output_a.weight", "attn_output_b.weight", "attn_sinks.weight", "ffn_norm.weight",
-            "ffn_gate_inp.weight", "exp_probs_b.bias", "ffn_gate_shexp.weight", "ffn_up_shexp.weight",
-            "ffn_down_shexp.weight", "hc_attn_fn.weight", "hc_ffn_fn.weight", "hc_attn_base.weight",
-            "hc_ffn_base.weight", "hc_attn_scale.weight", "hc_ffn_scale.weight", "engram_gate.weight",
-            "engram_kv.weight", "attn_compressor_kv.weight", "attn_compressor_gate.weight", "attn_compressor_norm.weight",
-            "indexer.attn_k.weight", "indexer.k_norm.weight", "indexer.attn_q_b.weight", "indexer.proj.weight",
-        };
-        // Engram projections only exist in the front's layers 1 and 14 in this variant.
+        // Engram projections only exist in layers 1 and 14 in this variant.
         if ((suffix == "engram_kv.weight" || suffix == "engram_gate.weight") && layer != 1 && layer != 14) return false;
         return std::find(std::begin(kNames), std::end(kNames), suffix) != std::end(kNames);
     }

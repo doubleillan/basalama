@@ -42,16 +42,20 @@ struct Fixture {
     }
 };
 
-bool write_fixture(const Fixture& f, bool overlap = false) {
+bool write_fixture(const Fixture& f, bool overlap = false, const std::vector<std::string>& dense = {}) {
     std::ofstream file(f.path, std::ios::binary | std::ios::trunc);
     auto number = [&](auto x) { file.write(reinterpret_cast<const char*>(&x), sizeof x); };
     auto text = [&](std::string_view s) { number(uint64_t(s.size())); file.write(s.data(), std::streamsize(s.size())); };
-    std::pair<std::string_view, uint32_t> names[] = {
+    std::vector<std::pair<std::string_view, uint32_t>> names = {
         {"blk.0.ffn_gate_inp.weight", 30}, {"blk.19.ffn_norm.weight", 0}, {"blk.20.ffn_norm.weight", 0},
         {"blk.20.ffn_gate_exps.weight", 0}, {"blk.20.engram_gate.weight", 0},
         {"output.weight", 0}, {"output_norm.weight", 0}, {"token_embd.weight", 0}, {"per_layer_token_embd.weight", 0},
         {"blk.30.ffn_norm.weight", 0}, {"blk.31.ffn_norm.weight", 0},
     };
+    if (!dense.empty()) {
+        names.clear();
+        for (const auto& key : dense) names.emplace_back(key, 0);
+    }
     number(uint32_t(0x46554747)); number(uint32_t(3)); number(uint64_t(std::size(names))); number(uint64_t(5));
     text("general.architecture"); number(uint32_t(basalt::MetaType::STRING)); text("deepseek41");
     auto kv = [&](std::string_view k, uint32_t x) { text(k); number(uint32_t(basalt::MetaType::U32)); number(x); };
@@ -181,8 +185,31 @@ int main(int argc, char** argv) {
 
     const auto id = std::chrono::steady_clock::now().time_since_epoch().count();
     Fixture f{std::filesystem::temp_directory_path() / ("ds41_stage_device_" + std::to_string(id) + ".gguf")};
-    assert(write_fixture(f));
     std::string err;
+    {
+        // Exercise native reader admission with over 800 owned records per
+        // large stage, using a small file with the full set of layer names.
+        std::vector<std::string> keys{"output.weight", "output_norm.weight"};
+        for (int il = 0; il < 40; ++il) {
+            for (const char* suffix : {
+                    "attn_norm.weight", "attn_kv.weight", "attn_kv_a_norm.weight", "attn_q_a.weight", "attn_q_a_norm.weight",
+                    "attn_q_b.weight", "attn_output_a.weight", "attn_output_b.weight", "attn_sinks.weight", "ffn_norm.weight",
+                    "ffn_gate_inp.weight", "exp_probs_b.bias", "ffn_gate_shexp.weight", "ffn_up_shexp.weight",
+                    "ffn_down_shexp.weight", "hc_attn_fn.weight", "hc_ffn_fn.weight", "hc_attn_base.weight",
+                    "hc_ffn_base.weight", "hc_attn_scale.weight", "hc_ffn_scale.weight"})
+                keys.push_back("blk." + std::to_string(il) + "." + suffix);
+        }
+        assert(write_fixture(f, false, keys));
+        const basalt::GgufModel model({f.utf8()});
+        for (int cut = 1; cut < 40; ++cut) {
+            std::vector<std::string> lhs(keys.begin() + 2, keys.begin() + 2 + 21 * cut);
+            std::vector<std::string> rhs(keys.begin() + 2 + 21 * cut, keys.end());
+            rhs.insert(rhs.end(), keys.begin(), keys.begin() + 2);
+            assert(StageDeviceReader::bind(model, StageEnd::Front, recipe(model, StageEnd::Front, lhs, {}, cut), err, cut));
+            assert(StageDeviceReader::bind(model, StageEnd::Rear, recipe(model, StageEnd::Rear, rhs, {}, cut), err, cut));
+        }
+    }
+    assert(write_fixture(f));
     std::unique_ptr<StageDeviceReader> front, rear;
     {
         const basalt::GgufModel model({f.utf8()});
