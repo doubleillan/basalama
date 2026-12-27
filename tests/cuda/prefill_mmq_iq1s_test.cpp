@@ -4,6 +4,7 @@
 // relative RMS bound (2e-2), not equality. Three experts with 200, 0 and 57 rows in one launch. Prints a microbench line
 // (microseconds per product, achieved int8 TOP/s). Exit 77 without a CUDA device.
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
@@ -225,7 +226,9 @@ bool mmq_checks(ggml_type t, int64_t w_rows, int64_t w_cols, std::mt19937& rng) 
     double num = 0, den = 0;
     for (int r = 0; r < rows; ++r) {
         kg::native_quantize_q8_1((const float*) dx.p + (size_t) r * (size_t) w_cols, dq1.p, (int) w_cols, 1, st);
-        kg::native_mmvq((int) t, (const uint8_t*) dw.p + (r < counts[0] ? 0 : per_exp), dq1.p, (float*) dv.p, (int) w_cols, (int) w_rows, 1, st);
+        const auto matvec = t == GGML_TYPE_IQ1_S ? kg::iq_mmvq : kg::native_mmvq;
+        matvec((int) t, (const uint8_t*) dw.p + (r < counts[0] ? 0 : per_exp), dq1.p, (float*) dv.p,
+               (int) w_cols, (int) w_rows, 1, st);
         ck(cudaStreamSynchronize(st), "matvec");
         std::vector<float> v((size_t) w_rows);
         ck(cudaMemcpy(v.data(), dv.p, v.size() * 4, cudaMemcpyDeviceToHost), "v");
@@ -260,6 +263,7 @@ int main() {
         const char* what;
     };
     for (const Case& c : {Case{GGML_TYPE_IQ1_S, 4608, 5120, "IQ1_S gate+up 5120 -> 4608"},
+                          Case{GGML_TYPE_IQ1_S, 5120, 2304, "IQ1_S down 2304 -> 5120"},
                           Case{GGML_TYPE_IQ1_M, 4608, 5120, "IQ1_M gate+up 5120 -> 4608"},
                           Case{GGML_TYPE_IQ1_M, 5120, 2304, "IQ1_M down 2304 -> 5120"},
                           Case{GGML_TYPE_IQ2_XXS, 5120, 2304, "IQ2_XXS down 2304 -> 5120"},
@@ -273,7 +277,7 @@ int main() {
         std::printf("%s: rel RMS %.2e, worst row %.2e, %.0f us/product (257 rows), %.1f int8 TOP/s  %s\n", c.what, r.rel_rms,
                     r.worst_row, r.us, r.tops, pass ? "ok" : "FAIL");
     }
-    for (ggml_type t : {GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS}) {
+    for (ggml_type t : {GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS}) {
         ok = mmq_checks(t, 4608, 5120, rng) && ok;
         ok = mmq_checks(t, 5120, 2304, rng) && ok;
     }
