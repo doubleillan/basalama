@@ -88,7 +88,7 @@ def rig(cut, *, rear_width=None):
     return layout, front, rear, worker, peer
 
 
-@pytest.mark.parametrize("cut", (20, 31))
+@pytest.mark.parametrize("cut", range(1, 40))
 def test_mutated_rear_with_lost_reply_is_deduplicated_before_reset(cut):
     layout, front, rear, worker, peer = rig(cut)
     run = wire.Coordinator(front, peer, layout.wire_layout, 40, cut)

@@ -537,7 +537,9 @@ class NativeStage:
             if self.process.poll() is None:
                 mark("native_stop", "requested")
                 self.process.kill()
-            code = self.process.wait(timeout=5)
+            # Windows can spend >5s releasing a large pinned GGUF and its CUDA
+            # allocations. Keep the engine reservation until the child has left.
+            code = self.process.wait(timeout=30)
             mark("native_return", "observed", code)
         self.process.stdin.close()
         self.process.stdout.close()

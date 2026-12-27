@@ -227,7 +227,40 @@ class DeepseekStageWeightsTest(unittest.TestCase):
         self.assertEqual([load.source.name for load in r.loads], [load.source.name for load in overlapping.loads])
         self.assertEqual((overlapping.native_descriptor()["begin"], overlapping.native_descriptor()["end"]), (31, 40))
         with self.assertRaisesRegex(ValueError, "invalid stage cut"):
-            plan_deepseek1214_stage_weights(self.rear, "rear", cut=30)
+            plan_deepseek1214_stage_weights(self.rear, "rear", cut=40)
+
+    def test_intermediate_cuts_use_the_front_selection_until_the_next_indexer(self):
+        self.headers[self.rear] = reference_fixture(self.rear, 20, 40)
+        for cut in range(21, 32):
+            with self.subTest(cut=cut):
+                f = plan_deepseek1214_stage_weights(self.front, "front", cut=cut)
+                r = plan_deepseek1214_stage_weights(self.rear, "rear", cut=cut)
+                self.assertEqual((f.begin, f.end, r.begin, r.end), (0, cut, cut, 40))
+                self.assertEqual(f.cache_imports, StageCacheImports())
+                ids = tuple(i for i in (24, 28, 32, 36) if i >= cut)
+                source = 20 if cut <= 24 else 24 if cut <= 28 else 28
+                self.assertEqual(r.cache_imports.selection, () if cut in (24, 28) else
+                                 (CacheImport(source, tuple(range(cut, ids[0]))),))
+                self.assertEqual(r.cache_imports.latent, (CacheImport(20, tuple(range(cut, 40))),))
+                self.assertEqual(r.cache_imports.keys, (CacheImport(20, ids),))
+                self.assertEqual(r.cache_imports.candidates, r.cache_imports.keys)
+                self.assertEqual(r.index_query_layers, ids)
+
+    def test_all_39_stage_plans_assign_every_layer_once_and_keep_one_disk_reader(self):
+        for cut in range(1, 40):
+            with self.subTest(cut=cut):
+                self.headers[self.front] = reference_fixture(self.front, 0, cut)
+                self.headers[self.rear] = reference_fixture(self.rear, cut, 40)
+                f = plan_deepseek1214_stage_weights(self.front, "front", cut=cut)
+                r = plan_deepseek1214_stage_weights(self.rear, "rear", cut=cut)
+                self.assertEqual([e.index for e in f.expert_layers + r.expert_layers], list(range(40)))
+                self.assertIsNotNone(f.engram)
+                self.assertIsNone(r.engram)
+                self.assertEqual(f.compressed_kv_owners + r.compressed_kv_owners, (2, 8, 14, 20))
+                self.assertEqual(f.index_query_layers + r.index_query_layers, (2, 8, 14, 20, 24, 28, 32, 36))
+                for layer in (1, 14):
+                    target = r if layer >= cut else f
+                    self.assertIn(f"blk.{layer}.engram_kv.weight", {x.source.name for x in target.loads})
 
     def test_fail_closed_for_invalid_source_and_bad_native_shape(self):
         with self.assertRaisesRegex(ValueError, "assigned.*stage bounds"):

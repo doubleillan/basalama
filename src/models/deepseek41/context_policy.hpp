@@ -34,20 +34,21 @@ constexpr int64_t kMinContext = 1024;
 /// Single source of truth for the kv-source layers (shared by owns_cache, split_cuts, and ops_kernels.cpp's kv_source).
 inline constexpr int kSplitCuts[] = {2, 8, 14, 20};
 inline constexpr int kIndexSources[] = {2, 8, 14, 20, 24, 28, 32, 36};
-inline constexpr int kReplicaCut = 31, kReplicaKvSource = 20, kReplicaSelectionSource = 28;
-
-constexpr bool is_replica_endpoint(int lo, int hi) { return lo == kReplicaCut && hi == 40; }
-
-inline int kv_source(int layer) {
+constexpr int kv_source(int layer) {
     int src = -1;
     for (int cut : kSplitCuts) if (cut <= layer) src = cut;
     return src;
 }
 
-inline int index_source(int layer) {
+constexpr int index_source(int layer) {
     int src = -1;
     for (int cut : kIndexSources) if (cut <= layer) src = cut;
     return src;
+}
+
+constexpr int replica_source(int cut) {
+    const int src = kv_source(cut);
+    return cut > 0 && cut < 40 && src >= 0 && src < cut ? src : -1;
 }
 
 struct StageCachePlan {
@@ -55,8 +56,8 @@ struct StageCachePlan {
     int replica = -1;  // a read-only compressed latent/key pool, populated by authenticated decode rows
 };
 
-/// Validate the access graph before sizing a stage. Only the explicitly enabled cut-31
-/// network rear may consume the per-token replica of layer 20 and incoming layer-28 IDs.
+/// Only a complete network rear may import a producer row. The front's last
+/// indexer supplies IDs until the first indexer owned by the rear runs.
 inline std::optional<StageCachePlan> plan_stage_caches(std::span<const int> geometry, int lo, int hi,
                                                        bool allow_replica = false) {
     if (lo < 0 || hi <= lo || size_t(hi) > geometry.size()) return std::nullopt;
@@ -68,8 +69,8 @@ inline std::optional<StageCachePlan> plan_stage_caches(std::span<const int> geom
         if ((ratio != 1 && ratio != 2) || kv < 0 || index < 0 ||
             geometry[(size_t) kv] != ratio || geometry[(size_t) index] != ratio) return std::nullopt;
         if (kv < lo || index < lo) {
-            if (!allow_replica || !is_replica_endpoint(lo, hi) || geometry.size() != 40 || ratio != 1 ||
-                kv != kReplicaKvSource || (index < lo && index != kReplicaSelectionSource)) return std::nullopt;
+            if (!allow_replica || hi != 40 || geometry.size() != 40 || kv != replica_source(lo) ||
+                ratio != (kv < 20 ? 2 : 1) || (index < lo && index != index_source(lo - 1))) return std::nullopt;
             if (plan.replica < 0) {
                 plan.replica = kv;
                 plan.ratios.push_back(ratio);   // charge replica backing to the consuming GPU

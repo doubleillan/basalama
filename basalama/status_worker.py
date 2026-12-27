@@ -225,6 +225,11 @@ def _gpu_status() -> list[dict[str, Any]]:
             result.append({"index": index, "name": name.value.decode("utf-8", "replace"),
                            "total_mib": mem.total // (1024**2), "free_mib": mem.free // (1024**2),
                            "used_mib": mem.used // (1024**2)})
+            # Optional on some boards. Keep memory telemetry if the query is unsupported.
+            limit = ctypes.c_uint()
+            query = getattr(nv, "nvmlDeviceGetEnforcedPowerLimit", None)
+            if query is not None and not query(dev, ctypes.byref(limit)) and limit.value:
+                result[-1]["power_limit_w"] = limit.value / 1000
         return result
     except (AttributeError, OSError):
         return []

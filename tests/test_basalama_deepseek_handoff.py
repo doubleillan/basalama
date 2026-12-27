@@ -35,11 +35,24 @@ class DeepseekHandoffTest(unittest.TestCase):
                 handoff.decode(invalid)
 
     def test_rejects_other_cut_and_bad_sequence_bounds(self):
-        for pos, rows, ctx, cut in ((0, 1, 1024, 21), (1024, 1, 1024, 20), (0, 0, 1024, 20),
+        for pos, rows, ctx, cut in ((0, 1, 1024, 0), (0, 1, 1024, 40), (0, 1, 1024, 21.0), (1024, 1, 1024, 20), (0, 0, 1024, 20),
                                     (0, True, 1024, 20), (-1, 1, 1024, 20), (0, 16385, 32768, 20),
                                     (0, 1, 1048577, 20)):
             with self.subTest(pos=pos, rows=rows, ctx=ctx, cut=cut), self.assertRaises(ValueError):
                 DeepseekHandoff(pos, rows, ctx, cut)
+
+    def test_every_nonempty_split_has_an_exact_wire_contract(self):
+        for cut in range(1, 40):
+            wire = DeepseekHandoff(0, 1, 1024, cut)
+            delta = 11524 if cut > 20 else 0 if cut in (1, 2, 8, 14, 20) else 3328
+            self.assertEqual(wire.payload_bytes, 82016 + delta + 3456 * ((cut <= 1) + (cut <= 14)))
+            self.assertEqual(wire.previous_mix_slot, (cut - 1) % 2)
+            if cut != 20:
+                with self.assertRaises(ValueError):
+                    DeepseekHandoff(0, 2, 1024, cut)
+        self.assertEqual(DeepseekHandoff(0, 1, 1024, 1).engram_layers, (1, 14))
+        self.assertEqual(DeepseekHandoff(0, 1, 1024, 11).cache_source, 8)
+        self.assertEqual(DeepseekHandoff(0, 1, 1024, 39).selection_layer, 36)
 
     def test_cut31_wire_appends_one_position_delta_without_repacking_hidden(self):
         original = DeepseekHandoff(1023, 1, 1024)

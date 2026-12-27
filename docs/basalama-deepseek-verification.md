@@ -16,13 +16,24 @@ recognizes the GGUF headers does not pass this gate.
   Engram and cache ownership, and the Python catalog, Manager and worker
   tests. The model-free connection probe does not imply a worker can load or
   execute a model. Report those stages separately.
-- Both GGUF slices stay local. At either cut, only the front owns the token
+- Both GGUF slices stay local. At every cut, only the front owns the token
   embedding and disk-backed Engram, and only the rear owns the output head
   and norm. Overlapping file coverage does not duplicate layer execution.
   Verify pinned source hashes and the agreed layout before the first token.
 
+Each endpoint must cover its assigned layers. For example, files with layers
+0–30 and 20–39 allow boundaries 20 through 31. The engine accepts any nonempty
+two-way split of the 40 layers. With remote preparation enabled and no fixed
+model, the authenticated worker returns the digest of one unambiguous local
+catalog source. Each side checks its source again before loading. The front
+pin includes any external Engram table. This binds the files in use for the
+session. To enforce a previously approved checkpoint, configure both peers
+with the same explicit `stage_pair`.
+
 | Cut | Front / rear layers | One native row | KV/cache contract |
 | --- | --- | ---: | --- |
+| 1 | `0` / `1-39` | 88,928 bytes | The front sends selected Engram rows for layers 1 and 14. |
+| 11 | `0-10` / `11-39` | 88,800 bytes | The front sends the layer 8 cache delta and layer 14 Engram rows. |
 | 20 | `0-19` / `20-39` | 82,016 bytes | Each stage owns all KV and index buffers it reads. |
 | 31 | `0-30` / `31-39` | 93,540 bytes | The rear keeps a read-only FP16 replica of layer 20's accumulated compressed KV and index-key rows. |
 
@@ -32,9 +43,14 @@ current position: one layer 20 latent row, one layer 20 index-key row, layer 28
 selected indices, and layer 20 candidate block count/indices. The rear
 appends the two persistent rows and replaces the per-position index scratch
 before its first layer. It does not run layer 20 or transfer a full prefix.
-Cut 31 is single-token sequential and FP16 KV only. The signed Manager
-contract binds both source pins, cut, layout and row width; the model-free
-link protocol is unchanged.
+The network path uses sequential single-token steps and FP16 KV. For a cut
+inside a compressed group, the front exports the latest selected indices and
+a new latent/key pair whenever a row completes. Producers 2, 8 and 14 finish
+one row every two tokens. Producer 20 finishes a row every token and also
+sends candidate blocks. When a rear layer uses Engram, the front appends
+24 selected IQ4_NL rows (3,456 bytes) per such layer. The rear projects them
+with its own weights. The signed contract binds source pins, cut, layout
+and row width.
 
 CPU checks exercise exact byte layout, native index bounds, signed synthetic
 handoffs and replay/reset, including a lost reply after rear mutation. A

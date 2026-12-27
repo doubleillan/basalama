@@ -1782,7 +1782,10 @@ private:
     // The Engram projection of layer `il` runs behind the previous layer's head (graphs only); not behind layer 0's,
     // which starts right after the rows were asked for, and never across a split cut where layer il - 1 ran on card 0
     // and its tail was already flushed before hand-off.
-    bool engram_ahead(int il) const { return fused_ && il > 1 && !(split_ && il == xcut_) && engram_at(il); }
+    bool engram_ahead(int il) const {
+        if (network_row_ && (il <= m_.tier_lo(0) || il >= m_.tier_lo(0) + m_.tier_layers(0))) return false;
+        return fused_ && il > 1 && !(split_ && il == xcut_) && engram_at(il);
+    }
 
     // The n_gram - 1 tokens before position `pos`, oldest first; hist_ holds every position below it.
     void engram_prev(int64_t pos, int32_t* prev) const {
@@ -1819,13 +1822,43 @@ private:
         t = {};
     }
 
-    // Layer k's Engram rows of the window's `T` rows: both reads landed, dequantized into the mapped rows.
-    bool engram_rows_of(size_t k, int T, std::string& err) {
-        const EngramInfo& en = m_.pack().engram;
+    bool collect_engram(size_t k, std::string& err) {
         for (ngram::PleReader::Ticket& t : eread_[k]) {
             if (t.id && !m_.engram_reader().collect(t, err)) return false;
             t = {};
         }
+        return true;
+    }
+
+    // Only the current token's selected rows cross the network. The table,
+    // token map, history, and outstanding disk reads stay on the front.
+    bool stage_engram(int cut, unsigned char* data, bool send, std::string& err) {
+        const auto& en = m_.pack().engram;
+        size_t left = stage_handoff::engram_bytes(cut);
+        for (size_t k = 0; k < en.layers.size(); ++k) {
+            if (en.layers[k] < cut) continue;
+            const size_t bytes = (size_t) en.hash.n_cols() * en.row_bytes;
+            if (bytes != stage_handoff::kEngramBytes || left < bytes || eraw_[k].size() < bytes) {
+                err = "invalid network Engram row geometry";
+                return false;
+            }
+            if (send) {
+                if (!collect_engram(k, err)) return false;
+                std::memcpy(data, eraw_[k].data(), bytes);
+            } else {
+                std::memcpy(eraw_[k].data(), data, bytes);
+            }
+            data += bytes;
+            left -= bytes;
+        }
+        if (left) err = "missing network Engram rows";
+        return !left;
+    }
+
+    // Layer k's Engram rows of the window's `T` rows: both reads landed, dequantized into the mapped rows.
+    bool engram_rows_of(size_t k, int T, std::string& err) {
+        const EngramInfo& en = m_.pack().engram;
+        if (!collect_engram(k, err)) return false;
         for (int r = 0; r < en.hash.n_cols() * T; ++r)
             engram_row_f32(en.type, en.row_values, eraw_[k].data() + (size_t) r * en.row_bytes, erow_h_[k] + (size_t) r * 256);
         return true;
@@ -2327,9 +2360,14 @@ private:
         const auto [residual, mix] = hc_handoff_bytes(1, n);
         int from = 0;
         if (first_layer) {
-            if (first_layer == stage_handoff::kCacheStageCut) {
+            if (stage_handoff::engram_bytes(first_layer)) {
                 std::string err;
-                if (!ops_->import_stage_cache(pos, {network_row_ + residual + mix, stage_handoff::Cut31Cache::kBytes},
+                if (!stage_engram(first_layer, network_row_ + residual + mix + stage_handoff::delta_bytes(first_layer),
+                                  false, err)) return fail(err);
+            }
+            if (stage_handoff::needs_cache(first_layer)) {
+                std::string err;
+                if (!ops_->import_stage_cache(pos, {network_row_ + residual + mix, stage_handoff::delta_bytes(first_layer)},
                                               stream_, err)) return fail(err);
             }
             DS_CUDA(cudaMemcpyAsync(x_, network_row_, residual, cudaMemcpyHostToDevice, stream_));
@@ -2357,7 +2395,8 @@ private:
         const EngramInfo& en = m_.pack().engram;
         const int n_cols = en.hash.n_cols();
         const auto engram_ask = [&](bool first) {
-            if (!en.layers.empty() && from < T) engram_issue(tokens + from, T - from, pos + from, from, 1, first);
+            if (!first_layer && !en.layers.empty() && from < T)
+                engram_issue(tokens + from, T - from, pos + from, from, 1, first);
         };
         engram_ask(true);
 
@@ -2464,9 +2503,12 @@ private:
             DS_CUDA(cudaMemcpyAsync(network_row_, x_, residual, cudaMemcpyDeviceToHost, stream_));
             DS_CUDA(cudaMemcpyAsync(network_row_ + residual, coef_f_[hc_handoff_mix_slot(end_layer)],
                                     mix, cudaMemcpyDeviceToHost, stream_));
-            if (end_layer == stage_handoff::kCacheStageCut) {
+            if (stage_handoff::engram_bytes(end_layer) &&
+                !stage_engram(end_layer, network_row_ + residual + mix + stage_handoff::delta_bytes(end_layer),
+                              true, err)) return fail(err);
+            if (stage_handoff::needs_cache(end_layer)) {
                 std::string err;
-                if (!ops_->export_stage_cache(pos, {network_row_ + residual + mix, stage_handoff::Cut31Cache::kBytes},
+                if (!ops_->export_stage_cache(pos, {network_row_ + residual + mix, stage_handoff::delta_bytes(end_layer)},
                                               stream_, err)) return fail(err);
             }
         }

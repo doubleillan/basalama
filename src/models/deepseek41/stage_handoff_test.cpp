@@ -52,7 +52,7 @@ void test_wire() {
     const auto before = encoded;
     assert(!layout->encode({std::span(encoded).subspan(1, size.residuals), original.previous_mix}, encoded));
     assert(encoded == before);
-    assert(!Layout::make(65535, 2, 65536) && !Layout::make(0, 1, 65536, 21));
+    assert(!Layout::make(65535, 2, 65536) && !Layout::make(0, 1, 65536, 0));
     assert(!Layout::make(0, 16385, 65536) && !Layout::make(INT64_MAX, 1, INT64_MAX));
     assert(!Layout::make(0, 1, 1023) && !Layout::make(-1, 1, 65536));
 }
@@ -84,11 +84,11 @@ void test_commit_and_reset() {
     assert(state->commit(*fresh) && state->next_pos() == 3);
 }
 
-void test_cut31() {
-    assert(!Layout::make(0, 2, 1024, 31));
+void test_cache_cut(int cut) {
+    assert(!Layout::make(0, 2, 1024, cut));
     const auto original = Layout::make(0, 1, 1024);
-    const auto candidate = Layout::make(0, 1, 1024, 31);
-    assert(original && candidate && candidate->mix_slot() == 0);
+    const auto candidate = Layout::make(0, 1, 1024, cut);
+    assert(original && candidate && candidate->mix_slot() == ((cut - 1) & 1));
     const auto size = candidate->bytes();
     assert(size.total() == original->wire_bytes() && size.total() == 82016);
     assert(candidate->wire_bytes() == 93540 && candidate->cache_bytes() == 11524);
@@ -105,7 +105,7 @@ void test_cut31() {
     const auto before = encoded;
     assert(!candidate->encode({residuals, mix, std::span(encoded).subspan(1, cache.size())}, encoded));
     assert(encoded == before);
-    auto seq = Cursor::make(1024, 31);
+    auto seq = Cursor::make(1024, cut);
     assert(seq && !seq->begin(*original));
     const auto ticket = seq->begin(*candidate);
     assert(ticket && seq->commit(*ticket) && seq->next_pos() == 1);
@@ -114,6 +114,14 @@ void test_cut31() {
 int main() {
     test_wire();
     test_commit_and_reset();
-    test_cut31();
+    assert(!ds::stage_handoff::supported_cut(21.5) && !Layout::make(0, 1, 1024, 40));
+    for (int cut = 21; cut < 40; ++cut) test_cache_cut(cut);
+    for (int cut = 1; cut <= 20; ++cut) {
+        auto shape = Layout::make(0, 1, 1024, cut);
+        const int delta = (cut <= 2 || cut == 8 || cut == 14 || cut == 20) ? 0 : 3328;
+        const int rows = (cut <= 1) + (cut <= 14);
+        assert(shape && shape->wire_bytes() == size_t(82016 + delta + rows * 3456));
+        assert(shape->mix_slot() == ((cut - 1) & 1));
+    }
     std::puts("ds41_stage_handoff_test: ok");
 }

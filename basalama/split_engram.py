@@ -22,7 +22,11 @@ def selector(front, rear, model, cut):
         raise SplitEngramError("앞단의 모듈 목록에서 Engram 하나를 선택하십시오.")
     ple = model.get("ple")
     layers = ple.get("layers") if isinstance(ple, dict) else None
-    if (model.get("arch") not in ("qwen4exp", "deepseek41") or type(cut) is not int or cut < 2
+    if model.get("arch") == "deepseek41":
+        from .deepseek_handoff import STAGE_CUTS
+        if type(cut) is int and cut in STAGE_CUTS and layers == [1, 14]:
+            return selected[0]
+    if (model.get("arch") != "qwen4exp" or type(cut) is not int or cut < 2
             or not isinstance(layers, list) or not layers
             or any(type(layer) is not int or not 0 <= layer < cut for layer in layers)):
         raise SplitEngramError("이 레이어 구성은 앞단 외부 Engram을 지원하지 않습니다.")

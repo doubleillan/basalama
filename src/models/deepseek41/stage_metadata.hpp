@@ -11,7 +11,7 @@ inline constexpr uint64_t kMaxRecipeBytes = 256 * 1024;
 inline constexpr int kVocab = 129280;
 
 inline bool private_manifest(const core::ModelFile& manifest, double role, double cut) {
-    if ((role != 1 && role != 2) || (cut != stage_handoff::kStageCut && cut != stage_handoff::kCacheStageCut)) return false;
+    if ((role != 1 && role != 2) || !stage_handoff::supported_cut(cut)) return false;
     const core::Json* source = manifest.meta().get("stage_source");
     const auto* recipe = manifest.find("stage.recipe");
     const auto* map = manifest.find("stage.token_map");

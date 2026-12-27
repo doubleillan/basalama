@@ -12,6 +12,7 @@ from typing import Iterable
 
 from .deepseek_experts import EngramExtent, ExpertLayer, ExpertRange, _plan_deepseek_experts
 from .deepseek_reference import inspect_deepseek_reference
+from .deepseek_handoff import INDEX_OWNERS as _INDEX_OWNERS, KV_OWNERS as _KV_OWNERS
 
 _LAYER = re.compile(r"^blk\.(\d+)\.(.+)$")
 _ROUTED = frozenset(f"ffn_{role}_exps.weight" for role in ("gate", "up", "down"))
@@ -28,8 +29,6 @@ _SHARED = frozenset(f"ffn_{role}_shexp.weight" for role in ("gate", "up", "down"
 _PLE_WEIGHTS = frozenset({"engram_kv.weight", "engram_gate.weight"})
 # Native DeepSeek attention reads compressed rows from these producer layers, not independently per layer.
 # Mirrors context_policy.hpp::kSplitCuts / ops_kernels.cpp::index_source.
-_KV_OWNERS = (2, 8, 14, 20)
-_INDEX_OWNERS = (2, 8, 14, 20, 24, 28, 32, 36)
 _COMPRESSOR = frozenset({"attn_compressor_kv.weight", "attn_compressor_norm.weight"})
 _INDEX_KEYS = frozenset({"indexer.attn_k.weight", "indexer.k_norm.weight"})
 _INDEX_QUERY = frozenset({"indexer.attn_q_b.weight", "indexer.proj.weight"})
@@ -132,13 +131,14 @@ def plan_deepseek_stage_manifest(assignments: Iterable[ExpertRange]) -> Deepseek
     if len(parts) < 2 or parts[0].begin != 0:
         raise ValueError("DeepSeek41 stages must begin at 0 and have at least two assignments")
     reports: dict[Path, dict] = {}
-    expert_plan = _plan_deepseek_experts(parts, reports)
+    network = len(parts) == 2 and parts[-1].end == 40
+    expert_plan = _plan_deepseek_experts(parts, reports, front_reads_engram=network)
     if parts[-1].end != expert_plan.n_layers:
         raise ValueError("DeepSeek41 stages must cover the complete model")
     front_report = reports[Path(parts[0].source).resolve(strict=True)]
     geometry = front_report["native_geometry"]
     engram_layers = tuple(front_report["engram_layers"])
-    if any(layer >= parts[0].end for layer in engram_layers):
+    if not network and any(layer >= parts[0].end for layer in engram_layers):
         raise ValueError("DeepSeek41 Engram must remain disk-backed on the front stage")
     result = []
     for i, part in enumerate(parts):
@@ -147,7 +147,8 @@ def plan_deepseek_stage_manifest(assignments: Iterable[ExpertRange]) -> Deepseek
             raise ValueError("DeepSeek41 stage sources disagree on native attention/router geometry")
         result.append(_select_stage(part, report, expert_plan, geometry, engram_layers,
                                     front=i == 0, last=i == len(parts) - 1,
-                                    output_vocab=result[0].embedding.shape[1] if result else None))
+                                    output_vocab=result[0].embedding.shape[1] if result else None,
+                                    permit_cache_imports=network and i == 1))
     return DeepseekStageManifest(expert_plan.n_layers, expert_plan.n_expert, tuple(result))
 
 

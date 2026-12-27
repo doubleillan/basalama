@@ -93,7 +93,23 @@ int main() {
     CHECK(narrow_rear && narrow_rear->replica == 20 && narrow_rear->cache_owners.empty() &&
           narrow_rear->index_owners == std::vector<int>({32, 36}) && narrow_rear->ratios == std::vector<int>({1}));
     CHECK(narrow_rear && cache_bytes(1000, narrow_rear->ratios, F16) == cache_rows(1000, 1) * 1280);
-    CHECK(!plan_stage_caches(geometry, 31, 40) && !plan_stage_caches(geometry, 30, 40, true) &&
+    for (int cut = 21; cut < 40; ++cut) {
+        const auto tail = plan_stage_caches(geometry, cut, 40, true);
+        CHECK(tail && tail->replica == 20 && tail->cache_owners.empty() && tail->ratios == std::vector<int>({1}));
+        std::vector<int> owners;
+        for (int il : {24, 28, 32, 36}) if (il >= cut) owners.push_back(il);
+        CHECK(tail && tail->index_owners == owners && !plan_stage_caches(geometry, cut, 40));
+    }
+    for (int cut = 1; cut <= 20; ++cut) {
+        const auto f = plan_stage_caches(geometry, 0, cut, true);
+        const auto r = plan_stage_caches(geometry, cut, 40, true);
+        const int source = cut <= 2 || cut == 8 || cut == 14 || cut == 20 ? -1 :
+                           cut < 8 ? 2 : cut < 14 ? 8 : 14;
+        CHECK(f && f->replica == -1 && r && r->replica == source);
+        CHECK(f && r && f->ratios.size() + r->ratios.size() == (source < 0 ? 4 : 5));
+        if (source >= 0) CHECK(!plan_stage_caches(geometry, cut, 40));
+    }
+    CHECK(!plan_stage_caches(geometry, 31, 40) && !plan_stage_caches(geometry, 40, 40, true) &&
           !plan_stage_caches(geometry, 31, 39, true));
 
     // the drafter's card: the two placements' expert slots per layer decide, the head card wins ties

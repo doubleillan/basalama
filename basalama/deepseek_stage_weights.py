@@ -13,17 +13,11 @@ from typing import Literal
 from tools.model_file import TENSOR_ALIGN
 
 from .deepseek_experts import EngramExtent, ExpertLayer, ExpertRange, _plan_deepseek_experts
-from .deepseek_handoff import CACHE_LAYER_CUT, LAYER_CUT, MODEL_LAYERS
+from .deepseek_handoff import LAYER_CUT, MODEL_LAYERS, STAGE_CUTS, DeepseekHandoff
 from .deepseek_reference import inspect_deepseek_reference
 from .deepseek_stages import CacheImport, StageCacheImports, StageTensor, _select_stage
 
 _WIDTH, _VOCAB, _LAYERS = 5120, 129280, MODEL_LAYERS
-_CACHE_CUT_REAR_IMPORTS = StageCacheImports(
-    latent=(CacheImport(20, tuple(range(31, 40))),),
-    keys=(CacheImport(20, (32, 36)),),
-    selection=(CacheImport(28, (31,)),),
-    candidates=(CacheImport(20, (32, 36)),),
-)
 _RATIOS = (0, 0) + (2,) * 18 + (1,) * 20
 _ENGRAM_LAYERS = (1, 14)
 # Explicit verified shape contract, not a default for all DeepSeek releases.
@@ -193,7 +187,7 @@ def _front_source(key, report, engram=None, modules_dir=None):
         if (len(other["sources"]) == 1 and set(other["tensors"]) == {table}
                 and other["tensors"][table]["type_id"] == 20
                 and all(other[k] == report[k] for k in ("native_geometry", "vocab_size", "engram_hash",
-                                                       "engram_layers", "declared_stage_bounds"))):
+                                                       "engram_layers",))):
             candidates.append(other)
             if len(candidates) > 1:
                 break
@@ -204,13 +198,32 @@ def _front_source(key, report, engram=None, modules_dir=None):
             "source_signatures": (*report["source_signatures"], *external["source_signatures"])}
 
 
+def _expected_cache_imports(cut: int) -> StageCacheImports:
+    wire = DeepseekHandoff(0, 1, 1024, cut)
+    src = wire.cache_source
+    if src is None:
+        return StageCacheImports()
+    if src < LAYER_CUT:
+        # The next producer starts a new cache and does its own full search.
+        group = (CacheImport(src, tuple(range(cut, src + 6))),)
+        return StageCacheImports(latent=group, selection=group)
+    indexers = tuple(layer for layer in (24, 28, 32, 36) if layer >= cut)
+    first = indexers[0] if indexers else MODEL_LAYERS
+    return StageCacheImports(
+        latent=(CacheImport(20, tuple(range(cut, MODEL_LAYERS))),),
+        keys=(CacheImport(20, indexers),) if indexers else (),
+        selection=(CacheImport(wire.selection_layer, tuple(range(cut, first))),) if first > cut else (),
+        candidates=(CacheImport(20, indexers),) if indexers else (),
+    )
+
+
 def plan_deepseek1214_stage_weights(source: str | Path, role: Literal["front", "rear"], *,
                                     cut: int = LAYER_CUT, engram: str | Path | None = None,
                                     modules_dir: Path | None = None) -> NativeStageWeightPlan:
     """Plan stage-local extents; do not load weights, build caches, or verify GPU support."""
     if role not in ("front", "rear"):
         raise ValueError("DeepSeek 1214: stage role must be front or rear")
-    if type(cut) is not int or cut not in (LAYER_CUT, CACHE_LAYER_CUT):
+    if type(cut) is not int or cut not in STAGE_CUTS:
         raise ValueError("DeepSeek 1214: invalid stage cut")
     key = Path(source).resolve(strict=True)
     front = role == "front"
@@ -231,12 +244,12 @@ def plan_deepseek1214_stage_weights(source: str | Path, role: Literal["front", "
         report = _front_source(key, report, engram, modules_dir)
     elif engram is not None:
         raise ValueError("DeepSeek 1214: only the front stage accepts an external Engram")
-    experts = _plan_deepseek_experts((part,), {key: report})
-    import_data = cut == CACHE_LAYER_CUT and not front
+    experts = _plan_deepseek_experts((part,), {key: report}, front_reads_engram=True)
+    import_data = not front and DeepseekHandoff(0, 1, 1024, cut).cache_source is not None
     stage = _select_stage(part, report, experts, geometry, _ENGRAM_LAYERS, front=front, last=not front,
                           output_vocab=_VOCAB, permit_cache_imports=import_data)
-    if import_data and stage.cache_imports != _CACHE_CUT_REAR_IMPORTS:
-        raise ValueError("DeepSeek 1214: cut31 cache dependencies changed")
+    if import_data and stage.cache_imports != _expected_cache_imports(cut):
+        raise ValueError(f"DeepSeek 1214: cut{cut} cache dependencies changed")
     if stage.embedding is not None:
         _shape(stage.embedding, stage.embedding.name)
     engram = _disk_engram(stage.engram, stage.engram_layers, report["engram_hash"]) if front else None

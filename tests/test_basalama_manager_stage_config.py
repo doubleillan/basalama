@@ -71,8 +71,8 @@ class StageSettingsTests(TestCase):
         models = {"deepseek": {"arch": "deepseek41", "layers": 40, "embedding_length": 5120,
                               "stage": [20, 40], "path": "not-a-real-file"}}
         with mock.patch("basalama.stage_model.bind_stage_source") as bind:
-            with self.assertRaisesRegex(ValueError, "20 또는 31"):
-                save_config(self.root, "rear", dict(self.row, model="deepseek", cut=30), models)
+            with self.assertRaisesRegex(ValueError, "레이어 범위"):
+                save_config(self.root, "rear", dict(self.row, model="deepseek", cut=40), models)
             with self.assertRaisesRegex(ValueError, "stage_pair"):
                 save_config(self.root, "rear", dict(self.row, model="deepseek", cut=31), models)
             bind.assert_not_called()

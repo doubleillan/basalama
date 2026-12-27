@@ -131,6 +131,12 @@ void check_cache_tail() {
     assert(!cursor.commit(1) && cursor.commit(0) && cursor.commit(1));
     std::vector<uint8_t> tail(Tail::kBytes, 0xff);
     const auto write = [&](size_t off, int32_t val) { std::memcpy(tail.data() + off, &val, sizeof(val)); };
+    const auto half = std::span<const uint8_t>(tail).first(Tail::kCandidateCountOffset);
+    assert(valid(half, 0, 2) && !valid(half, 0, 1) && !valid(tail, 0, 2));
+    write(Tail::kSelectedOffset, 0);
+    assert(!valid(half, 0, 2) && valid(half, 1, 2));
+    write(Tail::kSelectedOffset, 1);
+    assert(!valid(half, 2, 2) && valid(half, 3, 2));
     write(Tail::kSelectedOffset, 0);
     write(Tail::kCandidateCountOffset, 1);
     write(Tail::kCandidateIdsOffset, 0);

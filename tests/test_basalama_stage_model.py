@@ -61,7 +61,7 @@ def test_deepseek_pinned_pair(monkeypatch, tmp_path, catalog_bounds):
     with pytest.raises(ValueError):
         stage_model.contract(model,s,True)
     with pytest.raises(ValueError):
-        stage_model.contract(model,replace(s,cut=19))
+        stage_model.contract(model,replace(s,cut=40))
     s31 = replace(s, cut=31)
     b = stage_model.contract(model, s31)
     assert b.width == 93540 and b.identity != a.identity

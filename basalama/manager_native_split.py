@@ -81,6 +81,7 @@ class NativeSplitSettings:
     rear_mtp: str | None = None
     mtp_path: Path | None = None
     rear_model: str | None = None
+    auto_stage_pair: bool = False  # ephemeral, only for an unpinned managed worker
 
     @classmethod
     def from_file(cls, path: Path) -> NativeSplitSettings:
@@ -107,14 +108,14 @@ class NativeSplitSettings:
             raise ValueError("resident_budget_gib는 0보다 크고 1024 이하이어야 합니다.")
         pair = row.get("stage_pair")
         if pair is not None and (not isinstance(pair, list) or len(pair) != 2 or
-                any(not isinstance(h, str) or len(h) != 64 or any(c not in "0123456789abcdef" for c in h) for h in pair)):
+                not all(map(stage_model.is_stage_digest, pair))):
             raise ValueError("stage_pair requires two SHA-256 digests")
         profile = row.get("expert_profile")
         if profile is not None and (not isinstance(profile, str) or not profile.strip() or
                                     "\0" in profile or not Path(profile).is_absolute()):
             raise ValueError("expert_profile에 로컬 파일의 절대 경로를 지정하십시오.")
         return cls(model, endpoint.host, endpoint.port,
-                   _integer(row["cut"], 2, 1023, "cut"), _integer(row["context"], 64, 1048576, "context"),
+                   _integer(row["cut"], 1 if pair else 2, 1023, "cut"), _integer(row["context"], 64, 1048576, "context"),
                    endpoint.key, budget, tuple(pair) if pair else None,
                    Path(profile) if profile is not None else None, allow_prepare=allow_prepare,
                    kv_cache=stage_model.parse_kv_cache(row.get("kv_cache", "fp16")))
@@ -146,6 +147,26 @@ def _stage_candidates(members, rear, cut):
                 0 <= low <= begin < end <= high <= MODEL_LAYERS):
             candidates.append((high - low, item["path"]))
     return [path for _, path in sorted(candidates)]
+
+
+def deepseek_pin(catalog, model_id, cut, *, rear, engram_id=None):
+    """Authenticate only an unambiguous catalog source, including the front's external table."""
+    from .deepseek_handoff import STAGE_CUTS
+    if type(cut) is not int or cut not in STAGE_CUTS:
+        raise ValueError("DeepSeek 1214 분할 경계가 올바르지 않습니다.")
+    catalog.refresh()
+    model = catalog.get(model_id)
+    if not model or model.get("arch") != "deepseek41":
+        raise ValueError("DeepSeek 1214 모델을 찾을 수 없습니다.")
+    model = dict(model, _modules_dir=getattr(getattr(catalog, "config", None), "modules_dir", None))
+    if not rear and engram_id:
+        model = split_engram.apply(catalog, model, engram_id, cut)
+    if model.get("stage_members"):
+        paths = _stage_candidates(model["stage_members"], rear, cut)
+        if len(paths) != 1:
+            raise ValueError("DeepSeek 구간 파일을 하나로 특정할 수 없습니다. stage_pair를 지정하십시오.")
+        model["path"] = paths[0]
+    return stage_model._bind_deepseek(model, "rear" if rear else "front", cut=cut).pin()
 
 
 def stage_engine_options(command, model, settings, layers, cache, *, legacy, rear):
@@ -240,6 +261,8 @@ class ManagerNativeSplit:
         model = catalog.get(self.settings.model)
         if not model:
             raise ValueError("Configured stage model not found")
+        if self.settings.auto_stage_pair and model["arch"] != "deepseek41":
+            raise ValueError("DeepSeek stage model changed")
         if model["arch"] == "deepseek41":
             modules_dir = getattr(getattr(catalog, "config", None), "modules_dir", None)
             model = dict(model, _modules_dir=modules_dir)
@@ -273,9 +296,32 @@ class ManagerNativeSplit:
         s = self.settings
         return probe(Endpoint(s.host, s.port, s.key))
 
+    def _pinned_settings(self, plan, cancel=None):
+        """Read both local sources concurrently, then let contract() recheck them at launch."""
+        s = self.settings
+        if not s.allow_prepare or s.kv_cache != "fp16" or s.segments:
+            raise StageError("DeepSeek 1214 자동 분할에는 원격 준비와 FP16 KV가 필요합니다.")
+        if cancel:
+            cancel()
+        with _close_stage_resource(self._peer(timeout=905), "pin_peer_close") as peer:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(peer.call, dict(op="deepseek_pin", model=s.rear_model or s.model, cut=s.cut))
+                front = deepseek_pin(self.session.catalog, s.model, s.cut, rear=False,
+                                     engram_id=getattr(plan, "engram_id", None))
+                reply = future.result()
+        if cancel:
+            cancel()
+        if reply.get("error") == "worker busy":
+            raise StageError("후단 PC에서 다른 모델을 사용 중입니다.")
+        if reply.keys() != {"pin"} or not stage_model.is_stage_digest(reply["pin"]):
+            raise StageError("후단 DeepSeek 파일을 검증할 수 없습니다. 작업기 버전과 모델 구간을 확인하십시오.")
+        return replace(s, stage_pair=(front, reply["pin"]))
+
     def _prepare_request(self):
         s = self.settings
         request = dict(op="prepare", model=s.rear_model or s.model, cut=s.cut, context=s.context)
+        if s.auto_stage_pair and s.stage_pair:
+            request["stage_pair"] = list(s.stage_pair)
         if s.kv_cache != "fp16":
             request["kv_cache"] = s.kv_cache
         if s.expert_prediction:
@@ -780,6 +826,11 @@ class ManagerNativeSplit:
     @contextmanager
     def _running(self, messages, count, think, plan=None, cancel=None, budget=None, *, keep_resident=False):
         s = self.settings
+        if s.auto_stage_pair and s.stage_pair is None:
+            pinned = ManagerNativeSplit(self.session, self._pinned_settings(plan, cancel))
+            with pinned._running(messages, count, think, plan, cancel, budget, keep_resident=keep_resident) as result:
+                yield result
+            return
         t_load_start = time.perf_counter_ns()
         with ExitStack() as resources:
             local = None

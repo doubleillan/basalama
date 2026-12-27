@@ -7,7 +7,7 @@ import os
 import time
 
 from .expert_activity import stage_activity
-from .manager_native_split import NativeSplitSettings
+from .manager_native_split import NativeSplitSettings, deepseek_pin
 from .native_stage import WorkerLink, WorkerServer, require
 from .stage_link import private_host, read_settings
 from . import stage_model
@@ -70,7 +70,7 @@ def rear_config(path: Path, key: str):
 
 class ManagedLink(WorkerLink):
     """Detach and finish any pending frame before closing its native child."""
-    def __init__(self, prepare_request, unload_request=None):
+    def __init__(self, prepare_request, unload_request=None, pin_request=None):
         super().__init__()
         self.lock = RLock()
         self._cond = Condition(self.lock)
@@ -78,6 +78,7 @@ class ManagedLink(WorkerLink):
         self._replacing = False
         self.prepare_request = prepare_request
         self.unload_request = unload_request
+        self.pin_request = pin_request
 
     def replace(self, adapter):
         with self._cond:
@@ -94,6 +95,8 @@ class ManagedLink(WorkerLink):
                 self._cond.notify_all()
 
     def handle(self, request):
+        if request.get("op") == "deepseek_pin" and self.pin_request is not None:
+            return self.pin_request(request)
         if request.get("op") == "prepare":
             return self.prepare_request(request)
         if request.get("op") == "unload" and self.unload_request is not None:
@@ -124,7 +127,9 @@ class ManagedWorker:
         self.pending_settings = None
         self.retry_at = 0.0
         self._running = False
-        self.link = ManagedLink(self._prepare_request, self._unload_request)
+        self._pin_lock = RLock()
+        self._verified_rear = None
+        self.link = ManagedLink(self._prepare_request, self._unload_request, self._pin_request)
         self.phase = "configured"
 
     def status(self):
@@ -196,7 +201,7 @@ class ManagedWorker:
     @staticmethod
     def _topology(s):
         return None if s is None or not s.model else (
-            s.model, s.cut, s.context, s.kv_cache, s.segments,
+            s.model, s.cut, s.context, s.kv_cache, s.segments, getattr(s, "stage_pair", None),
             bool(getattr(s, "expert_prediction", False)),
             str(getattr(s, "expert_profile", "") or ""),
             str(getattr(s, "mtp_path", "") or ""),
@@ -230,6 +235,27 @@ class ManagedWorker:
                 self.phase = "listening"
         return {"status": "unloaded"}
 
+    def _pin_request(self, request):
+        # Only a dynamic, prepare-enabled worker may attest a local catalog ID.
+        # Keep disk I/O off the session/adapter locks. No remote paths are accepted.
+        from .deepseek_handoff import STAGE_CUTS
+        require(self.allow_prepare and self.settings.model is None, "remote preparation is disabled")
+        model, cut = request.get("model"), request.get("cut")
+        require(request.keys() == {"op", "model", "cut"} and isinstance(model, str)
+                and bool(model.strip()) and len(model) <= 256 and type(cut) is int and cut in STAGE_CUTS,
+                "model or topology mismatch")
+        with self._pin_lock:
+            with self.guard:
+                require(not self.stop.is_set() and not self._adapter_owned(self.link.adapter), "worker busy")
+            try:
+                digest = deepseek_pin(self.session.catalog, model, cut, rear=True)
+            except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+                return {"error": "DeepSeek local source unavailable"}
+            with self.guard:
+                require(not self.stop.is_set(), "worker busy")
+                self._verified_rear = (model, cut, digest)
+            return {"pin": digest}
+
     def _prepare_request(self, request):
         require(self.allow_prepare, "remote preparation is disabled")
         s = self.settings
@@ -245,7 +271,7 @@ class ManagedWorker:
                     "model or topology mismatch")
             target = s
         else:
-            allowed_keys = {"op", "model", "cut", "context", "kv_cache", "segments", "expert_prediction", "expert_rank", "mtp_module"}
+            allowed_keys = {"op", "model", "cut", "context", "kv_cache", "segments", "expert_prediction", "expert_rank", "mtp_module", "stage_pair"}
             require({"op", "model", "context"} <= request.keys() <= allowed_keys,
                     "model or topology mismatch")
             model = request["model"]
@@ -275,11 +301,21 @@ class ManagedWorker:
             else:
                 require("cut" in request, "model or topology mismatch")
                 cut = request["cut"]
-                require(type(cut) is int and 2 <= cut <= 1023, "model or topology mismatch")
+                minimum = 1 if "stage_pair" in request else 2
+                require(type(cut) is int and minimum <= cut <= 1023, "model or topology mismatch")
             require(isinstance(model, str) and bool(model.strip()) and len(model) <= 256
                     and type(context) is int and 64 <= context <= 1048576
                     and kv in stage_model.ALL_KV_MODES,
                     "model or topology mismatch")
+            pair = None
+            if "stage_pair" in request:
+                pins = request["stage_pair"]
+                require(isinstance(pins, list) and len(pins) == 2 and all(map(stage_model.is_stage_digest, pins))
+                        and kv == "fp16" and context >= 1024 and segments is None and not exp_pred and not req_mtp,
+                        "model or topology mismatch")
+                with self.guard:
+                    require(self._verified_rear == (model, cut, pins[1]), "model or topology mismatch")
+                pair = tuple(pins)
             require(req_rank is None or isinstance(req_rank, str), "invalid expert rank")
             if req_rank not in (None, "", "auto", "none"):
                 from . import modules
@@ -318,6 +354,7 @@ class ManagedWorker:
                 mtp_path = chosen
             target = replace(s, model=model, cut=cut, context=context,
                              kv_cache=stage_model.parse_kv_cache(kv), segments=segments,
+                             stage_pair=pair, auto_stage_pair=pair is not None,
                              expert_prediction=exp_pred, expert_profile=rank_path, mtp_path=mtp_path)
         switched = self._schedule(target)
         if switched == "worker_busy":

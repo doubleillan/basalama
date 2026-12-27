@@ -110,11 +110,11 @@ def layout(app, preset):
         raise PresetError("3개 이상 구간 또는 원격 우선 분산은 현재 qwen4exp 모델만 지원합니다.")
     cut = rows[0]["end"]
     if arch == "deepseek41":
-        from .deepseek_handoff import LAYER_CUT, CACHE_LAYER_CUT, MODEL_LAYERS, EMBEDDING_WIDTH
+        from .deepseek_handoff import STAGE_CUTS, MODEL_LAYERS, EMBEDDING_WIDTH
         if (layers != MODEL_LAYERS or model.get("embedding_length") != EMBEDDING_WIDTH or
-                cut not in (LAYER_CUT, CACHE_LAYER_CUT) or model.get("format") == "basalt-pack"):
-            raise PresetError("DeepSeek 1214 분산 채팅에는 분할 20 또는 31의 검증된 GGUF 구간이 필요합니다.")
-    if classic_two and not 2 <= cut < layers:
+                cut not in STAGE_CUTS or model.get("format") == "basalt-pack"):
+            raise PresetError("DeepSeek 1214 분산 채팅에는 분할 1~39의 검증된 GGUF 구간이 필요합니다.")
+    if classic_two and arch != "deepseek41" and not 2 <= cut < layers:
         raise PresetError("저장된 레이어 구간이나 컨텍스트를 확인하세요.")
     try:
         if classic_two:
@@ -243,8 +243,8 @@ def runtime(app, plan):
     if not split:
         raise PresetError("분산 추론 작업기 미설정. PC 상태 조회가 되더라도 추론 작업기가 따로 연결돼야 합니다.")
     s = split.settings
-    if plan.arch == "deepseek41":
-        if not s.model or s.model != plan.model or s.cut != plan.cut:
+    if plan.arch == "deepseek41" and s.model:
+        if s.model != plan.model or s.cut != plan.cut:
             raise PresetError("DeepSeek 1214의 등록된 모델과 분할 경계를 확인하십시오.")
         try:
             stage_model.validate_stage_selection(app.catalog.get(plan.model), s)
@@ -293,6 +293,7 @@ def runtime(app, plan):
         from .manager_native_split import ManagerNativeSplit
         return ManagerNativeSplit(split.session, replace(
             s, host=chosen_host, model=plan.model, cut=plan.cut, context=plan.context, kv_cache=plan.kv_cache,
+            auto_stage_pair=plan.arch == "deepseek41",
             expert_prediction=plan.expert_prediction, rear_rank=remote_rank_map.get(plan.peer),
             rear_mtp=plan.mtp_module, rear_model=rear_model))
     if host != s.host:

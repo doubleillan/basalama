@@ -21,9 +21,9 @@ and positional reads; this change has not been verified with GPU inference.
 For separate source slices, `basalama.deepseek_stages.plan_deepseek_stage_manifest`
 checks explicit, ordered layer assignments from headers only. It leaves the token
 embedding and disk-backed Engram on the front and the output head on the rear.
-The generic planner rejects cuts that move a compressed KV/index consumer away
-from its owning layer. The specialized 1214 cut-31 candidate instead defines an
-explicit replica; see the [split release gate](basalama-deepseek-verification.md).
+The two-stage 1214 planner assigns the compressed-cache replica and the
+selected Engram rows needed by the rear at each boundary. See the
+[split release gate](basalama-deepseek-verification.md).
 Neither manifest preparation nor local header tests verify GPU inference.
 
 ## Cut-20 hand-off and stage invariants
@@ -66,7 +66,7 @@ The stage adapter and its hardware verification must preserve these invariants:
 
 For the validated DeepSeek 1214 variant, `plan_deepseek1214_stage_weights(local_gguf, "front" | "rear")` in
 `basalama/deepseek_stage_weights.py` produces stage-local source extents and byte/shape/type checks. It can run on
-each PC without the other PC's file. The front selects layers 0–19 only, with a disk-only token-embedding source
+each PC without the other PC's file. At cut 20 the front selects layers 0–19 only, with a disk-only token-embedding source
 and validated Engram extent/hash metadata; it does not select the head. The rear selects layers 20–39 plus the
 final head and norm and does not select the redundant token embedding or any Engram section. Its compressed
 key/index cache is produced at layer 20; query-only index layers 24, 28, 32 and 36 reuse the local keys.

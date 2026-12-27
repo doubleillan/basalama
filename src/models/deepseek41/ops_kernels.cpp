@@ -473,29 +473,34 @@ public:
 
     bool export_stage_cache(int64_t pos, std::span<uint8_t> tail, void* stream, std::string& err) override {
         using Wire = stage_cache::Tail;
-        const int src = ctxp::kReplicaKvSource;
-        if (!m_.network_stage() || tier_lo_ != 0 || m_.tier_layers(card_) != ctxp::kReplicaCut ||
-            fmt_ != CacheFormat::Fp16 || tail.size() != Wire::kBytes || !staged_replica_position(pos)) {
+        const int cut = m_.tier_layers(card_), src = ctxp::replica_source(cut);
+        if (!m_.network_stage() || tier_lo_ != 0 || src < 0 || fmt_ != CacheFormat::Fp16 ||
+            tail.size() != stage_handoff::delta_bytes(cut) || !staged_replica_position(pos, src)) {
             err = "deepseek41: invalid front cache export";
             return false;
         }
+        const int ratio = g_.compress_ratio[(size_t) src];
+        const bool complete = (pos + 1) % ratio == 0;
+        const int64_t row = pos / ratio;
         auto* dst = tail.data();
+        // The producer retains partial groups. Do not read an unfinalized GPU row.
+        if (!complete) std::memset(dst, 0, Wire::kSelectedOffset);
         auto s = (cudaStream_t) stream;
         const core::OnDevice here(dev_);
         const auto down = [&](size_t off, const void* from, size_t bytes) {
             return cudaMemcpyAsync(dst + off, from, bytes, cudaMemcpyDeviceToHost, s) == cudaSuccess;
         };
         // All layer event joins are already on s. The next native command cannot reuse the scratch until this ACK.
-        if (!down(Wire::kLatentOffset, comp_kv_[(size_t) src] + lat_b_ * pos, lat_b_) ||
-            !down(Wire::kIndexKeyOffset, comp_ik_[(size_t) src] + idx_b_ * pos, idx_b_) ||
+        if ((complete && (!down(Wire::kLatentOffset, comp_kv_[(size_t) src] + lat_b_ * row, lat_b_) ||
+                          !down(Wire::kIndexKeyOffset, comp_ik_[(size_t) src] + idx_b_ * row, idx_b_))) ||
             !down(Wire::kSelectedOffset, ids_, Wire::kSelectedCount * sizeof(int32_t)) ||
-            !down(Wire::kCandidateCountOffset, cand_n_, sizeof(int32_t)) ||
-            !down(Wire::kCandidateIdsOffset, cand_, Wire::kCandidateCount * sizeof(int32_t)) ||
+            (ratio == 1 && (!down(Wire::kCandidateCountOffset, cand_n_, sizeof(int32_t)) ||
+                            !down(Wire::kCandidateIdsOffset, cand_, Wire::kCandidateCount * sizeof(int32_t)))) ||
             cudaStreamSynchronize(s) != cudaSuccess) {
             err = "deepseek41: cache export CUDA copy failed";
             return false;
         }
-        if (!stage_cache::valid(tail, pos)) {
+        if (!stage_cache::valid(tail, pos, ratio)) {
             err = "deepseek41: cache export contains invalid indices";
             return false;
         }
@@ -504,9 +509,10 @@ public:
 
     bool import_stage_cache(int64_t pos, std::span<const uint8_t> tail, void* stream, std::string& err) override {
         using Wire = stage_cache::Tail;
-        const int src = ctxp::kReplicaKvSource;
-        if (m_.cache_replica() != src || fmt_ != CacheFormat::Fp16 ||
-            !replica_cursor_.ready(pos) || !staged_replica_position(pos) || !stage_cache::valid(tail, pos)) {
+        const int src = m_.cache_replica();
+        const int ratio = src >= 0 ? g_.compress_ratio[(size_t) src] : 0;
+        if (src < 0 || src != ctxp::replica_source(tier_lo_) || fmt_ != CacheFormat::Fp16 ||
+            !replica_cursor_.ready(pos) || !staged_replica_position(pos, src) || !stage_cache::valid(tail, pos, ratio)) {
             err = "deepseek41: invalid rear cache delta";
             return false;
         }
@@ -516,12 +522,14 @@ public:
             return cudaMemcpyAsync(to, tail.data() + off, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess;
         };
         // Put the new row at its absolute position; earlier rows stay on the rear. The normal attention
-        // stream dependency also orders this upload before layer 31 or either rear Level2 indexer reads it.
-        if (!up(comp_kv_[(size_t) src] + lat_b_ * pos, Wire::kLatentOffset, lat_b_) ||
-            !up(comp_ik_[(size_t) src] + idx_b_ * pos, Wire::kIndexKeyOffset, idx_b_) ||
+        // stream dependency also orders this upload before the first rear layer or a local Level2 indexer reads it.
+        const bool complete = (pos + 1) % ratio == 0;
+        const int64_t row = pos / ratio;
+        if ((complete && (!up(comp_kv_[(size_t) src] + lat_b_ * row, Wire::kLatentOffset, lat_b_) ||
+                          !up(comp_ik_[(size_t) src] + idx_b_ * row, Wire::kIndexKeyOffset, idx_b_))) ||
             !up(ids_, Wire::kSelectedOffset, Wire::kSelectedCount * sizeof(int32_t)) ||
-            !up(cand_n_, Wire::kCandidateCountOffset, sizeof(int32_t)) ||
-            !up(cand_, Wire::kCandidateIdsOffset, Wire::kCandidateCount * sizeof(int32_t))) {
+            (ratio == 1 && (!up(cand_n_, Wire::kCandidateCountOffset, sizeof(int32_t)) ||
+                            !up(cand_, Wire::kCandidateIdsOffset, Wire::kCandidateCount * sizeof(int32_t))))) {
             err = "deepseek41: cache import CUDA copy failed";
             return false;
         }
@@ -1687,8 +1695,7 @@ private:
     float *h_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *d_x_host_ = nullptr;
     int32_t *h_ids_ = nullptr, *h_pos_ = nullptr, *d_ids_host_ = nullptr;
     uint32_t *h_join_ = nullptr, *d_join_ = nullptr;   // the word a layer's weighted sum waits for (mapped)
-    bool staged_replica_position(int64_t pos) const {
-        const int src = ctxp::kReplicaKvSource;
+    bool staged_replica_position(int64_t pos, int src) const {
         return pos >= 0 && pos < backed_positions_ && pos == staged_pos_ && staged_T_ == 1 &&
                comp_kv_[(size_t) src] && comp_ik_[(size_t) src];
     }

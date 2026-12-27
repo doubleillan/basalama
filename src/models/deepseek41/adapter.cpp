@@ -41,7 +41,7 @@ public:
         const double role = core::exp_flag("network-stage", 0);
         if (!role) return std::nullopt;
         const double cut = core::exp_flag("network-cut", 0);
-        if ((role != 1 && role != 2) || (cut != stage_handoff::kStageCut && cut != stage_handoff::kCacheStageCut) || !o.serve ||
+        if ((role != 1 && role != 2) || !stage_handoff::supported_cut(cut) || !o.serve ||
             cards.size() != 1 || o.gpus.cards.size() != 1 || o.spec > 1 || o.suffix_draft > 0 ||
             !o.spec_oracle.empty() || o.batch > 1 || o.vision || o.kv != "fp16" || o.ple_io != "direct") {
             basalt::log::error("basalt deepseek41 stage", "expected a supported cut, one GPU and session, FP16 KV, direct Engram, and no draft or vision");

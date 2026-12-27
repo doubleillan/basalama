@@ -20,7 +20,7 @@ from pathlib import Path
 import stat
 from typing import TYPE_CHECKING
 
-from .deepseek_handoff import CACHE_LAYER_CUT, LAYER_CUT
+from .deepseek_handoff import LAYER_CUT, STAGE_CUTS
 
 if TYPE_CHECKING:
     from .deepseek_stage_weights import NativeStageWeightPlan
@@ -123,7 +123,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     parser.add_argument("role", choices=("front", "rear"))
     parser.add_argument("gguf", type=Path, help="the local source GGUF for this role")
-    parser.add_argument("--cut", type=int, choices=(LAYER_CUT, CACHE_LAYER_CUT), default=LAYER_CUT,
+    parser.add_argument("--cut", type=int, choices=STAGE_CUTS, default=LAYER_CUT,
                         help="the first layer on the rear")
     parser.add_argument("--engram", type=Path, help="exact external GGUF table to pin with the front")
     parser.add_argument("--modules-dir", type=Path, help="shared attachment root containing engram/")

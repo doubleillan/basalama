@@ -1,6 +1,7 @@
 // The DeepSeek41 1214 stage payload and cursor. Not a loader or an inference entry point.
 #pragma once
 
+#include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/handoff_layout.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 
@@ -14,31 +15,44 @@
 namespace basalt::models::deepseek41::stage_handoff {
 
 inline constexpr int kStageCut = 20, kStageLayers = 40, kWidth = 5120;
-inline constexpr int kCacheStageCut = 31;
+inline constexpr int kCacheStageCut = 31;  // original cache-enabled preset
+// The CLI supplies doubles. Reject fractional boundaries before narrowing.
+constexpr bool supported_cut(double cut) noexcept {
+    return cut >= 1 && cut < kStageLayers && cut == static_cast<int>(cut);
+}
+constexpr bool needs_cache(int cut) noexcept { return ctxp::replica_source(cut) >= 0; }
+inline constexpr size_t kEngramBytes = 24 * 144;  // 24 IQ4_NL rows of 256 values per Engram layer
+constexpr size_t engram_bytes(int cut) { return ((cut <= 1) + (cut <= 14)) * kEngramBytes; }
 inline constexpr int64_t kMinContext = 1024, kMaxContext = 1048576;
 static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559 && std::endian::native == std::endian::little);
 
 // Wire offsets relative to the end of the mHC row. Indices are signed LE i32.
-struct Cut31Cache {
+struct CacheDelta {
     static constexpr int kSelectedCount = 512, kCandidateCount = 2048;
-    static constexpr size_t kLatentOffset = 0;      // layer 20, 512 FP16 lanes
-    static constexpr size_t kIndexKeyOffset = kLatentOffset + 512 * 2;  // layer 20, 128 FP16 lanes
-    static constexpr size_t kSelectedOffset = kIndexKeyOffset + 128 * 2;  // layer 28, padded with -1
+    static constexpr size_t kLatentOffset = 0;      // producer, 512 FP16 lanes
+    static constexpr size_t kIndexKeyOffset = kLatentOffset + 512 * 2;  // producer, 128 FP16 lanes
+    static constexpr size_t kSelectedOffset = kIndexKeyOffset + 128 * 2;  // last front indexer, padded with -1
     static constexpr size_t kCandidateCountOffset = kSelectedOffset + kSelectedCount * sizeof(int32_t);
     static constexpr size_t kCandidateIdsOffset = kCandidateCountOffset + sizeof(int32_t);
     static constexpr size_t kBytes = kCandidateIdsOffset + kCandidateCount * sizeof(int32_t);
 };
 
+using Cut31Cache = CacheDelta;
+constexpr size_t delta_bytes(int cut) {
+    // The ratio-two groups have no Level2 candidate blocks.
+    return !needs_cache(cut) ? 0 : cut < kStageCut ? CacheDelta::kCandidateCountOffset : CacheDelta::kBytes;
+}
+
 struct Parts {
     std::span<const std::byte> residuals;     ///< FP32 [rows][4][5120] after the stage's last FFN hc_post
     std::span<const std::byte> previous_mix;  ///< FP32 [rows][24] from the stage's last layer
-    std::span<const std::byte> cache{};       ///< cut 31 only
+    std::span<const std::byte> cache{};       ///< cache delta, then requested Engram rows in layer order
 };
 
 class Layout {
 public:
     static std::optional<Layout> make(int64_t first_pos, int rows, int64_t context, int cut = kStageCut) noexcept {
-        if ((cut != kStageCut && cut != kCacheStageCut) || (cut == kCacheStageCut && rows != 1) ||
+        if (!supported_cut(cut) || (cut != kStageCut && rows != 1) ||
             context < kMinContext || context > kMaxContext || rows < 1 ||
             rows > prefillp::kMaxChunk || first_pos < 0 || first_pos > context - rows) return std::nullopt;
         return Layout(first_pos, rows, context, cut);
@@ -51,7 +65,7 @@ public:
     constexpr int cut() const noexcept { return cut_; }
     constexpr int mix_slot() const noexcept { return hc_handoff_mix_slot(cut_); }
     constexpr HcHandoffBytes bytes() const noexcept { return hc_handoff_bytes((size_t) rows_, kWidth); }
-    constexpr size_t cache_bytes() const noexcept { return cut_ == kCacheStageCut ? Cut31Cache::kBytes : 0; }
+    constexpr size_t cache_bytes() const noexcept { return delta_bytes(cut_) + engram_bytes(cut_); }
     constexpr size_t wire_bytes() const noexcept { return bytes().total() + cache_bytes(); }
 
     std::optional<Parts> decode(std::span<const std::byte> payload) const noexcept {

@@ -191,6 +191,10 @@ def _covers(bounds, begin, end, total):
             and 0 <= bounds[0] <= begin < end <= bounds[1] <= total)
 
 
+def is_stage_digest(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
 def validate_stage_selection(model, settings, *, rear=False):
     """Reject impossible stage setups using catalog metadata only."""
     kv = validate_kv_cache(model, settings.kv_cache)
@@ -205,17 +209,16 @@ def validate_stage_selection(model, settings, *, rear=False):
     ):
         raise ValueError("모델 파일의 분할 구간 정보가 올바르지 않습니다.")
     if arch == "deepseek41":
-        from .deepseek_handoff import CACHE_LAYER_CUT, EMBEDDING_WIDTH, LAYER_CUT, MODEL_LAYERS, DeepseekHandoff
+        from .deepseek_handoff import EMBEDDING_WIDTH, MODEL_LAYERS, DeepseekHandoff
 
+        if kv != "fp16":
+            raise ValueError("DeepSeek 1214 네트워크 분할에는 FP16 KV가 필요합니다.")
         if layers != MODEL_LAYERS or model.get("embedding_length") != EMBEDDING_WIDTH:
             raise ValueError("DeepSeek 분산 추론은 1214의 모델 구성을 지원합니다.")
-        if cut not in (LAYER_CUT, CACHE_LAYER_CUT):
-            raise ValueError(f"DeepSeek 1214의 분할 경계는 {LAYER_CUT} 또는 {CACHE_LAYER_CUT}이어야 합니다.")
         handoff = DeepseekHandoff(0, 1, settings.context, cut)
         pins = settings.stage_pair
         if (not isinstance(pins, (list, tuple)) or len(pins) != 2
-                or any(not isinstance(pin, str) or len(pin) != 64
-                       or any(c not in "0123456789abcdef" for c in pin) for pin in pins)):
+                or not all(map(is_stage_digest, pins))):
             raise ValueError("DeepSeek 1214는 해당 분할에 등록된 앞단·후단 파일 검증값(stage_pair)이 필요합니다.")
         begin, end = (cut, layers) if rear else (0, cut)
         spans = (item.get("stage") for item in members) if members else (model.get("stage"),)

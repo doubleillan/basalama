@@ -97,7 +97,7 @@ public:
         (void) pos; (void) n_tokens; (void) stream; (void) err;
         return true;
     }
-    /// Private stage cut-31 cache delta at the currently staged single position.
+    /// Private stage cache delta at the currently staged single position.
     virtual bool export_stage_cache(int64_t, std::span<uint8_t>, void*, std::string& err) {
         err = "stage cache export unavailable";
         return false;

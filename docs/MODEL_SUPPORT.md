@@ -15,7 +15,7 @@ This table separates **Discovery** (catalog/header inspection), **Load** (refere
 | `gemma4-26b-nvfp4` | `gemma4` | NVFP4 MoE (30L, 128E) + BF16 Attn | **Verified** | **Verified** (`basalt-ram:` tied FP8 head + FP8 attn/MLP + folded router + NVFP4 expert arena) | **Verified** (`"The capital of France is Paris."`, **177.42 tok/s**, 5.64 ms/tok) | `gemma4-30x128.prof` auto-attached; zero disk copy |
 | `gemma4-31b` | `gemma4` | Q4_K / Q6_K Dense (60L) | **Verified** | **Verified** (native `native_mmvq` + `iq_embed_rows`, 0 B RAM map) | **Verified** (`"The capital of France is Paris."`, **78.01 tok/s**, 12.82 ms/tok) | Zero re-quantization, zero VRAM bloat |
 | `gemma4-e2b-q4` | `gemma4` | E2B (PLE) | **Verified** | Unsupported geometry in Basalt 0.7.3 | Unsupported by Basalt 0.7.3 | Basalt 0.7.3 supports Gemma 4 12B/26B/31B only |
-| DeepSeek V4.1 Flash 1214 | `deepseek41` | IQ1_M sliced GGUF (40L, 384E, disk Engram) | Cut-20 header and load-plan checks; cut-31 CPU wire checks | Stage adapters in source; native GPU load unverified | **Unverified** | Front-only disk Engram, rear-only output head; cut-31 replica [release gate](basalama-deepseek-verification.md) |
+| DeepSeek V4.1 Flash 1214 | `deepseek41` | IQ1_M sliced GGUF (40L, 384E, disk Engram) | Two-stage plans and CPU wire checks for cuts 1–39 | Native stages require local layer coverage and FP16 KV | **Hardware verification required** | Front disk Engram and rear output head, see [release gate](basalama-deepseek-verification.md) |
 
 ## Notes
 - **Separate K/V KV Cache Settings**: Chat UI & controller expose `kv-cache` (K) and `kv-cache-v` (V) separately, resolving valid combinations to Basalt's `--kv` flag (`fp16`, `int8`, `q4_0`, `nvfp4`, `k8v4`, `k8v5`, `fp8`).

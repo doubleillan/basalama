@@ -205,7 +205,7 @@ def rig(tmp_path, monkeypatch, request):
 
     def connect(address, timeout):
         assert address == ("192.168.10.7", 19549)
-        sock = InMemoryConnection(link, settings.key, records)
+        sock = InMemoryConnection(records.link, settings.key, records)
         records.connections.append(sock)
         return sock
 
@@ -221,7 +221,10 @@ def rig(tmp_path, monkeypatch, request):
     monkeypatch.setattr(manager, "NativeStage", Native)
     monkeypatch.setattr(stage_worker, "NativeStage", Native)
     monkeypatch.setattr(manager, "_load_basalt_tokenizer", load_tokenizer)
-    records.front = manager.ManagerNativeSplit(NS(reserve_idle_engine=reserve), settings)
+    records.front = manager.ManagerNativeSplit(
+        NS(reserve_idle_engine=reserve, catalog=catalog("front", front_item)), settings)
+    records.rear_catalog = catalog("rear", rear_item)
+    records.config = config
     records.rear = lambda: stage_worker.prepare(config, rear_settings, catalog("rear", rear_item))
     records.settings = settings
     records.handoff = handoff
@@ -335,3 +338,75 @@ def test_pinned_preset_chat(rig):
         rig.front.settings = replace(s, stage_pair=None)
         with pytest.raises(preset_chat.PresetError, match="stage_pair"):
             list(preset_chat.stream(app, data))
+
+
+@pytest.mark.parametrize("rig", [1, 2, 3, 8, 11, 14, 16, 20, 23, 24, 25, 29, 31, 32, 36, 39], indirect=True)
+def test_dynamic_preset_attests_both_catalog_sources_and_launches_signed_pair(rig, monkeypatch):
+    from contextlib import ExitStack
+    from basalama import managed_worker, preset_chat, stage_link
+
+    s = rig.settings
+    base = replace(s, model=None, stage_pair=None, cut=0, context=0)
+    front_catalog, rear_catalog = rig.front.session.catalog, rig.rear_catalog
+    front_item = front_catalog.get(s.model)
+    front_item["stage_members"] = [dict(path=str(rig.front_src), stage=[0, s.cut])]
+    rear_catalog.get(s.model)["stage"] = [s.cut, 40]
+    worker = managed_worker.ManagedWorker(NS(catalog=rear_catalog), base, (), False, True)
+    rig.link = worker.link
+    rig.front.settings = base
+    app = NS(catalog=front_catalog, native_split=rig.front,
+             cluster=NS(list_nodes=lambda: [dict(id="rear", url="http://192.168.10.7:19542")]))
+    monkeypatch.setattr(stage_link, "choose_reachable_host", lambda host, fb, port: host)
+    preset = dict(id="auto", model_id=s.model, context=1024, spec_mode="off", think=False,
+                  layout_rows=[dict(pc=pc, model=s.model, start=lo, end=hi, memory="gpu", gpu=0)
+                               for pc, lo, hi in (("local", 0, s.cut), ("rear", s.cut, 40))])
+    plan = preset_chat.layout(app, preset)
+    runtime = preset_chat.runtime(app, plan)
+    assert runtime.settings.auto_stage_pair and runtime.settings.stage_pair is None
+    with ExitStack() as stack:
+        def launch(target):
+            assert target.stage_pair == s.stage_pair and target.auto_stage_pair
+            adapter = stack.enter_context(stage_worker.prepare(rig.config, target, rear_catalog))
+            worker.link.replace(adapter)
+            worker.phase = "ready"
+        monkeypatch.setattr(worker, "_schedule", launch)
+        events = list(runtime.stream_chat([dict(role="user", content="hello")], 3,
+                                          think=False, plan=plan, keep_resident=False))
+        assert events[-1]["done"] and events[-1]["eval_count"] == 3
+        assert rig.ops.count("deepseek_pin") == 1 and rig.ops.count("prepare") == 1
+        assert worker.link.adapter.owner is None and rig.front.settings.stage_pair is None
+        assert all(sock.closed for sock in rig.connections)
+
+
+def test_dynamic_stage_refuses_unverified_or_replaced_sources(rig):
+    from basalama import managed_worker
+    s = rig.settings
+    base = replace(s, model=None, stage_pair=None, cut=0, context=0)
+    sess = NS(catalog=rig.rear_catalog)
+    pin = dict(op="deepseek_pin", model=s.model, cut=s.cut)
+    request = dict(op="prepare", model=s.model, cut=s.cut, context=s.context, stage_pair=list(s.stage_pair))
+    for settings, allowed in ((s, True), (base, False)):
+        worker = managed_worker.ManagedWorker(sess, settings, (), False, allowed)
+        with pytest.raises(wire.StageError):
+            worker.link.handle(pin)
+        with pytest.raises(wire.StageError):
+            worker.link.handle(request)
+    worker = managed_worker.ManagedWorker(sess, base, (), False, True)
+    with pytest.raises(wire.StageError):
+        worker.link.handle(request)
+    for invalid in (dict(pin, path="file"), dict(pin, cut=0), dict(pin, cut=True), dict(pin, cut=40)):
+        with pytest.raises(wire.StageError):
+            worker.link.handle(invalid)
+    assert "error" in worker.link.handle(dict(pin, model="unknown"))
+    assert worker.link.handle(pin) == {"pin": s.stage_pair[1]}
+    for invalid in (dict(request, stage_pair=["x", s.stage_pair[1]]),
+                    dict(request, stage_pair=["0"*64, "0"*64]), dict(request, cut=21),
+                    dict(request, kv_cache="fp8"), dict(request, segments=[[20, 40]])):
+        with pytest.raises(wire.StageError):
+            worker.link.handle(invalid)
+    rig.rear_src.write_bytes(b"remote replaced")
+    with pytest.raises(stage_model.StageSourceMismatch):
+        manager.ManagerNativeSplit(None, replace(s, auto_stage_pair=True))._model(sess.catalog, rear=True)
+    with pytest.raises(ValueError, match="stage_pair"):
+        manager.deepseek_pin(rig.front.session.catalog, s.model, s.cut, rear=False)
+    assert not rig.stages

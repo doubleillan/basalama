@@ -48,7 +48,7 @@ public:
             return {};
         };
         const bool front = role == StageEnd::Front;
-        if (cut != stage_handoff::kStageCut && cut != stage_handoff::kCacheStageCut) return fail("unsupported cut");
+        if (!stage_handoff::supported_cut(cut)) return fail("unsupported cut");
         const int lo = front ? 0 : cut, hi = front ? cut : stage_handoff::kStageLayers;
         constexpr size_t kMaxDescriptor = 256 * 1024;  // current recipe < 100 KiB
         Json root;

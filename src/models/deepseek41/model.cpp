@@ -139,7 +139,7 @@ DsModel::~DsModel() {
 bool DsModel::plan_stage_weights(const GgufModel& file, StageEnd role, int cut, std::string_view descriptor, Geometry geometry,
                                  int device, core::LoadPlan& reads, std::string& err) {
     constexpr int layers = stage_handoff::kStageLayers;
-    if (cut != stage_handoff::kStageCut && cut != stage_handoff::kCacheStageCut) {
+    if (!stage_handoff::supported_cut(cut)) {
         err = "deepseek41: unsupported stage cut";
         return false;
     }
@@ -157,7 +157,7 @@ bool DsModel::plan_stage_weights(const GgufModel& file, StageEnd role, int cut, 
         err = "deepseek41: compressed attention topology differs from the supported model";
         return false;
     }
-    auto cache = ctxp::plan_stage_caches(geometry.compress_ratio, lo, hi, cut == stage_handoff::kCacheStageCut);
+    auto cache = ctxp::plan_stage_caches(geometry.compress_ratio, lo, hi, stage_handoff::needs_cache(cut));
     if (!cache) {
         err = "deepseek41: stage requires a nonlocal compressed cache or index";
         return false;
@@ -997,6 +997,10 @@ model::Result DsModel::plan_network(const model::LoadRequest& req, const GgufMod
         if (!engram_->open(table.shard(pi).path(), e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes))
             return {model::Status::Error, err};
         e.present = true;
+    } else {
+        // Front owns the hash and the disk reader. Rear projects only the
+        // already selected IQ4_NL rows carried by this token's stage payload.
+        for (int il : {1, 14}) if (il >= cut) pack_.engram.layers.push_back(il);
     }
     set_cache_format(CacheFormat::Fp16);
     set_tiers(req);

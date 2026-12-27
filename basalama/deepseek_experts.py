@@ -104,7 +104,8 @@ def plan_deepseek_experts(ranges: Iterable[ExpertRange]) -> ExpertPlan:
     return _plan_deepseek_experts(ranges, {})
 
 
-def _plan_deepseek_experts(ranges: Iterable[ExpertRange], reports: dict[Path, dict]) -> ExpertPlan:
+def _plan_deepseek_experts(ranges: Iterable[ExpertRange], reports: dict[Path, dict], *,
+                           front_reads_engram: bool = False) -> ExpertPlan:
     expected = None
     next_layer = None
     plans: list[ExpertLayer] = []
@@ -129,7 +130,10 @@ def _plan_deepseek_experts(ranges: Iterable[ExpertRange], reports: dict[Path, di
         bounds = report["declared_stage_bounds"]
         if bounds is not None and (lo < bounds[0] or hi > bounds[1]):
             raise ValueError("assigned DeepSeek41 layer exceeds the source's declared stage bounds")
-        if any(lo <= layer < hi for layer in engram_layers):
+        # For a network split only the front reads the disk table, even at cut 1.
+        need_table = (lo == 0 and bool(engram_layers)) if front_reads_engram else any(
+            lo <= layer < hi for layer in engram_layers)
+        if need_table:
             table = report["tensors"].get(_ENGRAM)
             if table is None:
                 raise ValueError("DeepSeek41 stage owns an Engram layer but its source has no Engram table")
