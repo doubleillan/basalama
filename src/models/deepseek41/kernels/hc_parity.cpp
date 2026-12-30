@@ -93,8 +93,13 @@ std::vector<float> run_pre(const std::vector<float>& x, const std::vector<float>
 }
 
 std::vector<float> run_post(const std::vector<float>& f, const std::vector<float>& x, const std::vector<float>& coef,
-                            int T) {
-    Dev<float> df(f), dx(x), dc(coef), out((size_t) T * FLAT);
+                            int T, bool inplace = false) {
+    Dev<float> df(f), dx(x), dc(coef);
+    if (inplace) {
+        hc_post(df.p, dx.p, dc.p, kHcCoef, T, D, dx.p, nullptr);
+        return dx.down();
+    }
+    Dev<float> out((size_t) T * FLAT);
     hc_post(df.p, dx.p, dc.p, kHcCoef, T, D, out.p, nullptr);
     return out.down();
 }
@@ -184,6 +189,8 @@ int main(int argc, char** argv) {
             auto p = run_pre(xs, c, kHcCoef, T);
             bitwise = bitwise && !std::memcmp(p.data(), &pre_dev[(size_t) start * D], (size_t) T * D * 4);
             auto o = run_post(fs, xs, c, T);
+            const auto in_place = run_post(fs, xs, c, T, true);
+            v.expect(!std::memcmp(o.data(), in_place.data(), o.size() * sizeof(float)), "in-place hc_post changed output");
             bitwise = bitwise && !std::memcmp(o.data(), &post_dev[(size_t) start * FLAT], (size_t) T * FLAT * 4);
         }
     std::printf("window/position independence: %s\n", bitwise ? "bitwise identical" : "DIFFERS");

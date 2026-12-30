@@ -15,6 +15,14 @@ class DsModel;
 /// Bytes between experts in a staging buffer: the layer's blob rounded up to whole blocks of its two formats.
 uint64_t staged_stride(const ExpertLayer& e);
 
+// Per-token device storage and fixed CPU staging use the same format decision as the layer loop.
+struct PromptEngram {
+    size_t columns = 0;       // projected input, in floats per token
+    size_t device_raw = 0;    // packed bytes per token when the GPU expands the rows
+    size_t host_bytes = 0;    // pinned FP32 pieces only for CPU expansion
+};
+PromptEngram prompt_engram(const EngramInfo& en);
+
 /// What the prompt path and the image path take in host RAM at their peak. It is allocated before the RAM tier reads the
 /// free memory, so the tier sizes beside it, and nothing large is allocated per request after it. Prompts are read one at
 /// a time, so the prompt buffers are one set; each slot has its own image buffers.
@@ -38,13 +46,12 @@ public:
     uint8_t* ring = nullptr;            ///< [ring_pieces][slot], pinned
     int ring_pieces = 0;
     uint8_t* stage[2] = {};             ///< [kStageExperts][slot] each, pinned: a short read's two launches
-    float* hx = nullptr;                ///< [share_rows][n_embd] a short read's activations, pinned
-    float* hrows = nullptr;             ///< [kShareRows][n_embd] rows the CPU returns, pinned and mapped
+    float* hrows = nullptr;             ///< [share_rows][n_embd] pinned CPU inputs, then expert outputs
     uint8_t* act = nullptr;             ///< [share_rows][kNativeActBytes] the CPU's quantized activations
-    int share_rows = 0;                 ///< most tokens of a short read
-    std::vector<float> embed;           ///< [kEmbedRows][4 streams][n_embd]
+    int share_rows = 0;                 ///< maximum CPU output rows and distinct input tokens
+    std::vector<float> embed;           ///< [kEmbedRows][n_embd] on the embedding owner only
     float* engram_rows = nullptr;       ///< [kEngramRows * n_cols][row_values] dequantized, pinned: two staging pieces
-    std::vector<uint8_t> engram_raw[2]; ///< a chunk's Engram reads and the next one's: [layer][kMaxChunk * n_cols][row_bytes]
+    std::vector<uint8_t> engram_raw[2]; ///< current and next reads, each bounded by the maximum local chunk or network batch
     size_t engram_layer = 0;            ///< bytes of one layer in engram_raw
 
     struct Image {

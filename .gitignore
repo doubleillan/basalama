@@ -20,6 +20,9 @@ __pycache__/
 # basalama local state, caches, credentials, and model artifacts
 .local/
 .basalama/
+.agents/
+.graphifyignore
+graphify-out/
 connection-data/
 experiments/
 scratch/

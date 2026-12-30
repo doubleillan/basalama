@@ -4,6 +4,7 @@
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 #include "basalt/platform/memory.hpp"
@@ -32,8 +33,19 @@ uint64_t staged_stride(const ExpertLayer& e) {
     return (e.blob_bytes + unit - 1) / unit * unit;
 }
 
+PromptEngram prompt_engram(const EngramInfo& en) {
+    // A rear stage may have default hash dimensions but no Engram layers.
+    if (en.layers.empty()) return {};
+    const size_t heads = (size_t) en.hash.n_cols();
+    const size_t columns = heads * (size_t) en.row_values;
+    if (en.row_values == 256 && kernels::embed_type_supported(en.type) &&
+        en.row_bytes == kernels::iq_row_bytes(en.type, 256))
+        return {columns, heads * en.row_bytes, 0};
+    return {columns, 0, (size_t) prefillp::kEngramRows * columns * sizeof(float)};
+}
+
 PromptHost::~PromptHost() {
-    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hx, (void*) hrows, (void*) engram_rows})
+    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hrows, (void*) engram_rows})
         if (p) cudaFreeHost(p);
     platform::free_aligned(act);
 }
@@ -43,12 +55,14 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     const size_t n = (size_t) g.n_embd;
     bool all_stq = !m.pack().experts.empty();
     for (const ExpertLayer& e : m.pack().experts) {
+        if (m.network_stage() && !e.blob_bytes) continue;
         slot = std::max<size_t>(slot, (size_t) staged_stride(e));
         const bool is_stq = kernels::cpu::exl3_supported(e.gu_type) || kernels::cpu::stq_pair_supported(e.gu_type);
         all_stq = all_stq && is_stq;
     }
     const size_t stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
-    share_rows = (int) ((prefillp::kAheadPairs + g.n_used - 1) / g.n_used);   // a read past this stages its groups ahead
+    const auto plan = prefillp::host_plan(m.network_stage(), g.n_expert, g.n_used);
+    share_rows = plan.cpu_rows;
     auto pin = [&](auto*& p, size_t bytes, unsigned flags) {
         if (bytes == 0) return true;
         void* v = nullptr;
@@ -62,7 +76,7 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     bool ok = pin(ring, (size_t) pieces * slot, kPortable) &&
               pin(stage[0], stage_cap * slot, kPortable) &&
               pin(stage[1], stage_cap * slot, kPortable) &&
-              pin(hx, (size_t) share_rows * n * 4, kPortable) && pin(hrows, (size_t) prefillp::kShareRows * n * 4, kMapped);
+              pin(hrows, (size_t) share_rows * n * sizeof(float), kMapped);
     act = ok ? (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) share_rows, 64) : nullptr;
     if (!ok || !act) {
         cudaGetLastError();
@@ -75,18 +89,18 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         v.assign(count, 0);
         bytes_ += count * sizeof(v[0]);
     };
-    take(embed, (size_t) prefillp::kEmbedRows * kHcMult * n);
+    if (!m.network_stage() || m.tier_lo() == 0) take(embed, (size_t) prefillp::kEmbedRows * n);
     const EngramInfo& en = m.pack().engram;
     if (!en.layers.empty()) {
         const size_t cols = (size_t) en.hash.n_cols();
-        // pinned: the staging pieces' H2D copies must be able to run under the layers beside them
-        const size_t rows_bytes = (size_t) prefillp::kEngramRows * cols * en.row_values * sizeof(float);
+        // Only host dequantization uses the two pinned FP32 staging pieces.
+        const size_t rows_bytes = prompt_engram(en).host_bytes;
         if (!pin(engram_rows, rows_bytes, kPortable)) {
             err = "deepseek41: out of host memory for the Engram staging pieces";
             return false;
         }
         bytes_ += rows_bytes;
-        engram_layer = (size_t) prefillp::kMaxChunk * cols * en.row_bytes;
+        engram_layer = (size_t) plan.max_tokens * cols * en.row_bytes;
         for (std::vector<uint8_t>& r : engram_raw) take(r, engram_layer * en.layers.size());
     }
     // a picture's decode and patch rows grow in its slot's vectors while it is read and are freed with images_done: standing

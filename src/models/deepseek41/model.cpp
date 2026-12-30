@@ -412,8 +412,9 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     for (const auto& tl : s.layers) max_layer_blob = std::max(max_layer_blob, tl.blob_bytes);
     if (max_layer_blob > 0)
         s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
-    s.ring_pieces = prefillp::kRingPieces;
-    s.share_max_tokens = prefillp::kMaxChunk;
+    const auto prompt = prefillp::host_plan(network_stage(), g.n_expert, g.n_used);
+    s.ring_pieces = prompt.ring_pieces;
+    s.share_max_tokens = prompt.max_tokens;
     // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free
     // memory, with the prompt path's buffers: the first card's tier opens them once - PromptHost::open is not
     // idempotent, a second call would overwrite its pointers and leak the first allocation - and the second card's
@@ -446,8 +447,9 @@ prefillp::Dims DsModel::prompt_dims() const {
     d.n_used = g.n_used;
     d.n_expert = g.n_expert;
     d.n_ff_exp = g.n_ff_exp;
-    d.engram_cols = (int64_t) pack_.engram.hash.n_cols() * 256;
-    d.engram_row_bytes = (uint64_t) pack_.engram.hash.n_cols() * pack_.engram.row_bytes;
+    const auto engram = prompt_engram(pack_.engram);
+    d.engram_cols = (int64_t) engram.columns;
+    d.engram_row_bytes = engram.device_raw;
     bool has_stq = false;
     auto is_stq_or_exl3 = [](int t) {
         return basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::stq_pair_supported(t);

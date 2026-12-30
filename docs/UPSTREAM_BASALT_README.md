@@ -1,21 +1,17 @@
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
+> **Upstream Archive Notice**: This file is an archived copy of the upstream **Basalt 0.7.3** README kept for attribution and reference. `basalama` is an independent derivative project. For the official Basalt project, releases, and author sponsorship, visit [https://github.com/jesdga95/basalt](https://github.com/jesdga95/basalt).
+
+# Basalt (Upstream Reference)
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
 (Arm64, sm_121), with what does not fit in VRAM
 (the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basalt.jgulfo.com](https://basalt.jgulfo.com).
 
-<p align="center"><img src="docs/img/frontend.gif" alt="The Basalt web UI while a reply streams" width="720"></p>
+<p align="center"><img src="img/frontend.gif" alt="The Basalt web UI while a reply streams" width="720"></p>
 
-**Help wanted:** spare Blackwell compute for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
+**Help wanted:** spare Blackwell compute for testing? See [Contributing](../CONTRIBUTING.md#other-ways-to-help).
 
 Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakYWw9G6).
-
-<p align="center">
-  <a href="https://github.com/sponsors/jesdga95"><img src="assets/donate/github.svg" height="44" alt="Sponsor on GitHub"></a>
-  <a href="https://ko-fi.com/jesdga"><img src="assets/donate/kofi.svg" height="44" alt="Support on Ko-fi"></a>
-  <a href="https://paypal.me/jesdga"><img src="assets/donate/paypal.svg" height="44" alt="Donate on PayPal"></a>
-</p>
 
 ## Requirements
 

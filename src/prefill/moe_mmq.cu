@@ -203,6 +203,11 @@ bool supported(int t) {
     }
 }
 
+bool same_q8_layout(int a, int b) {
+    // Use the quantizer's own dispatch key, including its scale and partial-sum layout.
+    return supported(a) && supported(b) && mmq_get_q8_1_ds_layout((ggml_type) a) == mmq_get_q8_1_ds_layout((ggml_type) b);
+}
+
 bool fits(int t, int64_t w_rows) {
     if (!supported(t)) return false;
     // mul_mat_q_case's choice: the "fallback" configs when the rows are not a multiple of 128; then

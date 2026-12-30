@@ -167,7 +167,15 @@ public:
         // Keep CPU expert-pool workers awake across the peer PC's stage latency so they do not sleep every token.
         if (m_.shared_tier(0).tier && m_.shared_tier(0).tier->pool())
             m_.shared_tier(0).tier->pool()->set_spin_before_sleep(std::chrono::milliseconds(250));
+        // A preview can outlive one front command only. The next batch must independently validate
+        // its IDs and position, and the window hash also covers the n-gram history at the boundary.
+        std::vector<int32_t> expected_batch;
+        auto discard_preview = [&] {
+            if (!expected_batch.empty() && prefill_) prefill_->cancel_ahead();
+            expected_batch.clear();
+        };
         auto reset = [&] {
+            discard_preview();
             if (cudaStreamSynchronize(stream_) != cudaSuccess) return false;
             ops_->reset();
             hist_.clear();
@@ -179,6 +187,7 @@ public:
         };
         auto run = [&](int64_t pos, int32_t token, unsigned char* data, int32_t& next,
                        const model::DecodeRequest& request) {
+            if (!expected_batch.empty()) discard_preview();
             std::string err;
             if (request.sampling && !prepare_draw(request, err)) {
                 basalt::log::error("basalt deepseek41 stage", "%s", err.c_str());
@@ -195,7 +204,10 @@ public:
             }
             return ok;
         };
-        auto prompt = [&](int64_t pos, std::span<const int32_t> tokens, std::span<uint8_t> wire) {
+        auto prompt = [&](int64_t pos, std::span<const int32_t> tokens, std::span<uint8_t> wire,
+                          std::span<const int32_t> preview) {
+            if (!expected_batch.empty() && !std::equal(expected_batch.begin(), expected_batch.end(), tokens.begin(), tokens.end()))
+                discard_preview();
             std::string err;
             sync_rewind(pos);
             settle_tier();
@@ -210,12 +222,17 @@ public:
                 lend_tiers();
                 ok = make_prefill_fit(stage_handoff::kBatchRows, err);
             }
-            if (ok) ok = prefill_->run_stage(tokens, pos, wire, hist_, err);
+            // A borrowed workspace is returned at the end of the command and cannot retain a ticket.
+            if (!short_prompt_) preview = {};
+            if (ok) ok = prefill_->run_stage(tokens, pos, wire, hist_, err, preview);
             if (!ok) {
+                if (prefill_) prefill_->cancel_ahead();
                 cudaStreamSynchronize(stream_);
                 basalt::log::error("basalt deepseek41 stage", "prompt at %lld: %s", (long long) pos, err.c_str());
                 return false;
             }
+            if (preview.empty()) expected_batch.clear();
+            else expected_batch.assign(preview.begin(), preview.end());
             kv_valid_ = (int64_t) hist_.size();
             close_prompt_path();
             return true;

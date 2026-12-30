@@ -6,6 +6,7 @@
 #include "models/deepseek41/stage_metadata.hpp"
 #include "models/deepseek41/stage_cache.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <chrono>
@@ -197,6 +198,29 @@ void check_cache_tail() {
     assert(!valid(tail, 8) && valid(tail, 9));   // future position
     write(Tail::kCandidateCountOffset, INT32_MAX);
     assert(!valid(tail, 30));
+
+    // Empty, partial and full lists. A stray byte anywhere in the padded suffix is still invalid.
+    std::fill(tail.begin(), tail.end(), 0xff);
+    write(Tail::kCandidateCountOffset, 0);
+    assert(valid(tail, 0));
+    for (size_t i : {Tail::kSelectedOffset + 5, Tail::kCandidateCountOffset - 1,
+                     Tail::kCandidateIdsOffset, Tail::kCandidateIdsOffset + 333, Tail::kBytes - 1}) {
+        tail[i] = 0xfe;
+        assert(!valid(tail, 0));
+        if (i < Tail::kCandidateCountOffset) assert(!valid(half, 0, 2));
+        tail[i] = 0xff;
+    }
+    constexpr int last = ds::IndexerArgs{}.block_size * Tail::kCandidateCount - 1;
+    for (int j = 0; j < Tail::kSelectedCount; ++j) write(Tail::kSelectedOffset + sizeof(int32_t) * j, j);
+    for (int j = 0; j < Tail::kCandidateCount; ++j) write(Tail::kCandidateIdsOffset + sizeof(int32_t) * j, j);
+    write(Tail::kCandidateCountOffset, Tail::kCandidateCount);
+    assert(valid(tail, last) && valid(half, last, 2));
+    write(Tail::kCandidateCountOffset, Tail::kCandidateCount - 1);
+    assert(!valid(tail, last));
+    write(Tail::kBytes - sizeof(int32_t), -1);
+    assert(valid(tail, last));
+    write(Tail::kCandidateCountOffset, Tail::kCandidateCount);
+    assert(!valid(tail, last));  // a declared candidate cannot be padding
 }
 
 int main(int argc, char** argv) {

@@ -1,7 +1,10 @@
 // src/models/deepseek41/prefill_plan_test.cpp - the prompt chunk choice and the cache give-back rule (host only).
 #include "models/deepseek41/prefill_plan.hpp"
+#include "models/deepseek41/prefill_routes.hpp"
 
+#include <algorithm>
 #include <cstdio>
+#include <vector>
 
 using namespace basalt::models::deepseek41::prefillp;
 
@@ -14,7 +17,79 @@ static int g_fail = 0;
         }                                                                 \
     } while (0)
 
+// Compare every (token, slot) index with the original append-per-expert grouping.
+// Reuse one workspace across layers, window sizes, a failed route and a new prompt.
+static void check_expert_rows() {
+    ExpertRows rows;
+    auto compare = [&](const std::vector<int32_t>& ids, int experts) {
+        std::vector<std::vector<int32_t>> reference((size_t) experts);
+        for (size_t p = 0; p < ids.size(); ++p) reference[(size_t) ids[p]].push_back((int32_t) p);
+        const bool ok = rows.group(ids, experts);
+        CHECK(ok);
+        if (!ok) return;
+        for (size_t e = 0; e < reference.size(); ++e) {
+            const auto actual = rows[e];
+            const auto& want = reference[e];
+            CHECK(std::equal(actual.begin(), actual.end(), want.begin(), want.end()));
+        }
+    };
+    compare({}, 4);
+    compare({3, 1, 3, 1, 3, 3}, 5);
+    compare({0}, 1);
+    uint32_t state = 12345;
+    for (int tokens : {1024, 1024, 1023, 512, 256, 1, kMaxChunk, 32}) {
+        std::vector<int32_t> ids((size_t) tokens * 6);
+        for (auto& id : ids) {
+            state = 1664525u * state + 1013904223u;
+            id = (int32_t) ((state >> 8) % 384u);
+        }
+        compare(ids, 384);
+        std::fill(ids.begin(), ids.end(), 383);
+        compare(ids, 384);
+    }
+    const int32_t negative[] = {0, -1, 3}, past_end[] = {0, 3, 4};
+    CHECK(!rows.group(negative, 4));
+    CHECK(!rows.group(past_end, 4));
+    CHECK(!rows.group({}, 0));
+    compare({0, 2, 0, 2, 1, 0}, 4);
+}
+
+static void check_cpu_inputs() {
+    CpuInputs inputs;
+    inputs.reset(1024);
+    CHECK(inputs.size() == 0 && !inputs.contiguous());
+    CHECK(inputs.add(1023) == 0 && inputs.source(0) == 0);
+    CHECK(inputs.add(1021) == 1 && inputs.add(1023) == 0);
+    CHECK(inputs.size() == 2 && !inputs.contiguous());
+    CHECK(inputs.source(0) == 0 && inputs.source(1) == 1);
+    // Completing the interval switches to a direct read in original token order.
+    CHECK(inputs.add(1022) == 2 && inputs.contiguous());
+    CHECK(inputs.source(0) == 2 && inputs.source(1) == 0 && inputs.source(2) == 1);
+    inputs.reset(256);
+    for (int i = 255; i >= 0; --i) CHECK(inputs.add(i) == 255 - i);
+    CHECK(inputs.size() == 256 && inputs.contiguous());
+    for (int i = 0; i < 256; ++i) CHECK(inputs.source((size_t) i) == (size_t) (255 - i));
+}
+
 int main() {
+    check_expert_rows();
+    check_cpu_inputs();
+    // The distributed 1214 stages read at most 1024 * 6 pairs, below the file read-ahead threshold.
+    const auto network = host_plan(true, 384, 6);
+    const auto local = host_plan(false, 384, 6);
+    CHECK(network.max_tokens == 1024 && network.ring_pieces == 0 && network.cpu_rows == 384);
+    CHECK(kEmbedRows == network.max_tokens);
+    for (int split = 1; split < 40; ++split) {
+        CHECK(stage_ffn_end(0, split, 40, false) == split);   // all front layers feed the handoff
+        CHECK(stage_ffn_end(split, 40, 40, false) - split == 39 - split);
+        CHECK(stage_ffn_end(split, 40, 40, true) == 40);     // a dump needs the last FFN too
+    }
+    CHECK(stage_ffn_end(39, 40, 40, false) == 39);           // one rear layer, attention only
+    CHECK(stage_ffn_end(0, 40, 40, false) == 40);            // standalone route unchanged
+    CHECK(stage_ffn_end(12, 24, 40, false) == 24);           // intermediate stages must hand off
+    CHECK(local.max_tokens == kMaxChunk && local.ring_pieces == kRingPieces && local.cpu_rows == 384);
+    CHECK(host_plan(false, kShareRows + 1, 6).cpu_rows == kShareRows);
+    CHECK(host_plan(true, 384, 8).ring_pieces == 0);
     constexpr uint64_t GiB = 1ull << 30;
     // a read's rows left short: nothing from one window before its stop on reads one, at the last layer either
     {
@@ -38,6 +113,19 @@ int main() {
     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;
     d.expert_blob_bytes = 6ull << 20;
 
+    // 24+16 has both Engram layers on the front. The rear needs only attention / MoE scratch.
+    {
+        Dims front = d, rear = d;
+        front.engram_cols = 24 * 256;
+        front.engram_row_bytes = 24 * 144;
+        rear.engram_cols = 0;
+        rear.engram_row_bytes = 0;
+        CHECK(layer_scratch_vectors(true) == 5 && layer_scratch_vectors(false) == 1);
+        for (int rows : {256, 512, 1024}) {
+            const uint64_t extra = 4 * 5120 * sizeof(float) + 24 * 256 * sizeof(float) + 24 * 144;
+            CHECK(workspace_bytes(front, rows) - workspace_bytes(rear, rows) == (uint64_t) rows * extra);
+        }
+    }
     CHECK(per_token_bytes(d) > 0 && fixed_bytes(d, 1024) > 0);
     CHECK(workspace_bytes(d, 8192) - workspace_bytes(d, 4096) == per_token_bytes(d) * 4096);
     // a short chunk's launches hold its rows only; the long ones are capped

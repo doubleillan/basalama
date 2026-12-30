@@ -9,13 +9,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
+#include <span>
 #include <sstream>
 #include <string>
 #include <vector>
 
 namespace basalt::model {
 
-using StagePrefill = std::function<bool(int64_t, std::span<const int32_t>, std::span<uint8_t>)>;
+// The last span previews the next front batch for I/O only. It owns no positions or wire bytes.
+using StagePrefill = std::function<bool(int64_t, std::span<const int32_t>, std::span<uint8_t>, std::span<const int32_t>)>;
 
 // Only the private child pipe. The parent owns authentication, retries and leases.
 template<class Step, class Reset>
@@ -27,11 +29,12 @@ int stage_pipe(int lo, int hi, int64_t ctx, int vocab, size_t bytes, Step step, 
     size_t limit = bytes * 2 + 100;
     if (prefill) {
         if (batch_limit < 32 || batch_limit > 2048 || bytes * batch_limit > (96u << 20)) return 2;
-        limit = 64 * bytes + 4096 + 12 * batch_limit;
+        limit = 64 * bytes + 4096 + (lo ? 12u : 24u) * batch_limit;
         if (limit >= (32u << 20)) return 2;
     }
     std::vector<uint8_t> row(bytes);
-    std::vector<int32_t> tokens;
+    std::vector<int32_t> tokens, preview;
+    if (prefill && !lo) std::puts("INFO prefill_next=1");
     if (placement) std::puts("INFO placement=1");
     if (activity) std::puts("INFO expert_activity=1");
     bool observe = false;
@@ -69,7 +72,9 @@ int stage_pipe(int lo, int hi, int64_t ctx, int vocab, size_t bytes, Step step, 
             std::istringstream in(std::move(line));
             int64_t pos;
             if (!(in >> op)) return reject();
-            const bool batch = op == "BATCH_PREFILL";
+            const bool hinted = op == "BATCH_PREFILL_NEXT";
+            if (hinted && lo) return reject();
+            const bool batch = hinted || op == "BATCH_PREFILL";
             const bool prompt = batch || op == "PREFILL";
             int count = 1;
             if (prompt) {
@@ -80,6 +85,13 @@ int stage_pipe(int lo, int hi, int64_t ctx, int vocab, size_t bytes, Step step, 
             if (pos != next || pos > ctx - count) return reject();
             tokens.resize((size_t) count);
             for (auto& t : tokens) if (!(in >> t) || t < 0 || t >= vocab) return reject();
+            preview.clear();
+            if (hinted) {
+                int n;
+                if (!(in >> n) || n < 1 || n > batch_limit || n > ctx - pos - count) return reject();
+                preview.resize((size_t) n);
+                for (auto& t : preview) if (!(in >> t) || t < 0 || t >= vocab) return reject();
+            }
             const auto payload = stage_field(in);
             row.resize(bytes * count);
             if (!lo) {
@@ -88,7 +100,7 @@ int stage_pipe(int lo, int hi, int64_t ctx, int vocab, size_t bytes, Step step, 
                 if (payload != "raw" || !std::cin.read((char*) row.data(), (std::streamsize) row.size())) return reject();
             } else if (!stage_decode(payload, row)) return reject();
             if (prompt) {
-                if (!prefill(pos, tokens, row)) return reject();
+                if (!prefill(pos, tokens, row, preview)) return reject();
                 if (lo) {
                     for (int i = 0; i < count; ++i) sampler.next(pos + i, tokens[(size_t) i]);
                     if (!stage_payload(batch ? "STAGE_BATCH_PREFILL" : "STAGE_PREFILL", pos, "-", count)) return 1;

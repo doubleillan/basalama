@@ -1587,7 +1587,7 @@ if($('residency-pause'))$('residency-pause').onclick=()=>{
  btn.classList.toggle('paused',residencyPaused);
  btn.textContent=residencyPaused?'모니터링 켜기':'모니터링 끄기';
  expertLive.scopeVersion++;
- expertLive.prevFreq.clear();
+ expertLive.prevFreq.clear();expertLive.reuse=null;
  expertLive.heat.clear();
  expertLive.lastDelta.clear();
  expertLive.lastSampleMs=0;
@@ -1633,6 +1633,7 @@ const expertLive={
  layers:[],
  layout:null,
  prevFreq:new Map(),
+ reuse:null,
  heat:new Map(),
  lastDelta:new Map(),
  hoveredCell:null,
@@ -1688,7 +1689,7 @@ function syncResidencyLiveTab(){
 }
 
 function stopExpertLiveLoop(){
- expertLive.prevFreq.clear();
+ expertLive.prevFreq.clear();expertLive.reuse=null;
  expertLive.lastSampleMs=0;
  expertLive.heat.clear();
  expertLive.lastDelta.clear();
@@ -1779,7 +1780,7 @@ function setExpertLiveScope(pc){
  expertLive.pcId=pc;
  expertLive.sessionId=null;expertLive.model=null;expertLive.scope='none';
  expertLive.scopeVersion++;
- expertLive.prevFreq.clear();expertLive.heat.clear();expertLive.lastDelta.clear();
+ expertLive.prevFreq.clear();expertLive.reuse=null;expertLive.heat.clear();expertLive.lastDelta.clear();
  expertLive.lastSampleMs=0;expertLive.lookupsPerSec=0;
  expertLive.rankOrders.clear();expertLive.rankSource='';expertLive.rankLoadedPc=null;
  expertLive.isLive=false;expertLive.source='idle';expertLive.layers=[];expertLive.baseDirty=true;
@@ -1863,10 +1864,58 @@ async function pollExpertActivity(force=false){
  }
 }
 
+// Activity packets are cumulative. Compare distinct (layer, expert) keys
+// between positive deltas; identical polls do not form a new observation.
+function updateExpertReuse(payload,delta,reset){
+ const v=expertLive;
+ if(!v.isLive||residencyPaused){v.reuse=null;return;}
+ const shape=new Map();
+ for(const row of v.layers){
+  if(row.snapshot||row.dense||!(row.tier?.length>1)||row.tier.length!==row.freq?.length)continue;
+  shape.set(row.layer,row.freq.length+':'+(payload.layer_pcs?.[row.layer]??''));
+ }
+ if(!shape.size){v.reuse=null;return;}
+ const source=JSON.stringify([v.pcId,v.scopeVersion,v.source,payload.session_id,payload.model,payload.scope,payload.pid]);
+ const last=v.reuse;
+ if(reset||!last||source!==last.source||shape.size!==last.shape.size||
+    [...shape].some(([layer,width])=>last.shape.get(layer)!==width)){
+  v.reuse={source,shape,active:null,counts:null};
+  return;
+ }
+ if(!delta.size)return;
+ const counts=new Map();
+ for(const key of delta.keys()){
+  const layer=Math.floor(key/65536);
+  if(!shape.has(layer))continue;
+  let count=counts.get(layer);
+  if(!count){count={active:0,both:0};counts.set(layer,count);}
+  count.active++;
+  if(last.active?.has(key))count.both++;
+ }
+ if(!counts.size)return;
+ last.counts=last.active?counts:null;
+ last.active=delta;
+}
+
+function expertReuseStat(mkStat,filter){
+ const sample=expertLive.reuse;
+ let active=0,both=0;
+ for(const [layer,count] of sample?.counts||[]){
+  if(filter!=='all'&&String(layer)!==String(filter))continue;
+  active+=count.active;both+=count.both;
+ }
+ const value=active?(100*both/active).toFixed(2)+'%':'—';
+ const sub=active?'직전 갱신 대비':!sample?'실시간 대기':sample.counts?'호출 대기':'비교 대기';
+ const stat=mkStat('','재사용률',value,sub);
+ stat.title=(active?'직전과 겹침 '+both.toLocaleString()+' / '+active.toLocaleString()+'개 · ':'')+
+  '호출이 있었던 최근 두 갱신 구간을 비교합니다. 이번 구간에 호출된 전문가 중 직전에도 호출된 비율이며, 같은 레이어와 번호는 한 번만 셉니다.';
+ return stat;
+}
+
 function ingestExpertActivity(payload){
  const sessionId=payload.session_id||null,model=payload.model||null,scope=payload.scope||'none';
  if(sessionId!==expertLive.sessionId||model!==expertLive.model||scope!==expertLive.scope){
-  expertLive.prevFreq.clear();expertLive.heat.clear();expertLive.lastDelta.clear();
+  expertLive.prevFreq.clear();expertLive.reuse=null;expertLive.heat.clear();expertLive.lastDelta.clear();
   expertLive.lastSampleMs=0;expertLive.lookupsPerSec=0;
   expertLive.rankOrders.clear();expertLive.rankLoadedPc=null;expertLive.rankSource='';
   Object.assign(expertLive,{sessionId,model,scope});
@@ -1881,7 +1930,8 @@ function ingestExpertActivity(payload){
  expertLive.layers=layers;
 
  let deltaSum=0;
- let hasPrior=expertLive.prevFreq.size>0;
+ const hasPrior=expertLive.prevFreq.size>0;
+ let countersReset=!hasPrior;
  const nextDelta=new Map();
  for(const l of layers){
   const freq=l.freq||[];
@@ -1890,6 +1940,7 @@ function ingestExpertActivity(payload){
    const key=keyBase+e;
    const cur=freq[e]||0;
    const prev=expertLive.prevFreq.get(key);
+   if(cur<prev&&!l.snapshot&&!l.dense&&freq.length>1)countersReset=true;
    if(prev!==undefined&&cur>prev){
     const d=cur-prev;
     deltaSum+=d;
@@ -1899,6 +1950,7 @@ function ingestExpertActivity(payload){
    expertLive.prevFreq.set(key,cur);
   }
  }
+ updateExpertReuse(payload,nextDelta,countersReset);
  expertLive.lastDelta=nextDelta;
  expertLive.baseDirty=true;
  if(hasPrior&&dt>0){
@@ -2292,11 +2344,13 @@ function renderExpertLiveShell(){
 function updateExpertLiveStats(){
  const statsEl=$('expert-live-stats'),countEl=$('expert-live-count');
  if(!statsEl)return;
+ let hasExperts=false;
  let cVram=0,cPeer=0,cRam=0,cSsd=0,fVram=0,fPeer=0,fRam=0,fSsd=0,fTotal=0,layerCount=0;
  const filter=expertLive.layerFilter;
  for(const l of (expertLive.layers||[])){
   if(filter!=='all'&&String(l.layer)!==String(filter))continue;
   layerCount++;
+  if(!l.dense&&l.tier?.length>1)hasExperts=true;
   const tier=l.tier||[],freq=l.freq||[];
   for(let e=0;e<tier.length;e++){
    const t=tier[e],f=freq[e]||0;
@@ -2330,6 +2384,7 @@ function updateExpertLiveStats(){
   const rate=expertLive.lookupsPerSec>=1000?(expertLive.lookupsPerSec/1000).toFixed(1)+'k/s':Math.round(expertLive.lookupsPerSec)+'/s';
   items.push(mkStat('','조회 속도',rate,useFreq?'활성 가중 비율':'배치 비율'));
  }
+ if(hasExperts)items.push(expertReuseStat(mkStat,filter));
  statsEl.replaceChildren(...items);
  if(countEl){
   countEl.textContent=filter==='all'

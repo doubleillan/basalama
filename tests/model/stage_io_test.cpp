@@ -75,7 +75,9 @@ bool prompt_pipe() {
             return pos == 5 && t == 6 && p[0] == 6 && draw.sampling && draw.history_len == 6 &&
                    std::equal(draw.history, draw.history + 6, std::array<int32_t, 6>{1, 2, 3, 4, 5, 6}.begin());
         };
-        StagePrefill prefill = [&](int64_t pos, std::span<const int32_t> tokens, std::span<uint8_t> payload) {
+        StagePrefill prefill = [&](int64_t pos, std::span<const int32_t> tokens, std::span<uint8_t> payload,
+                                  std::span<const int32_t> preview) {
+            if (!preview.empty()) return false;
             ++batches;
             return (pos == 0 || pos == 3) && tokens.size() == payload.size() &&
                    std::equal(tokens.begin(), tokens.end(), payload.begin());
@@ -94,10 +96,37 @@ bool prompt_pipe() {
         if (run(std::string("BATCH_PREFILL ") + bad + "\n") != 1) return false;
     return run("BATCH_PREFILL 0 0 1 1 raw\n\x01", false) == 1 && batches == 2 && steps == 2 && resets == 1;
 }
+bool preview_pipe() {
+    int calls = 0;
+    const auto run = [&](const std::string& commands, int lo = 0) {
+        std::istringstream input(commands);
+        auto* saved = std::cin.rdbuf(input.rdbuf());
+        auto step = [](int64_t, int32_t, uint8_t*, int32_t&, const DecodeRequest&) { return false; };
+        StagePrefill prompt = [&](int64_t pos, std::span<const int32_t> tokens, std::span<uint8_t> payload,
+                                  std::span<const int32_t> preview) {
+            ++calls;
+            if (payload.size() != tokens.size()) return false;
+            std::fill(payload.begin(), payload.end(), (uint8_t) 'x');
+            if (pos == 0) return tokens.size() == 3 && tokens[2] == 3 && preview.size() == 2 &&
+                                 preview[0] == 4 && preview[1] == 5;
+            // The preview does not commit positions. A different next batch is still authoritative.
+            return pos == 3 && tokens.size() == 2 && tokens[0] == 6 && tokens[1] == 7 && preview.empty();
+        };
+        const int rc = stage_pipe(lo, lo + 1, 8, 10, 1, step, [] { return true; }, {}, {}, prompt, 32);
+        std::cin.rdbuf(saved);
+        return rc;
+    };
+    if (run("BATCH_PREFILL_NEXT 0 0 3 1 2 3 2 4 5 -\nBATCH_PREFILL 0 3 2 6 7 -\n") != 0 || calls != 2)
+        return false;
+    for (const char* suffix : {"0 -", "-1 -", "33 -", "6 0 1 2 3 4 5 -", "1 -1 -", "1 10 -",
+                               "2 4 -", "2 4 5 raw", "2 4 5 - extra"})
+        if (run(std::string("BATCH_PREFILL_NEXT 0 0 3 1 2 3 ") + suffix + "\n") != 1) return false;
+    return run("BATCH_PREFILL_NEXT 0 0 3 1 2 3 2 4 5 raw\nabc", 1) == 1 && calls == 2;
+}
 } // namespace
 
 int main() {
-    if (!frames() || !fields() || !codec() || !prompt_pipe()) {
+    if (!frames() || !fields() || !codec() || !prompt_pipe() || !preview_pipe()) {
         std::fputs("stage pipe framing failed\n", stderr);
         return 1;
     }

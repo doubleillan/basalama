@@ -1,6 +1,7 @@
 // src/models/deepseek41/prefill_ffn.hpp - the routed and shared experts over a chunk of prompt tokens.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -46,20 +47,15 @@ void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, 
 class PrefillFfn {
 public:
     virtual ~PrefillFfn() = default;
-    /// Starts async D2H of router `ids` on a side stream right after the router kernel on `stream`, and primes the
-    /// ahead-prefetch stream on layer 0 of a long chunk so `shared()` executes while `ids` transfers.
-    virtual void prepare_routed(int layer, int n_tokens, const int32_t* ids, void* stream) = 0;
-    /// out[t] = sum_k weights[t][k] * expert(ids[t][k])(x[t]) for T tokens (x, out: [T][n_embd] device; ids, weights:
-    /// [T][k] device). Each expert the chunk routes to is staged once, from the ops' expert tier when it has one.
-    virtual bool routed(int layer, int n_tokens, const float* x, const int32_t* ids, const float* weights, float* out,
-                        void* stream, std::string& err) = 0;
+    /// Start the router-id transfer, then compute shared and routed experts on the same x and stream.
+    /// Only this call may reuse the shared expert's quantized input for the routed gather.
+    virtual bool experts(int layer, int n_tokens, const float* x, const int32_t* ids, const float* weights,
+                         float* shared_out, float* routed_out, void* stream, std::string& err) = 0;
     /// The layers with routed experts in the chunk about to start, 0.. in order: the tokens each one takes. With a layer
     /// split, the card's own layers, in its order (the first is the model's layer tier_lo(card)).
     virtual void chunk_layers(const std::vector<int>& tokens) = 0;
-    /// The shared expert over T tokens.
-    virtual bool shared(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// Attaches an optional temporary split-mode PeerShare borrowing the idle partner GPU during --gpu-mode split
-    /// prompts. Pass nullptr to detach; the share must outlive any routed() calls while attached.
+    /// prompts. Pass nullptr to detach; the share must outlive any experts() calls while attached.
     virtual void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) {
         (void) share;
         (void) rates;

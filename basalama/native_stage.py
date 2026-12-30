@@ -14,6 +14,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
+import io
 import ipaddress
 import math
 import json
@@ -107,6 +108,17 @@ def _prefill_limit(width, rows):
     return min(rows, MAX_PREFILL, (MAX_FRAME - 4096) // (2 * width))
 
 
+def _prefill_chunks(prompt, end, cap):
+    """Yield the nonempty prefix in the fewest batches, differing in size by at most one row."""
+    count = (end + cap - 1) // cap
+    rows, extra = divmod(end, count)
+    start = 0
+    for i in range(count):
+        stop = start + rows + int(i < extra)
+        yield prompt[start:stop]
+        start = stop
+
+
 def _prefill_rows(pos, tokens, context, limit):
     require(type(tokens) is list and 1 <= len(tokens) <= limit, "invalid prefill size")
     exact_int(pos, 0, context - len(tokens))
@@ -157,6 +169,7 @@ class NativeStage:
         self.expert_activity = ExpertActivity()
         self.expert_activity_supported = False
         self.batch_bytes = False
+        self.prefill_next = False  # private front pipe only, never a peer capability
         with phase("native_spawn"):
             self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                             env=_stage_process_env(command))
@@ -263,6 +276,8 @@ class NativeStage:
                     del payload
                 elif raw.startswith(b"STAGE_"):
                     self.lines.put(raw.decode("ascii").strip())
+                elif raw.strip() == b"INFO prefill_next=1" and self.stage == 1:
+                    self.prefill_next = True
                 elif raw.strip() == b"INFO placement=1":
                     self.expert_activity.control.ready.set()
                 elif raw.startswith(b"PLACEMENT_REPLY "):
@@ -483,13 +498,20 @@ class NativeStage:
             return "-"
         return valid_hidden(fields[3], len(tokens) * self.shape["width"])
 
-    def batch_prefill_segment(self, seg_idx, pos, tokens, hidden="-", *, emits_token=False):
+    def batch_prefill_segment(self, seg_idx, pos, tokens, hidden="-", *, emits_token=False, next_tokens=None):
         require(0 <= seg_idx < len(self.segments), "invalid native segment")
         require(self.batch_prefill >= 32, "native stage does not support batched prefill")
         self.flush_deferred_commits(seg_idx)
         _prefill_rows(pos, tokens, self.shape["context"], self.batch_prefill)
         encoded = " ".join(map(str, tokens))
-        cmd = f"BATCH_PREFILL {seg_idx} {pos} {len(tokens)} {encoded} "
+        op = "BATCH_PREFILL"
+        if next_tokens is not None:
+            require(self.prefill_next and self.batch_bytes and self.stage == 1 and seg_idx == 0 and
+                    not emits_token and hidden == "-", "invalid front prefill preview")
+            _prefill_rows(pos + len(tokens), next_tokens, self.shape["context"], self.batch_prefill)
+            op = "BATCH_PREFILL_NEXT"
+            encoded += f" {len(next_tokens)} " + " ".join(map(str, next_tokens))
+        cmd = f"{op} {seg_idx} {pos} {len(tokens)} {encoded} "
         if self.batch_bytes and emits_token:
             valid_batch_hidden(hidden, len(tokens) * self.shape["width"])
             request = ((cmd + "raw\n").encode("ascii"), hidden)
@@ -690,12 +712,14 @@ def _batch_read(sock, size, key, nonce, tag, header_mac, timeout):
         if struct.unpack_from("!I", header)[0] != length + 32:
             raise _PeerFrameError("binary batch frame length mismatch")
         if result is None:
-            result = bytearray(size)
-        block = memoryview(result)[offset:offset + length]
-        fill(block)
-        if not hmac.compare_digest(header[4:], _batch_mac(key, nonce, tag, header_mac, offset, block)):
-            raise _PeerAuthError("authentication failed")
-    return bytes(result)
+            # Keep an exact-sized backing store. With all writable views released,
+            # CPython can hand its bytes directly to the pipe and the replay cache.
+            result = io.BytesIO(bytes(size))
+        with result.getbuffer() as data, data[offset:offset + length] as block:
+            fill(block)
+            if not hmac.compare_digest(header[4:], _batch_mac(key, nonce, tag, header_mac, offset, block)):
+                raise _PeerAuthError("authentication failed")
+    return result.getvalue()
 
 
 def signed_send(sock, value, key, nonce, tag, timeout):
@@ -2031,9 +2055,12 @@ class Coordinator:
     def configure_sampler(self, settings):
         require(self._op("sampler", pos=self.pos, settings=settings) == {"configured": True}, "invalid sampler reply")
 
-    def _batch_front(self, pos, tokens):
+    def _batch_front(self, pos, tokens, next_tokens=None):
         _prefill_rows(pos, tokens, self.context, self.batch_prefill_limit)
-        hidden = self.native.batch_prefill_segment(0, pos, tokens)
+        if next_tokens and getattr(self.native, "prefill_next", False) and self.native.batch_bytes:
+            hidden = self.native.batch_prefill_segment(0, pos, tokens, next_tokens=next_tokens)
+        else:
+            hidden = self.native.batch_prefill_segment(0, pos, tokens)
         size = len(tokens) * self.native.shape["width"] if getattr(self.native, "batch_bytes", False) else None
         return valid_batch_hidden(hidden, size)
 
@@ -2056,27 +2083,29 @@ class Coordinator:
         cap = self.batch_prefill_limit
         require(not self.closed and not self.poisoned and self.pos == 0 and cap >= 32 and cap < end < len(prompt),
                 "invalid pipelined prefill")
-        # Balance the last two chunks too, so a one-token remainder never needs a sampled STEP.
-        chunks = (end + cap - 1) // cap
-        size = (end + chunks - 1) // chunks
+        # Repeatedly rounding up can leave a single row at the end of a long prompt.
+        chunks = _prefill_chunks(prompt, end, cap)
         try:
             with ThreadPoolExecutor(max_workers=1, thread_name_prefix="stage-prompt") as pool:
                 if check_cancel:
                     check_cancel()
-                tokens = prompt[:size]
-                future = pool.submit(self._batch_front, 0, tokens)
+                tokens = next(chunks)
+                following = next(chunks, None)
+                future = pool.submit(self._batch_front, 0, tokens, following)
                 while True:
                     hidden = future.result()
                     if check_cancel:
                         check_cancel()
                     ahead = self.pos + len(tokens)
-                    following = prompt[ahead:min(end, ahead + size)]
+                    # Only the token IDs are previewed. There is still one front task in flight.
+                    preview = next(chunks, None) if following else None
                     if following:
-                        future = pool.submit(self._batch_front, ahead, following)
+                        future = pool.submit(self._batch_front, ahead, following, preview)
                     self._batch_rear(tokens, hidden)
+                    del hidden  # Drop the acknowledged body before waiting for the next front result.
                     if not following:
                         break
-                    tokens = following
+                    tokens, following = following, preview
         except BaseException:
             # The executor is joined before reset or release can touch the advanced front.
             self.poisoned = True

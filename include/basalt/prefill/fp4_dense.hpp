@@ -4,6 +4,7 @@
 // The product is a TMA-fed, warp-specialized GEMM tile of 128 weight rows x 256 tokens x K 128: one producer warpgroup
 // issues the tensor loads into a three-stage mbarrier pipeline, eight consumer warps run the block-scaled MMA.
 // Adapted from Infernix's nvfp4_a4_tma_kernel (see src/prefill/fp4_dense.cu).
+// Modified in basalama (2026): synced with Basalt v0.10.0 to add static-scale quantization and F32/quantized SwiGLU declarations for Muse Glimmer.
 //
 // Activations: the codes [tokens][K / 2] (byte b of a row holds value 2b in its low nibble and 2b + 1 in its high one,
 // as the weight planes do), then the UE4M3 scales, one per 16 values, in tiles of 256 tokens x 256 values (4096 bytes:

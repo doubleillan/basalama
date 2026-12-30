@@ -2,6 +2,7 @@
 // the dense stack's prompt and decode products read (TMA tiles in prompt chunks, 16-byte loads in decode windows). It is
 // NInfer / Infernix's block_scale_k16_m128x4 layout minus its FP32 word: the matrix's FP32 scale stays a separate
 // multiplier (`<name>.scale`, Linear::scale).
+// Modified in basalama (2026): synced with Basalt v0.10.0 to declare NVFP4-to-BF16 plane conversion for Muse Glimmer.
 //
 // For a matrix of `rows` x `K` (rows a multiple of 128, K a multiple of 64), one buffer:
 //   codes   [rows][K / 2] bytes at offset 0: byte b of row r holds E2M1 value 2b in its low nibble and 2b + 1 in its high

@@ -24,6 +24,8 @@ from typing import Iterable
 FORBIDDEN_DIR_PREFIXES = (
     ".local/",
     ".basalama/",
+    ".agents/",
+    "graphify-out/",
     "models/",
     "connection-data/",
     "experiments/",
@@ -55,6 +57,7 @@ FORBIDDEN_EXTENSIONS = {
 
 FORBIDDEN_NAME_PATTERNS = (
     re.compile(r"(^|/)\.env(\.|$)", re.IGNORECASE),
+    re.compile(r"(^|/)\.graphifyignore$", re.IGNORECASE),
     re.compile(r"(^|/)local_config\.json$", re.IGNORECASE),
     re.compile(r"(^|/)worklog\.md$", re.IGNORECASE),
     re.compile(r"(secret|credential|api[_-]?key|id_rsa|id_ed25519)", re.IGNORECASE),

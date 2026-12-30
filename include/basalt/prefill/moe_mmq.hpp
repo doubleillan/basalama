@@ -14,6 +14,8 @@ namespace basalt::prefill::mmq {
 bool built();
 /// MMQ covers this ggml type (the i-quants, Q2_0, NVFP4, the K-quants Q2_K to Q6_K, and Q5_0 / Q5_1 / Q8_0).
 bool supported(int ggml_type);
+/// Whether quantize() produces the same Q8 bytes for both weight types given identical input and geometry.
+bool same_q8_layout(int a, int b);
 /// `supported`, and on every visible GPU llama.cpp's MMQ has a tile for this type and a weight matrix of
 /// `w_rows` rows that fits the card's shared memory - the same test its tile choice makes, which aborts the process
 /// ("J_best=0") when nothing fits.  false (said once per type) keeps that product on the non-MMQ path.

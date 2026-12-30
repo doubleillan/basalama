@@ -5,13 +5,17 @@
 // same blobs; one expert of the launch takes no rows. Without tails swiglu_split_clamped is the plain clamped SwiGLU
 // (checked against a CPU float reference). Prints microbench lines.
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/deepseek41/engram_rows.hpp"
 #include "models/deepseek41/kernels/test_util.hpp"
 #include "models/deepseek41/pack.hpp"
+#include "models/deepseek41/prefill.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
+#include "models/deepseek41/prefill_routes.hpp"
 #include "models/deepseek41/prompt_host.hpp"
 
 #include <cuda_runtime.h>
@@ -249,6 +253,114 @@ int main() {
     mmq::load(el.gu_type, 2 * FF);
     mmq::load(el.d_type, H);
 
+    {
+        EngramInfo en;
+        const auto unused = prompt_engram(en);
+        v.expect(!unused.columns && !unused.device_raw && !unused.host_bytes, "rear without Engram has no workspace");
+        en.layers = {1, 14};
+        const auto iq = prompt_engram(en);
+        v.expect(iq.columns == 6144 && iq.device_raw == 24 * 144 && !iq.host_bytes, "IQ4_NL expands on the device");
+        en.type = kEngramMxfp8;
+        en.row_bytes = (uint32_t) engram_row_bytes(en.type, en.row_values);
+        const auto cpu = prompt_engram(en);
+        v.expect(cpu.columns == 6144 && !cpu.device_raw && cpu.host_bytes == (size_t) 2048 * 6144 * sizeof(float),
+                 "scaled MXFP8 keeps the two host pieces");
+    }
+
+    // A shared projection can supply the routed gather only for identical Q8 packing.
+    const auto both = prefillp::plan_inputs(1024, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_NVFP4);
+    const auto gate = prefillp::plan_inputs(512, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_NVFP4);
+    const auto up = prefillp::plan_inputs(1023, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_NVFP4);
+    v.expect(both.same && both.keep_gate && !both.keep_up, "one activation for all three inputs");
+    v.expect(!gate.same && gate.keep_gate && !gate.keep_up, "up uses separate scratch from the saved gate");
+    v.expect(!up.same && !up.keep_gate && up.keep_up, "keep a compatible up input");
+    for (const auto plan : {prefillp::plan_inputs(1025, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_NVFP4),
+                            prefillp::plan_inputs(512, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_NVFP4),
+                            prefillp::plan_inputs(256, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, -1)})
+        v.expect(!plan.keep_gate && !plan.keep_up, "no reuse for split inputs, incompatible types or STQ");
+    v.expect(mmq::same_q8_layout(GGML_TYPE_Q8_0, GGML_TYPE_NVFP4), "D4 gate and routed inputs agree");
+    v.expect(mmq::same_q8_layout(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K), "DS4 inputs agree");
+    v.expect(!mmq::same_q8_layout(GGML_TYPE_Q4_K, GGML_TYPE_NVFP4) &&
+             !mmq::same_q8_layout(GGML_TYPE_Q2_K, GGML_TYPE_Q4_K) &&
+             !mmq::same_q8_layout(GGML_TYPE_Q2_K, GGML_TYPE_Q8_0) &&
+             !mmq::same_q8_layout(GGML_TYPE_F32, GGML_TYPE_Q8_0), "different or unsupported layouts never share");
+    {
+        const std::vector<float> input = dstest::randn((size_t) 1024 * H, 231);
+        Dev<float> data(input);
+        {
+            for (int count : {1, 513, 1024}) {
+                Dev<float> expanded((size_t) count * 4 * H);
+                v.expect(expand_prompt_embeddings(data.p, expanded.p, count, H, st), "expand prompt embeddings");
+                check(cudaStreamSynchronize(st), "expand prompt embeddings");
+                const auto output = expanded.down();
+                bool exact = true;
+                for (int t = 0; exact && t < count; ++t)
+                    for (int s = 0; exact && s < 4; ++s)
+                        exact = std::memcmp(output.data() + ((size_t) t * 4 + s) * H, input.data() + (size_t) t * H,
+                                            H * sizeof(float)) == 0;
+                v.expect(exact, "every residual stream matches the compact FP32 input");
+            }
+        }
+        // Exercise both transfer shapes and overwrite the input area as soon as quantization ends.
+        // All job slots must still refer to the same integer activation as the original token.
+        prefillp::CpuInputs selected;
+        constexpr float sentinel = -3333.f;
+        constexpr size_t stride = kg::cpu::kNativeActBytes;
+        kg::cpu::NativeFmt fmt;
+        std::string why;
+        const bool supported = kg::cpu::native_fmt(el.gu_type, el.d_type, H, FF, fmt, why, kLimit);
+        auto* acts = (uint8_t*) basalt::platform::alloc_aligned(385 * stride, 64);
+        float* storage = nullptr;
+        check(cudaMallocHost(&storage, ((size_t) 384 * H + 8) * sizeof(float)), "CPU input fixture");
+        float* const host = storage + 4;
+        v.expect(supported && fmt.act_bytes > 0 && fmt.act_bytes <= stride && acts, "CPU activation fixture");
+        const auto check_rows = [&](const std::vector<int32_t>& order) {
+            selected.reset(1024);
+            std::vector<size_t> slots;
+            for (int32_t t : order) slots.push_back((size_t) selected.add(t));
+            const size_t end = selected.size() * H;
+            storage[3] = host[end] = sentinel;
+            v.expect(!selected.read(data.p, H, selected.size() - 1, host, st), "short CPU row area rejected");
+            const bool ok = selected.read(data.p, H, selected.size(), host, st);
+            bool exact = ok && storage[3] == sentinel && host[end] == sentinel;
+            for (size_t i = 0; exact && i < order.size(); ++i)
+                exact = std::memcmp(host + selected.source(slots[i]) * H,
+                                    input.data() + (size_t) order[i] * H, H * sizeof(float)) == 0;
+            v.expect(exact, "CPU input order and transfer bounds");
+            if (!exact || !acts || !supported || !fmt.act_bytes || fmt.act_bytes > stride) return;
+            std::memset(acts, 0, 385 * stride);
+            selected.quantize(fmt, host, acts);
+            std::fill_n(host, end, sentinel);
+            auto* ref = acts + 384 * stride;
+            for (size_t i = 0; exact && i < order.size(); ++i) {
+                kg::cpu::native_quant_act(fmt, input.data() + (size_t) order[i] * H, ref);
+                exact = std::memcmp(ref, acts + slots[i] * stride, fmt.act_bytes) == 0;
+            }
+            v.expect(exact, "reusing CPU input rows for output preserves every quantized activation");
+        };
+        check_rows({1023});
+        check_rows({9, 7, 8, 9});
+        check_rows({900, 7, 8, 513, 7, 901});
+        std::vector<int32_t> scattered;
+        for (int i = 0; i < 384; ++i) scattered.push_back(i * 2);
+        check_rows(scattered);
+        check(cudaFreeHost(storage), "CPU input fixture");
+        basalt::platform::free_aligned(acts);
+        Dev<uint8_t> a(mmq::q8_bytes(1024, H)), b(mmq::q8_bytes(1024, H));
+        const auto compare_q8 = [&](int count, int left, int right) {
+            mmq::quantize(data.p, nullptr, a.p, left, H, H, count, st);
+            mmq::quantize(data.p, nullptr, b.p, right, H, H, count, st);
+            check(cudaStreamSynchronize(st), "shared and routed inputs");
+            const auto lhs = a.down(), rhs = b.down();
+            const size_t written = mmq::q8_bytes(count, H) - mmq::q8_bytes(0, H);
+            v.expect(std::memcmp(lhs.data(), rhs.data(), written) == 0, "identical shared and routed Q8 bytes");
+        };
+        for (int count : {1, 256, 512, 1023, 1024}) {
+            compare_q8(count, GGML_TYPE_Q8_0, GGML_TYPE_NVFP4);
+            compare_q8(count, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K);
+        }
+    }
+
     // prefill_ffn's sequence
     auto chain = [&](void* s) {
         mmq::quantize(dx.p, dtok.p, xq1.p, el.gu_type, H, H, rows, s);
@@ -370,7 +482,8 @@ int main() {
         Dev<const void*> dw_gu(w_gu_h), dw_dn(w_dn_h);
         Dev<uint8_t> xq_tok(mmq::q8_bytes(T, H)), xq1_zc(mmq::q8_bytes(rows, H)), xq2_zc(mmq::q8_bytes(rows, FF));
         Dev<float> gu_zc((size_t) rows * 2 * FF), out_zc((size_t) rows * H);
-        mmq::quantize(dx.p, nullptr, xq_tok.p, el.gu_type, H, H, T, st);
+        // Feed the NVFP4 gather with the shared Q8_0 projection's bytes and compare the final rows below.
+        mmq::quantize(dx.p, nullptr, xq_tok.p, GGML_TYPE_Q8_0, H, H, T, st);
         mmq::gather_q8(xq_tok.p, T, dtok.p, xq1_zc.p, rows, H, st);
         mmq::Product p;
         p.w_ptrs = dw_gu.p;

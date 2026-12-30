@@ -13,6 +13,9 @@ namespace basalt::models::deepseek41 {
 class DsModel;
 class LayerOps;
 
+/// Expand contiguous [tokens][width] device rows into [tokens][4][width] residual streams on the same device.
+bool expand_prompt_embeddings(const float* rows, float* residuals, int tokens, int width, void* stream);
+
 class Prefill {
 public:
     virtual ~Prefill() = default;
@@ -33,9 +36,9 @@ public:
     /// that layer's compressor. `hist` is the session's token history (extended here).
     virtual bool run(const int32_t* tokens, int n, int64_t pos0, int64_t rows_after, std::vector<int32_t>& hist,
                      std::string& err, const int32_t* next_tokens = nullptr, int next_n = 0) = 0;
-    /// Exactly one stage-local chunk. The front fills the wire frame, the rear consumes it.
+    /// The front fills one wire batch and may prefetch the next batch's Engram rows. The rear consumes only this batch.
     virtual bool run_stage(std::span<const int32_t> tokens, int64_t pos, std::span<uint8_t> wire,
-                           std::vector<int32_t>& hist, std::string& err) = 0;
+                           std::vector<int32_t>& hist, std::string& err, std::span<const int32_t> preview) = 0;
     /// The last run left rows short of the last layers.
     virtual bool left_rows() const = 0;
     /// The same for n rows of input embeddings [n][n_embd] (an encoded picture) in place of token embeddings. The

@@ -2,19 +2,53 @@
 
 `basalama` is an independent local LLM inference project built on top of **Basalt 0.7.3** (preserving its native Blackwell CUDA inference performance and model-adapter architecture) while incrementally porting `illama`'s model/module folder layout and user workflows.
 
-> **Attribution & Licenses**: This project is derived from [Basalt](docs/UPSTREAM_BASALT_README.md) (`0.7.3`). Original copyright notices and third-party licenses are preserved in [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
+> **Attribution & Licenses**: This project is an independent derivative of [Basalt](https://github.com/jesdga95/basalt) (`v0.7.3` base, with the Muse Glimmer 1.5 adapter ported from `v0.10.0`; archived upstream notes in [UPSTREAM_BASALT_README.md](docs/UPSTREAM_BASALT_README.md)). Original copyright notices and third-party licenses are preserved in [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
 
 ---
 
-## Key Features (Phase 1)
+## What Changed vs. Upstream Basalt (v0.7.3)
 
-- **Native Basalt Engine + Reference Loader**: Runs unmodified GGUF weights and external Engram (PLE) tables read-only via anonymous Windows RAM mappings (`basalt-ram:`) and temporary `.basalt` manifests in `.local/cache/`.
-- **illama `models/` & Separate Modules Folder Support**:
-  - One visible folder under `models/` = one model ID (even when folder name and `.gguf` filename differ).
-  - Follows NTFS junctions safely while preventing duplicate visits and directory cycles.
-  - Supports configuring a **custom modules (attachments) directory** independently of `models/` (`--modules-dir`, `BASALAMA_MODULES_DIR`, or `basalama.bat config set --modules-dir ...`).
-  - Separates body models from optional modules (`engram`, `mmproj`, `mtp`, `dflash`, `dspark`, `rank`) and validates compatibility from GGUF headers / explicit bindings (never auto-binding by filename alone).
-- **Portable One-Click Build & Safe Git Scripts**: `build.bat`, `basalama.bat`, `git-push.bat`, and `git-update.bat` work on any Windows PC after cloning from Git.
+Compared to upstream Basalt `v0.7.3`, `basalama` adds the following capabilities (see [MODEL_SUPPORT.md](docs/MODEL_SUPPORT.md) for the verified model matrix):
+
+- **Read-Only GGUF Reference Loader & Folder/Module Layout**:
+  - Runs unmodified GGUF weights and external Engram (PLE) tables strictly **read-only** via Windows RAM mappings (`basalt-ram:`), streaming GGUF mmap (`ExpertSource`), and temporary `.basalt` manifests in `.local/cache/` — no re-quantization or weight duplication.
+  - One visible folder under `models/` = one model ID (even when folder name and `.gguf` filename differ), with cycle-safe NTFS junction traversal.
+  - Supports an independent **modules (attachments) directory** (`--modules-dir`, `BASALAMA_MODULES_DIR`, or `basalama.bat config set --modules-dir ...`), separating body models from optional modules (`engram`, `mmproj`, `mtp`, `dflash`, `dspark`, `rank`) validated from GGUF headers / explicit bindings (never by filename alone).
+- **Extended Quantization & Model Support**:
+  - Adds native GGML (`Q4_K`, `IQ3_S`, `IQ4_XS`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, etc.) paths and NVFP4 RAM bridges (`dense_i8`, FP8 PLE) across `qwen4exp`, `qwen35`, `gemma4`, and `deepseek41`.
+  - Backports **Muse Glimmer 1.5 30B** from Basalt `v0.10.0`, plus GGUF reference loading and external drafter/vision module support.
+  - Supports standard GGUF `Q8_0` Qwen4Exp MTP modules (native Q8_0 routed experts / cached Q2_0 conversion).
+- **Unified Web GUI, `/manager/`, and OpenAI Loopback API**:
+  - Integrated Chat GUI (`:8100/`: streaming, `<think>` controls, KaTeX math, attachments, separate K/V KV cache selection, pause/TPS limits, Exact Continue, mid-generation `추론에 추가`, named RAM cache snapshots, and read-only `illama` history import).
+  - `/manager/` UI for folder/module configuration, saved solo & multi-PC presets, live per-PC VRAM/RAM/SSD residency telemetry, expert activity heatmaps, interactive manual expert placement/pinning/slot limits, and automatic swap policies.
+  - OpenAI-compatible loopback API (`:19543/v1`, `/v1/illama/*` compatibility routes) plus an optional authenticated local endpoint (`:19544/v1`).
+- **Multi-PC Distributed Stage Splitting (Native TCP Stages)**:
+  - HMAC-authenticated binary TCP stage pipeline (`BASALAMA_STAGE_KEY`) supporting 2-PC and N-PC arbitrary-order / multi-segment pipelines (`1-2-3-1`, `1-2-1-3` on `qwen4exp`), 128-token batched prefill, distributed speculative `VERIFY/COMMIT` and lookup, UVA pinned RAM (DecMoe) pipeline overlap, per-PC mixed models/quantizations, DeepSeek-V4.1 Flash 1214 contiguous 2-PC stages (cuts 1–39, FP16 KV), and dense Gemma 4 FP8 KV split contract.
+- **Portable Windows Build & Safe Git Tooling**:
+  - `build.bat` (auto-detecting VS 2022 / Build Tools via `vswhere`), `basalama.bat`, `basalama-gui.bat`, `git-push.bat`, and `git-update.bat` (with automatic `basalt.exe` rebuild on C++/CUDA/CMake updates).
+
+---
+
+## Caveats & Limitations
+
+### Hardware & Feature Boundaries
+- **Blackwell GPU only**: Requires an NVIDIA Blackwell GPU (`sm_120`, e.g., RTX 5090; or `sm_121` Arm64 Spark), CUDA 13.0+, Visual Studio 2022 (Windows), and Python 3.11+. RTX 30/40 series GPUs are not supported.
+- **Unsupported / optional features**:
+  - No runtime **LoRA** adapter loader (upstream Basalt 0.7.3 C++ engine limitation).
+  - **Gemma 4 E2B** geometry is unsupported (`12B`, `26B`, and `31B` only).
+  - **Muse Glimmer 1.5** runs on the local engine only (no TCP distributed stage adapter).
+  - **Video input** requires user-installed compatible FFmpeg shared DLLs on `PATH` or via `ffmpeg_dir` (not bundled).
+
+### Verification Boundaries
+- **Multi-PC stage splitting**: Real two-PC GPU smoke testing is verified on `qwen4_35b_nvfp4`. Dense Gemma 4 (including FP8 KV) and Qwen3.5 split candidates have 1-PC two-process parity checks rather than full multi-PC hardware acceptance.
+- **DeepSeek-V4.1 Flash 1214**: Two-PC contiguous stages (cuts 1–39, FP16 KV) have CPU/wire verification, but **still require live multi-PC GPU verification** (see [basalama-deepseek-verification.md](docs/basalama-deepseek-verification.md)).
+- **Simulator vs. real worker**: `basalama_worker.py` is a simulator fixture that does not execute model layers. Real distributed inference uses the Manager's native authenticated stage worker (`managed_worker` / `native_stage`).
+- **Revision parity across PCs**: Front and rear PCs must build and run matching `basalt.exe` and manager revisions (required for DRY penalties, live expert placement, binary prompt batching, etc.).
+
+### Network & Security Trust Model
+- **Local PC / trusted private LAN / personal Tailnet only**:
+  - The Web GUI (`:8100`) automatically binds your Tailscale IP (`100.64.0.0/10`) when available without authentication, and the loopback OpenAI API (`:19543/v1`) runs without authentication and sends `Access-Control-Allow-Origin: *`. **Do not expose these ports to the public internet, untrusted Wi-Fi, or shared Tailnets.**
+  - Distributed TCP stage frames (`native_stage`) are **HMAC-authenticated (`BASALAMA_STAGE_KEY`) but not encrypted**. Use only on a trusted private LAN, and keep `.local/native_stage.key` and `.local/status_link.key` out of Git and private to the local operator.
 
 ---
 
@@ -233,23 +267,25 @@ Both scripts anchor their working directory (`cd /d "%~dp0"`), support spaces an
 
 ### `git-push.bat`
 - Displays target remote/branch, staged, modified, untracked files, and unpushed commits.
-- Never runs `git add -A` or `--force`. Untracked files must be explicitly selected (`--add <file>` or interactive prompt).
-- Blocks forbidden files (weights, binaries, caches, `.local/`, credentials, files > 20 MiB) even if already staged.
+- Never runs `git add -A` or `--force`. Automatically stages safe new (untracked) files while skipping forbidden ones; use `--no-untracked` to skip new files or `--add <file>` to pick specific files.
+- Blocks forbidden files (weights, binaries, caches, `.local/`, `.agents/`, `graphify-out/`, credentials, files > 20 MiB) even if already staged or present in unpushed commits.
 
 ```cmd
 git-push.bat --preview
 git-push.bat "commit message"
-git-push.bat --add path\to\new_file.py "add new feature"
+git-push.bat --no-untracked "commit tracked changes only"
+git-push.bat --add path\to\new_file.py "add specific file"
 ```
 
 ### `git-update.bat`
 - Fetches `origin` and allows **fast-forward only** (`git merge --ff-only`).
 - Preserves all local edits, untracked files, and diverged commits (never runs `reset`, `clean`, `stash`, or `checkout -f`).
-- Reports whether C++/CUDA/CMake sources changed and whether rebuilding `bin\basalt.exe` is required.
+- Automatically rebuilds `bin\basalt.exe` when C++/CUDA/CMake sources change (pass `--no-build` to skip, or `--build` to force a rebuild).
 
 ```cmd
 git-update.bat --preview
 git-update.bat
+git-update.bat --no-build
 ```
 
 ---
@@ -263,12 +299,3 @@ python -m unittest discover -s tests -p "test_basalama_*.py" -v
 :: Two-clone local bare remote tests for git-push.bat and git-update.bat
 python -m unittest discover -s tests -p "test_git_bats.py" -v
 ```
-
----
-
-## Roadmap (Post-Phase 1)
-
-1. Connect a second model with a different quantization/adapter path without modifying common decode loops.
-2. Port presets/samplers, OpenAI-compatible API, chat UI, streaming/cancel/slot cache restore, Continue, live input, pause, TPS control, and thinking controls.
-3. Modular support for vision (`mmproj`), LoRA, MTP, DFlash, and lookup speculative decoding (individually toggleable and benchmarked against off-path baseline).
-4. Expert placement/ranks, VRAM/RAM/SSD tier management, and multi-PC stage splitting with real multi-host verification.

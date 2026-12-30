@@ -4,6 +4,9 @@
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/stage_handoff.hpp"
 
+#include <array>
+#include <cstring>
+
 namespace basalt::models::deepseek41::stage_cache {
 using Tail = stage_handoff::CacheDelta;
 static_assert(Tail::kSelectedCount == kTopK && Tail::kCandidateCount == kMaxCandBlocks);
@@ -34,6 +37,18 @@ inline int32_t word(std::span<const uint8_t> tail, size_t off) {
     return v;
 }
 
+// Both lists use -1 padding. Compare an entire suffix at once, including its last byte.
+inline bool padding(std::span<const uint8_t> bytes) {
+    static_assert(Tail::kSelectedCount <= Tail::kCandidateCount);
+    static constexpr auto empty = [] {
+        std::array<int32_t, Tail::kCandidateCount> ids{};
+        ids.fill(-1);
+        return ids;
+    }();
+    return bytes.empty() || (bytes.size() <= empty.size() * sizeof(int32_t) &&
+                             std::memcmp(bytes.data(), empty.data(), bytes.size()) == 0);
+}
+
 inline bool valid(std::span<const uint8_t> tail, int64_t pos, int ratio = 1) {
     if ((ratio != 1 && ratio != 2) || pos < 0 || pos >= stage_handoff::kMaxContext ||
         tail.size() != (ratio == 1 ? Tail::kBytes : Tail::kCandidateCountOffset)) return false;
@@ -42,12 +57,15 @@ inline bool valid(std::span<const uint8_t> tail, int64_t pos, int ratio = 1) {
     // sparse_mqa reads all selected slots (-1 is padding); the level-2 indexer
     // uses the candidate count as a limit. Both kernel outputs are ascending IDs.
     int32_t prev = -1;
-    bool padded = false;
     for (int j = 0; j < Tail::kSelectedCount; ++j) {
-        const auto id = word(tail, Tail::kSelectedOffset + size_t(j) * sizeof(int32_t));
-        if (id == -1) padded = true;
-        else if (padded || id <= prev || id >= visible) return false;
-        else prev = id;
+        const size_t off = Tail::kSelectedOffset + size_t(j) * sizeof(int32_t);
+        const auto id = word(tail, off);
+        if (id == -1) {
+            if (!padding(tail.subspan(off, Tail::kCandidateCountOffset - off))) return false;
+            break;
+        }
+        if (id <= prev || id >= visible) return false;
+        prev = id;
     }
     if (ratio == 2) return true;
     constexpr int block = IndexerArgs{}.block_size;
@@ -55,14 +73,12 @@ inline bool valid(std::span<const uint8_t> tail, int64_t pos, int ratio = 1) {
     const int32_t count = word(tail, Tail::kCandidateCountOffset);
     if (count < 0 || count > Tail::kCandidateCount || count > blocks) return false;
     prev = -1;
-    for (int j = 0; j < Tail::kCandidateCount; ++j) {
+    for (int j = 0; j < count; ++j) {
         const auto id = word(tail, Tail::kCandidateIdsOffset + size_t(j) * sizeof(int32_t));
-        if (j >= count) {
-            if (id != -1) return false;
-        } else if (id <= prev || id >= blocks) return false;
-        else prev = id;
+        if (id <= prev || id >= blocks) return false;
+        prev = id;
     }
-    return true;
+    return padding(tail.subspan(Tail::kCandidateIdsOffset + size_t(count) * sizeof(int32_t)));
 }
 
 // A ratio-two group that straddles frames is copied only in the frame that finishes it.

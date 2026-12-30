@@ -23,15 +23,31 @@ constexpr int64_t kStageRows = 16384;              // (token, slot) rows one exp
 constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
 constexpr int kRing = 5;                           // layers of file experts read ahead
 constexpr int kRingPieces = kRing * 48;            // most experts the pinned ring of those reads holds
-constexpr int kEmbedRows = 512;                    // token embeddings a chunk stages in host RAM at a time
 constexpr int kEngramRows = 2048;                  // tokens of Engram rows a chunk dequantizes in host RAM at a time
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
 constexpr int kShareRows = 2048;                   // rows a layer of a short read may compute on the CPU
 constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
+constexpr int kEmbedRows = kShortChunk;            // one compact row per token for a complete network batch
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (measured)
 constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
+
+// CPU work is bounded by the number of pinned experts and kShareRows. Each distinct
+// input occupies at most one CPU output row. The read-ahead ring is used only by start_ahead().
+struct HostPlan {
+    int max_tokens, cpu_rows, ring_pieces;
+};
+constexpr HostPlan host_plan(bool network, int experts, int used) {
+    const int tokens = network ? kShortChunk : kMaxChunk;
+    return {tokens, std::min(kShareRows, experts), (int64_t) tokens * used >= kAheadPairs ? kRingPieces : 0};
+}
+
+// A front stage must transmit all its FFN results. At the end of the rear stage the
+// prompt batch writes its last KV rows, then STEP computes the first prediction.
+constexpr int stage_ffn_end(int first, int end, int layers, bool dump) {
+    return first > 0 && first < end && end == layers && !dump ? end - 1 : end;
+}
 
 /// The first position that stops a read's rows short of the last layers. Each layer past `skip_layer` looks one window further
 /// back through its own window rows, and every row reaches the compressed rows of `skip_layer` anyway.
@@ -56,12 +72,17 @@ struct Dims {
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
 };
 
+// Engram projects five vectors per token. Without it both hc_post calls can reuse x,
+// so only one vector per token remains for attention and then the routed output.
+constexpr int layer_scratch_vectors(bool has_engram) { return has_engram ? 5 : 1; }
+
 /// Device bytes that grow with the chunk: streams and scratch rows, router outputs, the expert inputs, the experts' rows
 /// with their row map, the chunk's q8 input buffer, and the attention's positions and selected rows.
 inline uint64_t per_token_bytes(const Dims& d) {
     const uint64_t n = (uint64_t) d.n_embd;
-    // 11*n = x (4n) + kv_dev/x2/attn/moe (5n) + cur/sh (1n) + normed/sum (1n), matching prefill.cpp's aliased scratch.
-    return 4 * (11 * n + (uint64_t) d.hc_coef * 3 + (uint64_t) d.n_expert + 16 + (uint64_t) d.engram_cols +
+    // x (4n), cur/sh (n), normed/sum (n) and the layer scratch allocated in prefill.cpp.
+    const uint64_t vectors = 6 + layer_scratch_vectors(d.engram_cols != 0);
+    return 4 * (vectors * n + (uint64_t) d.hc_coef * 3 + (uint64_t) d.n_expert + 16 + (uint64_t) d.engram_cols +
                 (uint64_t) d.n_used * (n + 2) + (uint64_t) d.hc_splits * (uint64_t) (d.hc_coef + 1)) +
            n * 36 / 32 + d.attn_token_bytes + d.engram_row_bytes;
 }

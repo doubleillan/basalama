@@ -16,7 +16,12 @@ FAKE = """
 import base64, sys, time
 stage = int(sys.argv[1])
 mode = sys.argv[2]
+preview = mode == "preview" and stage == 1
+if mode == "preview":
+    mode = "raw"
 print("loading", flush=True)
+if preview:
+    print("INFO prefill_next=1", flush=True)
 caps = f" caps={int(stage == 2)},3" if mode == "batch" else ""
 context = 262144 if mode in ("old", "wide", "raw") else 8
 if mode == "wide":
@@ -32,9 +37,14 @@ for request in sys.stdin.buffer:
         position = 0
         increment = 1
         print("STAGE_RESET", flush=True)
-    elif op == "BATCH_PREFILL" and mode in ("wide", "raw"):
+    elif op in ("BATCH_PREFILL", "BATCH_PREFILL_NEXT") and mode in ("wide", "raw"):
         seg, pos, count, *data = args
         pos, count = int(pos), int(count)
+        if op == "BATCH_PREFILL_NEXT":
+            hint = int(data[count])
+            assert preview and 1 <= hint <= 1024 and len(data) == count + hint + 2
+            assert list(map(int, data[count + 1:-1])) == list(range(pos + count, pos + count + hint))
+            data = data[:count] + data[-1:]
         assert seg == "0" and position == pos and len(data) == count + 1
         rows = b"".join(int(tok).to_bytes(2, "little") for tok in data[:-1])
         encoded = "raw" if mode == "raw" else "b:" + base64.b64encode(rows).decode()
@@ -542,7 +552,27 @@ def test_batched_prefill_and_sampling_over_signed_transport(monkeypatch, pipelin
         runner.reset(release=True)
 
 
-@pytest.mark.parametrize("mode, cap", [("wide", 256), ("raw", 1024)])
+@pytest.mark.parametrize("end, cap", [
+    (33, 32), (1025, 32), (65537, 256), (8191, 1024), (8192, 1024), (262143, 1024),
+    (1023 * 1024 + 1, 1024),
+])
+def test_long_prefill_balances_even_the_last_batch(end, cap):
+    # A range keeps the geometry check independent of the native fixture's two-byte token IDs.
+    prompt = range(end + 1)
+    sizes = []
+    pos = 0
+    for chunk in native_stage._prefill_chunks(prompt, end, cap):
+        assert chunk == range(pos, pos + len(chunk))
+        sizes.append(len(chunk))
+        pos += len(chunk)
+    assert len(sizes) == (end + cap - 1) // cap
+    assert 1 < min(sizes) <= max(sizes) <= cap and max(sizes) - min(sizes) <= 1
+    assert pos == end  # leave the prompt's final token to STEP
+    if end == 8191:
+        assert sizes == [1024] * 7 + [1023]
+
+
+@pytest.mark.parametrize("mode, cap", [("wide", 256), ("raw", 1024), ("preview", 1024)])
 def test_overlapped_prefill_keeps_signed_frames_in_order(monkeypatch, mode, cap):
     with stage(1, mode) as local, stage(2, mode) as remote, connected(remote) as (worker, peer):
         runner = Coordinator(local, peer, "fixture-sha256", 4, 2)
@@ -552,11 +582,14 @@ def test_overlapped_prefill_keeps_signed_frames_in_order(monkeypatch, mode, cap)
         second = threading.Event()
         trace = []
         caller = threading.get_ident()
+        hints = []
+        assert local.prefill_next == (mode == "preview") and not remote.prefill_next
 
-        def local_batch(seg, pos, tokens):
+        def local_batch(seg, pos, tokens, **kwargs):
             if pos > 0:
                 second.set()
-            return front(seg, pos, tokens)
+            hints.append(kwargs.get("next_tokens"))
+            return front(seg, pos, tokens, **kwargs)
 
         def traced(req):
             assert threading.get_ident() == caller
@@ -569,13 +602,18 @@ def test_overlapped_prefill_keeps_signed_frames_in_order(monkeypatch, mode, cap)
         monkeypatch.setattr(peer, "call", traced)
         for length in (cap + 2, 2048, 8192):
             trace.clear()
+            hints.clear()
             second.clear()
             prompt = list(range(length))
             assert list(runner.generate(prompt, 2)) == [length, length + 1]
             frames = [r for r in trace if r["op"] == "batch_prefill"]
             assert len(frames) == (length - 2) // cap + 1
-            assert all(1 < len(r["tokens"]) <= cap for r in frames)
+            sizes = [len(r["tokens"]) for r in frames]
+            assert 1 < min(sizes) <= max(sizes) <= cap and max(sizes) - min(sizes) <= 1
             assert [t for r in frames for t in r["tokens"]] == prompt[:-1]
+            assert all("next_tokens" not in r and "preview" not in r for r in frames)
+            expected = [r["tokens"] for r in frames[1:]] + [None] if mode == "preview" else [None] * len(frames)
+            assert hints == expected
             assert [(r["op"], r["pos"]) for r in trace[len(frames):]] == [
                 ("step", length - 1), ("step", length)]
             assert runner.pos == worker.pos == length + 1
@@ -583,22 +621,34 @@ def test_overlapped_prefill_keeps_signed_frames_in_order(monkeypatch, mode, cap)
         runner.reset(release=True)
 
 
+def test_prefill_preview_is_front_only_and_bounded():
+    with stage(1, "preview") as front, stage(1, "raw") as legacy, stage(2, "raw") as rear:
+        for native in (legacy, rear):
+            with pytest.raises(StageError, match="preview"):
+                native.batch_prefill_segment(0, 0, [1], next_tokens=[2])
+        for pos, hint in [(0, []), (0, [1] * 1025), (0, [-1]), (front.shape["context"] - 1, [2])]:
+            with pytest.raises(StageError):
+                front.batch_prefill_segment(0, pos, [1], next_tokens=hint)
+        assert front.batch_prefill_segment(0, 0, [1, 2]) == b"\x01\0\x02\0"
+
+
 @pytest.mark.parametrize("failure", ["lost_reply", "cancel", "front"])
-def test_overlapped_prefill_reset_after_interruption(monkeypatch, failure):
-    with stage(1, "raw") as local, stage(2, "raw") as remote, connected(remote) as (worker, peer):
+@pytest.mark.parametrize("mode", ["raw", "preview"])
+def test_overlapped_prefill_reset_after_interruption(monkeypatch, failure, mode):
+    with stage(1, mode) as local, stage(2, "raw") as remote, connected(remote) as (worker, peer):
         runner = Coordinator(local, peer, "fixture-sha256", 4, 2)
         runner.overlap_prefill = True
         call, front = peer.call, local.batch_prefill_segment
         requests = []
         finished = threading.Event()
 
-        def local_batch(seg, pos, tokens):
+        def local_batch(seg, pos, tokens, **kwargs):
             if not pos:
-                return front(seg, pos, tokens)
+                return front(seg, pos, tokens, **kwargs)
             try:
                 if failure == "front":
                     raise StageError("front")
-                return front(seg, pos, tokens)
+                return front(seg, pos, tokens, **kwargs)
             finally:
                 finished.set()
 
@@ -617,7 +667,8 @@ def test_overlapped_prefill_reset_after_interruption(monkeypatch, failure):
         monkeypatch.setattr(local, "batch_prefill_segment", local_batch)
         monkeypatch.setattr(peer, "call", traced)
         with pytest.raises(StageError, match=failure):
-            list(runner.generate(list(range(2049)), 2, check_cancel=cancel))
+            # The second front task may still have an outstanding preview when the first reply fails.
+            list(runner.generate(list(range(3073)), 2, check_cancel=cancel))
         assert finished.is_set() and runner.poisoned and worker.pos == 1024
         assert runner.pos == (0 if failure == "lost_reply" else 1024)
         runner.reset()
@@ -669,7 +720,33 @@ def test_binary_prefill_frames_are_bounded_and_authenticated(monkeypatch):
             return native_stage.signed_read(b, *args)
 
     wire = head + b"".join(frames)
-    assert receive(wire) == msg
+    decoded = receive(wire)
+    assert decoded == msg and type(decoded["hidden"]) is bytes
+    # Short reads may split a fragment header or its body at any byte. The
+    # previous immutable body must remain available for a lost-reply replay.
+    class ShortReads:
+        def __init__(self, data):
+            self.data = memoryview(data)
+
+        def settimeout(self, _):
+            pass
+
+        def recv(self, count):
+            part = bytes(self.data[:min(count, 7)])
+            self.data = self.data[len(part):]
+            return part
+
+        def recv_into(self, view):
+            part = self.recv(len(view))
+            view[:len(part)] = part
+            return len(part)
+
+    other = dict(msg, hidden=b"\x00\n\xff" * 321)
+    second = Capture()
+    native_stage.signed_send(second, other, *args)
+    received = native_stage.signed_read(ShortReads(b"".join(second.chunks)), *args)
+    assert type(received["hidden"]) is bytes and received == other
+    assert decoded == msg
     with pytest.raises(StageError, match="authentication"):
         receive(wire[:-1] + bytes([wire[-1] ^ 1]))
     with pytest.raises(StageError, match="authentication"):
@@ -689,6 +766,9 @@ def test_binary_prefill_wrong_size_rejected_before_native_execution():
         assert worker.pos == 0 and not worker.poisoned
         req["hidden"] = b"\x01\0\x02\0"
         assert peer.call(req) == {"hidden": "-"}
+        # Reconnecting with the same sequence and size only replays identical bytes.
+        peer.close()
+        assert "error" in peer.call(dict(req, hidden=b"\x01\0\x03\0"))
         assert peer.call(req) == {"hidden": "-"} and worker.pos == 2
 
 

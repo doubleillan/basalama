@@ -1,4 +1,5 @@
 // src/vision/video.cpp - see basalt/vision/video.hpp.
+// Modified in basalama (2026): synced with Basalt v0.10.0 to support custom frame sampling and source_size options.
 #include "basalt/vision/video.hpp"
 
 #include <algorithm>

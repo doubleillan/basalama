@@ -4,6 +4,7 @@
 // eight consumer warps (setmaxnreg), the block-scaled m16n8k64 MMA, 128 weight rows x 256 tokens x K 128 per stage,
 // token tiles walking fastest so the CTAs that run together share a weight tile.
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
+// Modified in basalama (2026): synced with Basalt v0.10.0 to add F32 quantized SwiGLU output support for Muse Glimmer.
 //
 // BF16 outputs (SwiGLU's H, the down product's residual add) leave through shared memory: once the K loop is over, the
 // code stages' memory is the block's output tile, slabs of 64 rows x 256 tokens in the 128-byte swizzle (the eight
