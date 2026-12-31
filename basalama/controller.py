@@ -15,9 +15,17 @@ from typing import Any, Optional
 from .catalog import ModelCatalog
 from .chat_vision import PROJECTORS, vision_config
 from .cluster import ClusterCoordinator
-from .config import LOCAL_CONFIG_PATH, LOCAL_DIR, BasalamaConfig, resolve_config, save_local_config
+from .config import (
+    DEFAULT_MODELS_DIR,
+    LOCAL_CONFIG_PATH,
+    LOCAL_DIR,
+    BasalamaConfig,
+    ensure_model_layout,
+    resolve_config,
+    save_local_config,
+)
 from .engine_session import BasalamaEngineSession, resolve_basalt_kv
-from .modules import register_projector, validate_selection, view as view_modules
+from .modules import library as module_library, register_projector, validate_selection, view as view_modules
 from .monitor import collect_telemetry
 from .presets import PresetStore
 
@@ -97,14 +105,20 @@ class BasalamaController:
         *,
         models_dir: Optional[str] = None,
         modules_dir: Optional[str] = None,
+        extra_models_dirs: Optional[list[str]] = None,
+        extra_modules_dirs: Optional[list[str]] = None,
         reset_models_dir: bool = False,
         reset_modules_dir: bool = False,
+        create_missing: bool = False,
     ) -> dict[str, Any]:
-        updates: dict[str, Optional[str]] = {}
+        updates: dict[str, Any] = {}
         if models_dir is not None:
             p = Path(models_dir).expanduser().resolve()
             if not p.is_dir():
-                raise ValueError(f"모델 폴더가 존재하지 않습니다: {p}")
+                if create_missing:
+                    p.mkdir(parents=True, exist_ok=True)
+                else:
+                    raise ValueError(f"모델 폴더가 존재하지 않습니다: {p}")
             updates["models_dir"] = p.as_posix()
         elif reset_models_dir:
             updates["models_dir"] = None
@@ -112,30 +126,92 @@ class BasalamaController:
         if modules_dir is not None:
             p = Path(modules_dir).expanduser().resolve()
             if not p.is_dir():
-                raise ValueError(f"모듈 폴더가 존재하지 않습니다: {p}")
+                if create_missing:
+                    p.mkdir(parents=True, exist_ok=True)
+                else:
+                    raise ValueError(f"모듈 폴더가 존재하지 않습니다: {p}")
             updates["modules_dir"] = p.as_posix()
         elif reset_modules_dir:
             updates["modules_dir"] = None
+
+        if extra_models_dirs is not None:
+            if not isinstance(extra_models_dirs, list):
+                raise ValueError("추가 모델 폴더 목록 형식이 올바르지 않습니다.")
+            cleaned: list[str] = []
+            seen: set[str] = set()
+            for raw in extra_models_dirs:
+                s = str(raw or "").strip()
+                if not s:
+                    continue
+                p = Path(s).expanduser().resolve()
+                if not p.is_dir():
+                    if create_missing:
+                        p.mkdir(parents=True, exist_ok=True)
+                    else:
+                        raise ValueError(f"추가 모델 폴더가 존재하지 않습니다: {p}")
+                key = p.as_posix().lower()
+                if key not in seen:
+                    seen.add(key)
+                    cleaned.append(p.as_posix())
+            updates["extra_models_dirs"] = cleaned
+
+        if extra_modules_dirs is not None:
+            if not isinstance(extra_modules_dirs, list):
+                raise ValueError("추가 모듈 폴더 목록 형식이 올바르지 않습니다.")
+            cleaned_mod: list[str] = []
+            seen_mod: set[str] = set()
+            for raw in extra_modules_dirs:
+                s = str(raw or "").strip()
+                if not s:
+                    continue
+                p = Path(s).expanduser().resolve()
+                if not p.is_dir():
+                    if create_missing:
+                        p.mkdir(parents=True, exist_ok=True)
+                    else:
+                        raise ValueError(f"추가 모듈 폴더가 존재하지 않습니다: {p}")
+                key = p.as_posix().lower()
+                if key not in seen_mod:
+                    seen_mod.add(key)
+                    cleaned_mod.append(p.as_posix())
+            updates["extra_modules_dirs"] = cleaned_mod
 
         if updates:
             save_local_config(updates, LOCAL_CONFIG_PATH)
 
         self.config = resolve_config(self._models_arg, self._modules_arg, self._engine_arg)
+        if create_missing:
+            ensure_model_layout(self.config.models_dir, self.config.modules_dir)
         self.catalog = ModelCatalog(self.config)
         self.catalog.projector_registry = MODEL_SETTINGS_PATH.with_name("mmproj-bindings.json")
         self.catalog.refresh()
+        module_library(self.catalog, refresh=True)
         self.session.reload_config(self.config, self.catalog)
         return self.paths_info()
+
+    def init_standalone_layout(self, *, reset_to_default: bool = False) -> dict[str, Any]:
+        """Create `./models` and its `attachments/` subfolders while preserving extra roots."""
+        ensure_model_layout(DEFAULT_MODELS_DIR, DEFAULT_MODELS_DIR / "attachments")
+        return self.reload_paths(
+            reset_models_dir=reset_to_default,
+            reset_modules_dir=reset_to_default,
+            create_missing=True,
+        )
 
     def paths_info(self) -> dict[str, Any]:
         return {
             "local_config_path": str(LOCAL_CONFIG_PATH),
+            "default_models_dir": str(DEFAULT_MODELS_DIR),
             "models_dir": str(self.config.models_dir),
             "models_dir_source": self.config.models_dir_source,
             "models_dir_exists": self.config.models_dir.is_dir(),
+            "extra_models_dirs": [str(p) for p in self.config.extra_models_dirs],
+            "all_models_dirs": [str(p) for p in self.config.all_models_dirs],
             "modules_dir": str(self.config.modules_dir),
             "modules_dir_source": self.config.modules_dir_source,
             "modules_dir_exists": self.config.modules_dir.is_dir(),
+            "extra_modules_dirs": [str(p) for p in self.config.extra_modules_dirs],
+            "all_modules_dirs": [str(p) for p in self.config.all_modules_dirs],
             "cache_dir": str(self.config.cache_dir),
             "engine_exe": str(self.config.default_engine_exe) if self.config.default_engine_exe else "",
             "engine_source": self.config.default_engine_source,

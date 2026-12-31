@@ -1,6 +1,6 @@
 # basalama
 
-`basalama` is an independent local LLM inference project built on top of **Basalt 0.7.3** (preserving its native Blackwell CUDA inference performance and model-adapter architecture) while incrementally porting `illama`'s model/module folder layout and user workflows.
+`basalama` is an independent local LLM inference project built on top of **Basalt 0.7.3** (preserving its native Blackwell CUDA inference performance and model-adapter architecture) with a standalone `models/` & modules folder layout, read-only GGUF execution, unified Web GUI, OpenAI-compatible API, and multi-PC distributed stage inference.
 
 > **Attribution & Licenses**: This project is an independent derivative of [Basalt](https://github.com/jesdga95/basalt) (`v0.7.3` base, with the Muse Glimmer 1.5 adapter ported from `v0.10.0`; archived upstream notes in [UPSTREAM_BASALT_README.md](docs/UPSTREAM_BASALT_README.md)). Original copyright notices and third-party licenses are preserved in [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
 
@@ -10,20 +10,23 @@
 
 Compared to upstream Basalt `v0.7.3`, `basalama` adds the following capabilities (see [MODEL_SUPPORT.md](docs/MODEL_SUPPORT.md) for the verified model matrix):
 
-- **Read-Only GGUF Reference Loader & Folder/Module Layout**:
-  - Runs unmodified GGUF weights and external Engram (PLE) tables strictly **read-only** via Windows RAM mappings (`basalt-ram:`), streaming GGUF mmap (`ExpertSource`), and temporary `.basalt` manifests in `.local/cache/` — no re-quantization or weight duplication.
+- **Read-Only GGUF Reference Loader & Multi-Folder Layout**:
+  - Runs unmodified `.gguf` weights and external Engram (PLE) tables strictly **read-only** via Windows RAM mappings (`basalt-ram:`), streaming GGUF mmap (`ExpertSource`), and temporary manifests in `.local/cache/` — no re-quantization or weight duplication. (`qwen4exp`, `gemma4`, and `qwen35` load `.gguf` directly; `museglimmer` supports `.gguf` or `.basalt`; `deepseek41` uses `.basalt` for solo runs or sliced `IQ1_M` `.gguf` for 2-PC split.)
   - One visible folder under `models/` = one model ID (even when folder name and `.gguf` filename differ), with cycle-safe NTFS junction traversal.
-  - Supports an independent **modules (attachments) directory** (`--modules-dir`, `BASALAMA_MODULES_DIR`, or `basalama.bat config set --modules-dir ...`), separating body models from optional modules (`engram`, `mmproj`, `mtp`, `dflash`, `dspark`, `rank`) validated from GGUF headers / explicit bindings (never by filename alone).
+  - Scans `./models` together with any extra external model folders configured in the `/manager/` GUI or CLI (`--add-models-dir`), plus each root's `attachments/` and any separate `modules_dir` (`engram`, `mmproj`, `mtp`, `dflash`, `dspark`, `rank`) validated from GGUF headers / explicit bindings (never by filename alone).
 - **Extended Quantization & Model Support**:
   - Adds native GGML (`Q4_K`, `IQ3_S`, `IQ4_XS`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, etc.) paths and NVFP4 RAM bridges (`dense_i8`, FP8 PLE) across `qwen4exp`, `qwen35`, `gemma4`, and `deepseek41`.
   - Backports **Muse Glimmer 1.5 30B** from Basalt `v0.10.0`, plus GGUF reference loading and external drafter/vision module support.
   - Supports standard GGUF `Q8_0` Qwen4Exp MTP modules (native Q8_0 routed experts / cached Q2_0 conversion).
 - **Unified Web GUI, `/manager/`, and OpenAI Loopback API**:
-  - Integrated Chat GUI (`:8100/`: streaming, `<think>` controls, KaTeX math, attachments, separate K/V KV cache selection, pause/TPS limits, Exact Continue, mid-generation `추론에 추가`, named RAM cache snapshots, and read-only `illama` history import).
-  - `/manager/` UI for folder/module configuration, saved solo & multi-PC presets, live per-PC VRAM/RAM/SSD residency telemetry, expert activity heatmaps, interactive manual expert placement/pinning/slot limits, and automatic swap policies.
-  - OpenAI-compatible loopback API (`:19543/v1`, `/v1/illama/*` compatibility routes) plus an optional authenticated local endpoint (`:19544/v1`).
+  - Integrated Chat GUI (`:8100/`: streaming, `<think>` controls, KaTeX math, attachments, separate K/V KV cache selection, pause/TPS limits, Exact Continue, mid-generation `추론에 추가`, and named RAM cache snapshots).
+  - `/manager/` UI for folder/module configuration (including multi-folder scanning and direct Hugging Face downloads), saved solo & multi-PC presets, live per-PC VRAM/RAM/SSD residency telemetry, expert activity heatmaps, interactive manual expert placement/pinning/slot limits, and automatic swap policies.
+  - OpenAI-compatible loopback API (`:19543/v1`) plus an optional authenticated local endpoint (`:19544/v1`).
 - **Multi-PC Distributed Stage Splitting (Native TCP Stages)**:
   - HMAC-authenticated binary TCP stage pipeline (`BASALAMA_STAGE_KEY`) supporting 2-PC and N-PC arbitrary-order / multi-segment pipelines (`1-2-3-1`, `1-2-1-3` on `qwen4exp`), 128-token batched prefill, distributed speculative `VERIFY/COMMIT` and lookup, UVA pinned RAM (DecMoe) pipeline overlap, per-PC mixed models/quantizations, DeepSeek-V4.1 Flash 1214 contiguous 2-PC stages (cuts 1–39, FP16 KV), and dense Gemma 4 FP8 KV split contract.
+- **Standalone Model Setup & Direct Hugging Face Downloader**:
+  - Works out of the box with its own `./models` and `./models/attachments/{engram,mmproj,mtp,dflash,dspark,rank}` tree (`basalama.bat init` or Manager's **기본 폴더 초기화** button), while also scanning any user-configured extra model folders alongside `./models`.
+  - Built-in resumable Hugging Face downloader (Web UI `/manager/` + CLI `basalama.bat download`, pure Python stdlib) for GGUF repos (with automatic split-shard downloads), supported `.basalt` packs (Muse Glimmer / DeepSeek solo), and external modules. See [MODELS_AND_GGUF.md](docs/MODELS_AND_GGUF.md) for supported formats and GGUF creation instructions.
 - **Portable Windows Build & Safe Git Tooling**:
   - `build.bat` (auto-detecting VS 2022 / Build Tools via `vswhere`), `basalama.bat`, `basalama-gui.bat`, `git-push.bat`, and `git-update.bat` (with automatic `basalt.exe` rebuild on C++/CUDA/CMake updates).
 
@@ -90,35 +93,53 @@ Generated executables (Git-ignored, built locally in `bin\`):
 - `bin\basalt-bench.exe` — kernel & model benchmark tool
 - `bin\basalt-vision.exe` — vision encoder helper
 
-### 3. Configure Models & Modules Folder Paths (Per-PC, Git-Excluded)
+### 3. Initialize `./models` & Download (or Add Extra Model Folders)
 
-Use `basalama.bat config` to save your local paths into `.local/local_config.json` (excluded from Git):
+Initialize `basalama`'s own `./models` directory and download GGUF models (or `.basalt` packs for Muse Glimmer / DeepSeek solo) directly from Hugging Face:
 
 ```cmd
-:: Set both models folder and a separate modules (attachments) folder
-basalama.bat config set --models-dir "D:\AI\models" --modules-dir "D:\AI\modules"
+:: Create ./models and ./models/attachments/{engram,mmproj,mtp,dflash,dspark,rank}
+basalama.bat init
 
-:: Or set only models folder (modules folder defaults to <models_dir>\attachments)
-basalama.bat config set --models-dir "D:\AI\models"
+:: List and download GGUF files from any Hugging Face repo into ./models/<model-id>/
+basalama.bat download --repo <org>/<model-GGUF> --list
+basalama.bat download --repo <org>/<model-GGUF> --file <model-Q4_K_M.gguf> --model-id my_model --all-shards
 
-:: Reset modules folder back to default (<models_dir>\attachments)
-basalama.bat config set --reset-modules-dir
+:: Download an external module (mmproj / engram / mtp / dflash / dspark / rank)
+basalama.bat download --repo <org>/<model-GGUF> --file <mmproj.gguf> --kind mmproj
 
-:: Check resolved paths and sources
-basalama.bat config show
+:: (Muse Glimmer / DeepSeek solo only) Show directly supported .basalt pack repos
+basalama.bat download --presets
 ```
 
-**Resolution priority**:
-- **Models dir**: `--models-dir` CLI arg → `BASALAMA_MODELS_DIR` env → `.local/local_config.json` (`models_dir`) → `./models`
-- **Modules dir**: `--modules-dir` CLI arg → `BASALAMA_MODULES_DIR` env → `.local/local_config.json` (`modules_dir`) → `<models_dir>/attachments`
+You can also browse and download models directly inside the Web UI (`http://127.0.0.1:8100/manager/` → **모델 · 모듈 직접 다운로드**). For gated models, set `HF_TOKEN` first.
+
+> **Supported formats & how to create `basalama` GGUF files**: `basalama` uses standard GGML GGUFs (`gemma4` 12B/31B, `qwen35` 27B, `qwen4exp` GGML + separate Engram), custom extended NVFP4/`NVFP4_PLANES` GGUFs (`type 40/43/45`, required for `gemma4` 26B MoE and NVFP4 models), and `.basalt` packs (`museglimmer`, `deepseek41` solo). See [docs/MODELS_AND_GGUF.md](docs/MODELS_AND_GGUF.md) for the exact format matrix, `llama.cpp` conversion commands, NVFP4 binary spec, and `scripts/split_museglimmer_basalt.py` usage.
+
+If you also keep models in another folder on another drive, add that folder in the **Manager GUI** (`http://127.0.0.1:8100/manager/` → **모델 · 모듈 폴더 경로 설정 → 추가 모델 폴더**) or via CLI — `basalama` scans **both `./models` and your added folder(s) together** (all strictly read-only):
+
+```cmd
+:: Scan D:\AI\models alongside basalama's own ./models
+basalama.bat config set --add-models-dir "D:\AI\models"
+
+:: Optional: set an additional shared modules directory
+basalama.bat config set --modules-dir "D:\AI\modules"
+
+:: Remove an extra models folder or reset modules folder
+basalama.bat config set --remove-models-dir "D:\AI\models"
+basalama.bat config set --reset-modules-dir
+
+:: Check all scanned paths and sources
+basalama.bat config show
+```
 
 Original weight files are treated strictly **read-only**. All temporary manifests and header caches are written under `.local/cache/`.
 
 ---
 
-## Unified Web GUI & OpenAI Loopback API (illama-compatible)
+## Unified Web GUI & OpenAI Loopback API
 
-Launch the unified web GUI (ported from `illama`'s chat UI + basalama's `/manager/` model/module/folder settings UI) and the loopback OpenAI-compatible API server:
+Launch the unified web GUI (Chat UI + `/manager/` model/module/folder settings UI) and the loopback OpenAI-compatible API server:
 
 ```cmd
 :: Double-click or run from terminal (opens http://127.0.0.1:8100/)
@@ -194,8 +215,6 @@ Build both `basalt` and `basalt-vision` from the same revision before using imag
 
 The default prompt formatter is unchanged. Choose **모델 내장 (GGUF)** to render the model's Jinja chat template. Qwen4Exp accepts automatic or fixed prefill chunks and a CPU expert worker count. CPU image threads are separate. Pause and TPS controls apply to the current local generation. A deferred settings change applies on the next request.
 
-On localhost, **illama 기록 가져오기** lists records in `ILLAMA_CHAT_DATA` or the sibling `LLM/ollama_mobile_data` folder. Select a record to copy its messages and available attachments to a fresh local chat ID. The importer never opens the source for writing. Model aliases are read from `connection-data/model-aliases.json` next to the models directory.
-
 **Exact Continue** is a separate localhost Chat action. A compatible native engine may offer it after an explicit Stop from the same browser tab, for solo text with temperature set to 0, other sampling fields unset, speculation off, and no web search, math tools or attachments. It uses the same live model state instead of submitting a new prompt. The one-shot action expires after five minutes and cannot be reused after a page reload, model switch, history edit or loss of the native checkpoint. The ordinary Continue action still submits a new prompt. Exact Continue is not exposed through the OpenAI API.
 
 During a supported generation with those same settings, localhost Chat can offer **추론에 추가** in the originating tab when the native engine reports readiness. It inserts only the typed text into the current inference (up to 4 KiB and 128 tokens), not a new chat message or added instruction. The UI distinguishes queued, applied, partially committed, rejected and unconfirmed input. Once tokens from an edit commit, the original Exact Continue checkpoint is no longer available for that response. The OpenAI API does not expose this control.
@@ -225,21 +244,28 @@ Ordinary Chat can also select a compatible saved two-PC preset on the front PC. 
 
 The front can select compatible Qwen4Exp Engram assets. Each PC can apply a compatible rank asset when preparing a stage. Distributed MTP and DFlash remain disabled. Manager can query measured expert activity and capture local Qwen4Exp placement order as a rank hint for a later load. Live manual moves and slot edits remain unavailable.
 
-#### Local compatibility API
+#### Local sampling, cache & FP8 KV notes
 
-A loaded standalone model supports POST /v1/illama/count_tokens with model and messages. POST /v1/illama/cache accepts a drop_ids array and returns the current named RAM snapshots. Supply illama_ram_cache with an id on a chat request to retain a snapshot, optionally with limit_bytes, owner and actor. Native token, image and model compatibility checks determine actual reuse. Names label snapshots and allow eviction. The first named save enables a RAM tier with a default 1 GiB budget if the model has no explicit RAM tier. Snapshots can be evicted under pressure, and disappear on unload. The active conversation remains independent of the named RAM list.
+Local text requests can include `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `dry_multiplier`, `dry_base`, and `dry_allowed_length` (64-token penalty window; zero multiplier disables DRY). Rebuild both ends of a distributed split before enabling DRY.
 
-Local text requests can include presence_penalty, frequency_penalty, repeat_penalty, dry_multiplier, dry_base and dry_allowed_length. The penalty window is 64 tokens. A zero multiplier disables DRY. An older executable cannot honor DRY. Rebuild both ends of a split before enabling it.
+Named RAM KV cache snapshots are supported for loaded standalone models (snapshots can be evicted under pressure and are cleared on unload; the first named save enables a RAM tier with a default 1 GiB budget when no explicit RAM tier is set).
 
-One-shot raw output capture requires a locally prepared .local/native-output-capture/arm.json containing nonce (16–128 characters), expires_at (Unix seconds) and optional max_tokens. Submit the matching nonce as illama_capture_output on one local request. The capture directory holds sensitive generated output. No capture occurs by default.
-
-Dense Gemma 4 can now carry FP8 KV through the distributed startup contract when the preset and both native configurations explicitly agree. Existing FP16 settings are unchanged; the stage rejects mismatched cache modes, and other distributed architectures stay FP16. This contract has synthetic test coverage, not a two-GPU FP8 benchmark.
+Dense Gemma 4 can carry FP8 KV through the distributed startup contract when the preset and both native configurations explicitly agree. Existing FP16 settings are unchanged; the stage rejects mismatched cache modes, and other distributed architectures stay FP16. This contract has synthetic test coverage, not a two-GPU FP8 benchmark.
 
 ---
 
 ## CLI Usage
 
 ```cmd
+:: Initialize standalone ./models and ./models/attachments/* folders
+basalama.bat init --use-default
+
+:: Browse and download models or modules directly from Hugging Face
+basalama.bat download --presets
+basalama.bat download --repo <org/repo> --list
+basalama.bat download --repo <org/repo> --file <file.gguf> --model-id <model-id> --all-shards
+basalama.bat download --repo <org/repo> --file <mmproj.gguf> --kind mmproj
+
 :: List discovered models (including NTFS junctions and mismatched folder/file names)
 basalama.bat list
 

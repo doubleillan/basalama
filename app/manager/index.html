@@ -10,8 +10,41 @@
 
 <section data-panel="resources">
 <div class="card" id="paths-card">
-<div class="head"><div><h2>모델 · 모듈 폴더 경로 설정</h2><span id="paths-hint" class="hint">.local/local_config.json에 저장됩니다 (Git 제외, 원본 가중치 읽기 전용)</span></div><div class="buttons"><button type="button" id="paths-reset-mod" class="secondary compact">모듈 폴더 기본값</button><button type="button" id="paths-save" class="compact">경로 저장</button></div></div>
-<div class="grid"><label>모델 폴더 (models_dir)<input id="paths-models" placeholder="예: D:/AI/models"></label><label>모듈 폴더 (modules_dir)<input id="paths-modules" placeholder="비워두면 <models_dir>/attachments"></label></div>
+<div class="head"><div><h2>모델 · 모듈 폴더 경로 설정</h2><span id="paths-hint" class="hint">기본 ./models 폴더와 아래에 추가한 외부 모델 폴더들을 모두 함께 읽기 전용으로 스캔합니다.</span></div><div class="buttons"><button type="button" id="paths-init-default" class="secondary compact" title="basalama 기본 models/ 및 attachments 하위 폴더를 생성합니다.">기본 폴더 초기화 (./models)</button><button type="button" id="paths-reset-mod" class="secondary compact">모듈 폴더 기본값</button><button type="button" id="paths-save" class="compact">경로 저장</button></div></div>
+<div class="grid">
+<label>기본 모델 폴더 (항상 스캔)<input id="paths-default-models" readonly></label>
+<label>별도 모듈 폴더 (선택 · 비워두면 각 모델 폴더의 attachments/ 스캔)<input id="paths-modules" placeholder="비워두면 <models>/attachments 자동 스캔"></label>
+</div>
+<div class="sub-form">
+<label>추가 모델 폴더 (기본 ./models와 별개로 함께 읽어올 경로)</label>
+<div class="row"><div class="grow"><input id="paths-extra-input" placeholder="예: D:/AI/models (여러 경로 추가 가능)"></div><div class="buttons"><button type="button" id="paths-extra-add" class="secondary compact">＋ 폴더 추가</button></div></div>
+<div id="paths-extra-list" class="list" style="margin-top:8px"></div>
+<p id="paths-active-roots" class="hint" style="margin-top:8px"></p>
+</div>
+</div>
+<div class="card" id="download-card">
+<div class="head"><div><h2>모델 · 모듈 직접 다운로드 (Hugging Face)</h2><span class="hint">Qwen4Exp·Gemma 4·Qwen3.5는 GGUF 저장소를 직접 입력하세요. 게이트 모델은 환경변수 HF_TOKEN이 필요합니다.</span></div></div>
+<div class="grid">
+<label>Hugging Face 저장소 (GGUF 저장소 ID 또는 URL)<input id="dl-repo" placeholder="예: unsloth/Qwen4-35B-A3B-GGUF 또는 org/repo"></label>
+<label>네이티브 .basalt 팩 빠른 선택 (Muse Glimmer · DeepSeek 단독 전용)<select id="dl-preset"><option value="">직접 GGUF 저장소 입력…</option></select></label>
+</div>
+<div class="buttons"><button type="button" id="dl-list-btn" class="secondary compact">파일 목록 조회</button><span id="dl-repo-hint" class="hint"></span></div>
+<div id="dl-picker" class="sub-form" hidden>
+<div class="grid">
+<label>다운로드할 파일<select id="dl-file"></select></label>
+<label>저장 분류<select id="dl-kind"><option value="model">본체 모델 (models/&lt;폴더&gt;/)</option><option value="engram">Engram 모듈 (attachments/engram/)</option><option value="mmproj">비전 프로젝터 (attachments/mmproj/)</option><option value="mtp">MTP 드래프터 (attachments/mtp/)</option><option value="dflash">DFlash 드래프터 (attachments/dflash/)</option><option value="dspark">DSpark 드래프터 (attachments/dspark/)</option><option value="rank">전문가 순위 (attachments/rank/)</option></select></label>
+</div>
+<div class="grid">
+<label id="dl-model-id-wrap">모델 폴더 ID (models/ 하위 폴더명)<input id="dl-model-id" placeholder="예: qwen4-35b-a3b"></label>
+<label>저장할 모델 루트 폴더<select id="dl-target-root"></select></label>
+</div>
+<label class="check" style="margin-top:10px"><input type="checkbox" id="dl-all-shards" checked> 분할 GGUF(-00001-of-0000N) 전체 샤드 함께 받기</label>
+<div class="buttons"><button type="button" id="dl-start-btn" class="compact">다운로드 시작</button><button type="button" id="dl-cancel-btn" class="secondary danger compact" hidden>취소</button></div>
+</div>
+<div id="dl-status" class="sub-form" hidden>
+<div class="meter"><span>진행률</span><div class="bar"><i id="dl-bar" style="width:0%"></i></div><span id="dl-pct">0%</span></div>
+<p id="dl-status-text" class="hint"></p>
+</div>
 </div>
 <div class="card">
 <div class="head"><div><h2>등록된 PC · 실시간 상태</h2><span id="monitor-time" class="hint"></span></div><div class="buttons"><button id="copy-pair" type="button" class="secondary compact">이 PC 연결 정보 복사</button><button id="add-node" type="button" class="compact">＋ PC 등록</button></div></div>
@@ -128,17 +161,81 @@
 <script>
 (()=>{
   const $=id=>document.getElementById(id);
+  let extraModelsDirs=[],defaultModelsDir='';
+  const normKey=s=>String(s||'').trim().replace(/\\/g,'/').replace(/\/+$/,'').toLowerCase();
+  const showNotice=(msg,isErr=false)=>{
+    const n=$('notice');if(!n)return;
+    n.hidden=false;n.textContent=msg;n.classList.toggle('error',isErr);
+  };
+  function renderExtraDirs(){
+    const list=$('paths-extra-list');
+    if(!list)return;
+    list.replaceChildren();
+    if(!extraModelsDirs.length){
+      const empty=document.createElement('div');
+      empty.className='hint';
+      empty.textContent='등록된 추가 모델 폴더가 없습니다. 기본 ./models 폴더만 스캔합니다.';
+      list.append(empty);
+      return;
+    }
+    extraModelsDirs.forEach((dir,idx)=>{
+      const row=document.createElement('div');
+      row.className='node';
+      const info=document.createElement('div');
+      info.className='info';
+      const strong=document.createElement('strong');
+      strong.className='model-path';
+      strong.textContent=dir;
+      info.append(strong);
+      const rm=document.createElement('button');
+      rm.type='button';rm.className='secondary danger compact';rm.textContent='제거';
+      rm.onclick=()=>{extraModelsDirs.splice(idx,1);renderExtraDirs();};
+      row.append(info,rm);
+      list.append(row);
+    });
+  }
+  function renderTargetRoots(allDirs){
+    const sel=$('dl-target-root');
+    if(!sel)return;
+    const prev=sel.value;
+    sel.replaceChildren();
+    const seen=new Set();
+    for(const dir of [defaultModelsDir,...(allDirs||[])]){
+      const k=normKey(dir);
+      if(!k||seen.has(k))continue;
+      seen.add(k);
+      const opt=document.createElement('option');
+      opt.value=dir;
+      opt.textContent=(k===normKey(defaultModelsDir))?`${dir} (기본)`:dir;
+      sel.append(opt);
+    }
+    if(prev&&[...sel.options].some(o=>o.value===prev))sel.value=prev;
+  }
   async function loadPaths(){
     try{
       const r=await fetch('/manager/api/paths');
       if(!r.ok)return;
       const p=await r.json();
-      if($('paths-models'))$('paths-models').value=p.models_dir||'';
+      defaultModelsDir=p.default_models_dir||p.models_dir||'';
+      if($('paths-default-models'))$('paths-default-models').value=defaultModelsDir;
       if($('paths-modules')){
         $('paths-modules').value=p.modules_dir_source==='models_dir/attachments'?'':(p.modules_dir||'');
-        $('paths-modules').placeholder=p.models_dir?(p.models_dir+'\\attachments'):'<models_dir>/attachments';
+        $('paths-modules').placeholder='비워두면 각 모델 폴더의 attachments/ 자동 스캔';
       }
-      if($('paths-hint'))$('paths-hint').textContent=`models: ${p.models_dir_source} · modules: ${p.modules_dir_source}`;
+      const defKey=normKey(defaultModelsDir);
+      const extras=[];
+      const seen=new Set([defKey]);
+      for(const d of [p.models_dir,...(p.extra_models_dirs||[])]){
+        const k=normKey(d);
+        if(k&&!seen.has(k)){seen.add(k);extras.push(d);}
+      }
+      extraModelsDirs=extras;
+      renderExtraDirs();
+      renderTargetRoots(p.all_models_dirs||[]);
+      if($('paths-active-roots')){
+        const roots=p.all_models_dirs||[p.models_dir].filter(Boolean);
+        $('paths-active-roots').textContent=`현재 스캔 중인 모델 폴더 (${roots.length}개): ${roots.join('  +  ')}`;
+      }
     }catch{}
   }
   async function savePaths(body){
@@ -146,17 +243,153 @@
     const d=await r.json();
     const n=$('notice');
     if(!r.ok){if(n){n.hidden=false;n.textContent=d.error||('HTTP '+r.status);n.classList.add('error');}return;}
-    if(n){n.hidden=false;n.textContent='폴더 경로를 저장하고 모델·모듈 목록을 다시 스캔했습니다.';n.classList.remove('error');}
+    if(n){n.hidden=false;n.textContent='폴더 경로를 저장하고 모든 모델·모듈 폴더를 다시 스캔했습니다.';n.classList.remove('error');}
     await loadPaths();
   }
+  function addExtraFromInput(){
+    const inp=$('paths-extra-input');
+    const val=(inp?.value||'').trim();
+    if(!val)return false;
+    const k=normKey(val);
+    if(k===normKey(defaultModelsDir)){showNotice('기본 ./models 폴더는 이미 항상 스캔됩니다.',false);inp.value='';return false;}
+    if(extraModelsDirs.some(d=>normKey(d)===k)){showNotice('이미 목록에 있는 폴더입니다.',false);inp.value='';return false;}
+    extraModelsDirs.push(val);
+    inp.value='';
+    renderExtraDirs();
+    return true;
+  }
+  if($('paths-extra-add'))$('paths-extra-add').onclick=()=>addExtraFromInput();
   if($('paths-save'))$('paths-save').onclick=()=>{
-    const m=$('paths-models').value.trim(),mod=$('paths-modules').value.trim();
-    const body={};
-    if(m)body.models_dir=m;
+    addExtraFromInput();
+    const mod=($('paths-modules')?.value||'').trim();
+    const body={reset_models_dir:true,extra_models_dirs:[...extraModelsDirs],create_missing:false};
     if(mod)body.modules_dir=mod;else body.reset_modules_dir=true;
     savePaths(body);
   };
   if($('paths-reset-mod'))$('paths-reset-mod').onclick=()=>savePaths({reset_modules_dir:true});
+  if($('paths-init-default'))$('paths-init-default').onclick=async()=>{
+    const r=await fetch('/manager/api/paths/init',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reset_to_default:false})});
+    const d=await r.json();
+    const n=$('notice');
+    if(!r.ok){if(n){n.hidden=false;n.textContent=d.error||('HTTP '+r.status);n.classList.add('error');}return;}
+    if(n){n.hidden=false;n.textContent='기본 models/ 및 attachments 하위 폴더를 준비했습니다.';n.classList.remove('error');}
+    await loadPaths();
+  };
   loadPaths();
+
+  // Direct Hugging Face downloader UI
+  let dlFiles=[],dlPollTimer=null;
+  const fmtBytes=b=>{
+    let v=Number(b)||0;
+    for(const u of ['B','KiB','MiB','GiB','TiB']){if(v<1024||u==='TiB')return (u==='B'?v:v.toFixed(2))+' '+u;v/=1024;}
+    return b+' B';
+  };
+  async function loadPresets(){
+    try{
+      const r=await fetch('/manager/api/downloads/presets');
+      if(!r.ok)return;
+      const d=await r.json(),sel=$('dl-preset');
+      if(!sel)return;
+      for(const p of (d.presets||[])){
+        const opt=document.createElement('option');
+        opt.value=p.repo;opt.textContent=`${p.name} (${p.repo})`;
+        sel.append(opt);
+      }
+    }catch{}
+  }
+  function syncDlFileChoice(){
+    const idx=Number($('dl-file')?.value||0),f=dlFiles[idx];
+    if(!f)return;
+    if($('dl-kind'))$('dl-kind').value=f.suggested_kind||'model';
+    if($('dl-model-id'))$('dl-model-id').value=f.suggested_model_id||'';
+    if($('dl-model-id-wrap'))$('dl-model-id-wrap').hidden=($('dl-kind')?.value!=='model');
+  }
+  if($('dl-preset'))$('dl-preset').onchange=()=>{
+    if($('dl-preset').value&&$('dl-repo'))$('dl-repo').value=$('dl-preset').value;
+  };
+  if($('dl-kind'))$('dl-kind').onchange=()=>{
+    if($('dl-model-id-wrap'))$('dl-model-id-wrap').hidden=($('dl-kind').value!=='model');
+  };
+  if($('dl-file'))$('dl-file').onchange=syncDlFileChoice;
+  if($('dl-list-btn'))$('dl-list-btn').onclick=async()=>{
+    const repo=($('dl-repo')?.value||'').trim();
+    if(!repo){showNotice('Hugging Face 저장소 ID(예: org/repo)를 입력하세요.',true);return;}
+    $('dl-list-btn').disabled=true;
+    if($('dl-repo-hint'))$('dl-repo-hint').textContent='목록 조회 중…';
+    try{
+      const r=await fetch('/manager/api/downloads/list',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({repo})});
+      const d=await r.json();
+      if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+      dlFiles=d.files||[];
+      const sel=$('dl-file');sel.replaceChildren();
+      if(!dlFiles.length){
+        if($('dl-picker'))$('dl-picker').hidden=true;
+        if($('dl-repo-hint'))$('dl-repo-hint').textContent='다운로드 가능한 .gguf/.basalt/.prof/.bin 파일이 없습니다.';
+        return;
+      }
+      dlFiles.forEach((f,i)=>{
+        const opt=document.createElement('option');
+        opt.value=String(i);
+        const sh=f.shard_total>1?` [샤드 ${f.shard_index}/${f.shard_total}]`:'';
+        opt.textContent=`${f.path} (${fmtBytes(f.size)})${sh}`;
+        sel.append(opt);
+      });
+      if($('dl-picker'))$('dl-picker').hidden=false;
+      if($('dl-repo-hint'))$('dl-repo-hint').textContent=`${d.repo}: ${dlFiles.length}개 파일 발견`;
+      syncDlFileChoice();
+    }catch(e){
+      showNotice(e.message||String(e),true);
+      if($('dl-repo-hint'))$('dl-repo-hint').textContent='';
+    }finally{$('dl-list-btn').disabled=false;}
+  };
+  function renderDlStatus(st){
+    const job=st?.active||st?.last;
+    const box=$('dl-status'),bar=$('dl-bar'),pct=$('dl-pct'),txt=$('dl-status-text'),cancelBtn=$('dl-cancel-btn'),startBtn=$('dl-start-btn');
+    if(!box)return;
+    if(!job){box.hidden=true;if(cancelBtn)cancelBtn.hidden=true;return;}
+    box.hidden=false;
+    const running=job.state==='running';
+    if(cancelBtn)cancelBtn.hidden=!running;
+    if(startBtn)startBtn.disabled=running;
+    const p=job.percent!=null?job.percent:(job.state==='done'?100:0);
+    if(bar)bar.style.width=Math.max(0,Math.min(100,p))+'%';
+    if(pct)pct.textContent=job.state==='done'?'완료':job.state==='cancelled'?'취소됨':job.state==='error'?'오류':`${p.toFixed(1)}%`;
+    if(txt){
+      if(running){
+        txt.textContent=`[${(job.current_index||0)+1}/${job.total_files||1}] ${job.current_file} · ${fmtBytes(job.file_downloaded)} / ${fmtBytes(job.file_total)} · ${job.speed_mb_s||0} MiB/s`;
+        txt.classList.remove('error');
+      }else if(job.state==='done'){
+        txt.textContent=`완료: ${job.repo} (${(job.completed||[]).length}개 파일 저장됨 · 카탈로그 자동 갱신 완료)`;
+        txt.classList.remove('error');
+      }else{
+        txt.textContent=`${job.state==='cancelled'?'취소됨':'실패'}: ${job.error||''}`;
+        txt.classList.add('error');
+      }
+    }
+    if(running&&!dlPollTimer){dlPollTimer=setInterval(pollDlStatus,1000);}
+    else if(!running&&dlPollTimer){clearInterval(dlPollTimer);dlPollTimer=null;loadPaths();}
+  }
+  async function pollDlStatus(){
+    try{const r=await fetch('/manager/api/downloads/status');if(r.ok)renderDlStatus(await r.json());}catch{}
+  }
+  if($('dl-start-btn'))$('dl-start-btn').onclick=async()=>{
+    const repo=($('dl-repo')?.value||'').trim(),idx=Number($('dl-file')?.value||0),f=dlFiles[idx];
+    if(!repo||!f){showNotice('먼저 저장소에서 파일을 조회하고 선택하세요.',true);return;}
+    const kind=$('dl-kind')?.value||'model';
+    const model_id=kind==='model'?($('dl-model-id')?.value||'').trim():'';
+    const all_shards=Boolean($('dl-all-shards')?.checked);
+    const target_models_dir=($('dl-target-root')?.value||'').trim();
+    try{
+      const r=await fetch('/manager/api/downloads/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({repo,files:[f.path],kind,model_id,all_shards,target_models_dir})});
+      const d=await r.json();
+      if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+      showNotice(`다운로드 시작: ${f.path}`);
+      renderDlStatus({active:d.job,last:d.job});
+    }catch(e){showNotice(e.message||String(e),true);}
+  };
+  if($('dl-cancel-btn'))$('dl-cancel-btn').onclick=async()=>{
+    try{await fetch('/manager/api/downloads/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});await pollDlStatus();}catch{}
+  };
+  loadPresets();pollDlStatus();
 })();
 </script>

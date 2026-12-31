@@ -129,21 +129,22 @@ class ModelCatalog:
         self.heads[key] = [stamp, head]
         return head
 
-    def _read_registry(self):
+    def _read_registry(self, root_models_dir: Optional[Path] = None):
         """Resolve local manifests against relocated blobs. A folder ID takes precedence."""
+        mdir = root_models_dir or self.models_dir
         moved = {}
-        root = self.models_dir.parent
+        root = mdir.parent
         try:
             records = json.loads((root / "connection-data/model-locations.json").read_text(encoding="utf-8-sig"))
             for row in records.get("locations", []):
                 old, new = Path(row["old"]), (root / row["new"]).absolute()
-                if old.name.startswith("sha256-") and new.resolve().is_relative_to(self.models_dir.resolve()):
+                if old.name.startswith("sha256-") and new.resolve().is_relative_to(mdir.resolve()):
                     moved[old.name] = new
         except (ValueError, KeyError, TypeError, AttributeError, OSError, RuntimeError):
             pass
         by_path = {_canon_key(Path(v["path"])): k for k, v in self.models.items()}
         for name in ("ollama", "ollama-legacy"):
-            store = self.models_dir / ".registry" / name
+            store = mdir / ".registry" / name
             manifests = store / "manifests"
             if not manifests.is_dir():
                 continue
@@ -186,24 +187,29 @@ class ModelCatalog:
                 except (ValueError, OSError, TypeError, KeyError, AttributeError, RuntimeError, struct.error):
                     self.warnings.append({"folder": name, "reason": "Unreadable local manifest: " + manifest.name})
 
-    def refresh(self) -> dict[str, dict[str, Any]]:
-        self.models = {}
-        self.warnings = []
-        if not self.models_dir.is_dir():
-            self.warnings.append({"folder": str(self.models_dir), "reason": "models directory does not exist"})
-            return self.models
+    def _scan_root(self, root_dir: Path) -> None:
+        if not root_dir.is_dir():
+            self.warnings.append({"folder": str(root_dir), "reason": "models directory does not exist"})
+            return
 
-        before = json.dumps(self.heads, sort_keys=True)
         try:
-            top_entries = sorted(self.models_dir.iterdir(), key=lambda p: p.name.casefold())
+            top_entries = sorted(root_dir.iterdir(), key=lambda p: p.name.casefold())
         except OSError as exc:
-            self.warnings.append({"folder": str(self.models_dir), "reason": f"cannot read models dir: {exc}"})
-            return self.models
+            self.warnings.append({"folder": str(root_dir), "reason": f"cannot read models dir: {exc}"})
+            return
 
         for folder in top_entries:
             if not folder.is_dir():
                 continue
             if folder.name.casefold() in EXCLUDED_TOP_DIRS:
+                continue
+            if folder.name in self.models:
+                self.warnings.append(
+                    {
+                        "folder": str(folder),
+                        "reason": f"duplicate model ID '{folder.name}' skipped (already loaded from {self.models[folder.name].get('source_root', self.models_dir)})",
+                    }
+                )
                 continue
             is_junction = folder.is_symlink() or (os.path.realpath(str(folder)) != os.path.abspath(str(folder)))
             ggufs = _walk_gguf_safe(folder)
@@ -226,6 +232,7 @@ class ModelCatalog:
                         "metadata_name": head.get("name"),
                         "path": str(f),
                         "resolved_path": os.path.realpath(str(f)),
+                        "source_root": str(root_dir),
                         "is_junction": is_junction,
                         "arch": head["arch"],
                         "size_label": head.get("size_label"),
@@ -296,16 +303,29 @@ class ModelCatalog:
 
             self.models[folder.name] = candidates[0]
 
+    def refresh(self) -> dict[str, dict[str, Any]]:
+        self.models = {}
+        self.warnings = []
+        before = json.dumps(self.heads, sort_keys=True)
+
+        roots = self.config.all_models_dirs
+        for root_dir in roots:
+            self._scan_root(root_dir)
+
         self._aliases = {}
-        alias_path = self.config.models_dir.parent / "connection-data" / "model-aliases.json"
-        if alias_path.is_file():
-            try:
-                aliases = json.loads(alias_path.read_text(encoding="utf-8-sig"))
-                if isinstance(aliases, dict):
-                    self._aliases = {k.casefold(): v.casefold() for k, v in aliases.items() if isinstance(v, str)}
-            except (ValueError, OSError) as exc:
-                self.warnings.append({"folder": str(alias_path), "reason": str(exc)})
-        self._read_registry()
+        for root_dir in roots:
+            alias_path = root_dir.parent / "connection-data" / "model-aliases.json"
+            if alias_path.is_file():
+                try:
+                    aliases = json.loads(alias_path.read_text(encoding="utf-8-sig"))
+                    if isinstance(aliases, dict):
+                        for k, v in aliases.items():
+                            if isinstance(v, str):
+                                self._aliases.setdefault(k.casefold(), v.casefold())
+                except (ValueError, OSError) as exc:
+                    self.warnings.append({"folder": str(alias_path), "reason": str(exc)})
+            if root_dir.is_dir():
+                self._read_registry(root_dir)
         if json.dumps(self.heads, sort_keys=True) != before:
             self._save_cache()
         return self.models

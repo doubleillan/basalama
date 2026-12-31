@@ -36,7 +36,7 @@ for p in (str(REPO_ROOT), str(APP_CHAT_DIR)):
 
 from basalama.api_server import make_api_server
 from basalama.controller import BasalamaController
-from basalama.config import LOCAL_DIR
+from basalama.config import DEFAULT_MODELS_DIR, LOCAL_DIR
 from basalama import manager_stage_config, placement_manager, preset_chat, residency
 from basalama.expert_activity import merge_activity
 from basalama.status_worker import (
@@ -45,6 +45,14 @@ from basalama.status_worker import (
 from basalama.manager_native_split import ManagerNativeSplit, NativeSplitSettings
 from basalama.managed_worker import ManagedWorker, configured_key, rear_config
 from basalama.stage_link import read_settings
+from basalama.model_download import (
+    DownloadError,
+    DownloadManager,
+    curated_sources,
+    list_hf_files,
+    validate_repo_id,
+    validate_revision,
+)
 from basalama.modules import library as module_library
 
 
@@ -476,6 +484,22 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
     native_split_generation = threading.Lock()
     controller.native_split = native_split
 
+    def _refresh_after_download() -> None:
+        controller.catalog.refresh()
+        module_library(controller.catalog, refresh=True)
+
+    def _default_download_dirs() -> tuple[Path, Path]:
+        # Prefer basalama's own `./models` for downloads unless CLI/env explicitly overrode models_dir.
+        if controller.config.models_dir_source == "local_config":
+            return (DEFAULT_MODELS_DIR, DEFAULT_MODELS_DIR / "attachments")
+        return (controller.config.models_dir, controller.config.modules_dir)
+
+    downloader = DownloadManager(
+        get_dirs=_default_download_dirs,
+        on_complete=_refresh_after_download,
+    )
+    controller.downloader = downloader
+
     class BasalamaUnifiedHandler(chat_mod.Handler):
         def _send_manager_json(self, obj: Any, status: int = 200) -> None:
             chat_mod.json_response(self, obj, status=status)
@@ -615,6 +639,12 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                 if sub == "/api/paths":
                     self._send_manager_json(controller.paths_info())
                     return True
+                if sub == "/api/downloads/presets":
+                    self._send_manager_json({"presets": curated_sources()})
+                    return True
+                if sub == "/api/downloads/status":
+                    self._send_manager_json(downloader.status())
+                    return True
                 if sub == "/api/state":
                     st = controller.session.status()
                     phase = "busy" if st.get("phase") == "generating" else (st.get("phase") or "idle")
@@ -653,10 +683,68 @@ def make_unified_handler(chat_mod: Any, controller: BasalamaController, native_s
                         info = controller.reload_paths(
                             models_dir=body.get("models_dir"),
                             modules_dir=body.get("modules_dir"),
+                            extra_models_dirs=body.get("extra_models_dirs"),
+                            extra_modules_dirs=body.get("extra_modules_dirs"),
                             reset_models_dir=bool(body.get("reset_models_dir")),
                             reset_modules_dir=bool(body.get("reset_modules_dir")),
+                            create_missing=bool(body.get("create_missing")),
                         )
                         self._send_manager_json({"ok": True, "paths": info})
+                        return True
+                    if sub == "/api/paths/init":
+                        origin = self._native_split_origin()
+                        if origin is None or self.headers.get("Origin") != origin:
+                            self._send_manager_json({"error": "폴더 초기화는 이 PC의 관리 화면에서만 실행할 수 있습니다."}, 403)
+                            return True
+                        info = controller.init_standalone_layout(reset_to_default=bool(body.get("reset_to_default")))
+                        self._send_manager_json({"ok": True, "paths": info})
+                        return True
+                    if sub == "/api/downloads/list":
+                        origin = self._native_split_origin()
+                        if origin is None or self.headers.get("Origin") != origin:
+                            self._send_manager_json({"error": "모델 조회는 이 PC의 관리 화면에서만 실행할 수 있습니다."}, 403)
+                            return True
+                        repo = validate_repo_id(body.get("repo") or "")
+                        rev = validate_revision(body.get("revision"))
+                        files = list_hf_files(repo, rev)
+                        self._send_manager_json({"repo": repo, "revision": rev, "files": files})
+                        return True
+                    if sub == "/api/downloads/start":
+                        origin = self._native_split_origin()
+                        if origin is None or self.headers.get("Origin") != origin:
+                            self._send_manager_json({"error": "모델 다운로드는 이 PC의 관리 화면에서만 실행할 수 있습니다."}, 403)
+                            return True
+                        raw_files = body.get("files")
+                        if isinstance(raw_files, str):
+                            raw_files = [raw_files]
+                        target_models_dir = None
+                        raw_target = str(body.get("target_models_dir") or "").strip()
+                        if raw_target:
+                            cand = Path(raw_target).expanduser().resolve()
+                            allowed_roots = {
+                                os.path.normcase(os.path.abspath(str(p)))
+                                for p in (DEFAULT_MODELS_DIR, *controller.config.all_models_dirs)
+                            }
+                            if os.path.normcase(os.path.abspath(str(cand))) not in allowed_roots:
+                                raise DownloadError("허용된 모델 폴더 목록에 있는 경로만 저장 위치로 선택할 수 있습니다.")
+                            target_models_dir = cand
+                        job = downloader.start(
+                            repo=body.get("repo") or "",
+                            files=raw_files or [],
+                            kind=body.get("kind") or "model",
+                            model_id=body.get("model_id") or None,
+                            revision=body.get("revision") or "main",
+                            all_shards=bool(body.get("all_shards")),
+                            target_models_dir=target_models_dir,
+                        )
+                        self._send_manager_json({"ok": True, "job": job})
+                        return True
+                    if sub == "/api/downloads/cancel":
+                        origin = self._native_split_origin()
+                        if origin is None or self.headers.get("Origin") != origin:
+                            self._send_manager_json({"error": "다운로드 취소는 이 PC의 관리 화면에서만 실행할 수 있습니다."}, 403)
+                            return True
+                        self._send_manager_json(downloader.cancel())
                         return True
                     if sub == "/api/monitor":
                         local_pc = {

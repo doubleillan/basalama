@@ -30,7 +30,7 @@ MODULE_KINDS = ("engram", "mmproj", "mtp", "rank")
 OPTION_KEYS = ("engram-module", "mmproj-module", "mtp-module", "rank-module")
 SUPPORTED_PLE_TYPES = {"IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "Q4_0", "BF16", "I8"}
 MAX_RANK_BYTES = 32 * 1024 * 1024
-_LIBRARY_CACHE: dict[tuple[str, str], tuple[float, dict[str, list[dict[str, Any]]]]] = {}
+_LIBRARY_CACHE: dict[tuple[tuple[str, ...], tuple[str, ...]], tuple[float, dict[str, list[dict[str, Any]]]]] = {}
 _LIBRARY_TTL_SECONDS = 15.0
 
 
@@ -247,10 +247,10 @@ def deepseek_attachments(source: Path, kind: str, modules_dir: Path | None = Non
 
 
 def library(catalog: ModelCatalog, *, refresh: bool = False) -> dict[str, list[dict[str, Any]]]:
-    """Return the shared attachment library under configured `modules_dir` (default: `<models_dir>/attachments/`)."""
-    attachments = catalog.config.modules_dir
-    models_dir = getattr(catalog.config, "models_dir", None)
-    cache_key = (str(attachments), str(models_dir or ""))
+    """Return the shared attachment library across configured `modules_dir` and extra model roots."""
+    module_roots = getattr(catalog.config, "all_modules_dirs", (catalog.config.modules_dir,))
+    model_roots = getattr(catalog.config, "all_models_dirs", (catalog.config.models_dir,))
+    cache_key = (tuple(str(p) for p in module_roots), tuple(str(p) for p in model_roots))
     now = time.monotonic()
     if not refresh:
         cached = _LIBRARY_CACHE.get(cache_key)
@@ -258,7 +258,7 @@ def library(catalog: ModelCatalog, *, refresh: bool = False) -> dict[str, list[d
             return {k: list(v) for k, v in cached[1].items()}
     groups: dict[str, dict[str, dict[str, Any]]] = {k: {} for k in MODULE_KINDS}
 
-    def add(kind: str, path: Path, method: str, extra: Optional[dict[str, Any]] = None) -> None:
+    def add(kind: str, path: Path, method: str, root: Path, extra: Optional[dict[str, Any]] = None) -> None:
         key = _path_key(path)
         if key in groups[kind]:
             return
@@ -266,62 +266,71 @@ def library(catalog: ModelCatalog, *, refresh: bool = False) -> dict[str, list[d
             "id": _asset_id("asset" if kind != "rank" else "rank", path),
             "label": path.name,
             "path": str(path),
-            "relpath": _safe_rel(path, attachments),
+            "relpath": _safe_rel(path, root),
             "method": method,
         }
         if extra:
             row.update(extra)
         groups[kind][key] = row
 
-    # Engram (GGUF PLE tables or directory stores)
-    engram_root = attachments / "engram"
-    if engram_root.is_dir():
-        for p in _walk_attachments(engram_root, (".gguf",)):
-            add("engram", p, "ple-gguf")
-        # Also list immediate subdirectories that look like directory-based engram stores (e.g. DeepSeek)
-        for child in sorted(engram_root.iterdir(), key=lambda x: x.name.casefold()):
-            if child.is_dir() and not any(child.glob("*.gguf")):
-                if any(child.iterdir()):
-                    add("engram", child, "engram-dir")
+    for attachments in module_roots:
+        if not attachments.is_dir():
+            continue
+        # Engram (GGUF PLE tables or directory stores)
+        engram_root = attachments / "engram"
+        if engram_root.is_dir():
+            for p in _walk_attachments(engram_root, (".gguf",)):
+                add("engram", p, "ple-gguf", attachments)
+            # Also list immediate subdirectories that look like directory-based engram stores (e.g. DeepSeek)
+            for child in sorted(engram_root.iterdir(), key=lambda x: x.name.casefold()):
+                if child.is_dir() and not any(child.glob("*.gguf")):
+                    if any(child.iterdir()):
+                        add("engram", child, "engram-dir", attachments)
 
-    # Vision projectors (mmproj)
-    for p in _walk_attachments(attachments / "mmproj", (".gguf",)):
-        add("mmproj", p, "mmproj")
+        # Vision projectors (mmproj)
+        for p in _walk_attachments(attachments / "mmproj", (".gguf",)):
+            add("mmproj", p, "mmproj", attachments)
 
-    # Speculative / draft modules (mtp, dflash, dspark)
-    for sub, method in (("mtp", "mtp"), ("dflash", "dflash"), ("dspark", "dspark")):
-        for p in _walk_attachments(attachments / sub, (".gguf",)):
-            extra: dict[str, Any] = {}
-            try:
-                head = _module_header(p) or {}
-                if head.get("arch"):
-                    extra["arch"] = head["arch"]
-                if head.get("mtp_expert_format"):
-                    extra["mtp_expert_format"] = head["mtp_expert_format"]
-                if head.get("mtp"):
-                    extra["mtp"] = int(head["mtp"])
-            except (OSError, ValueError, struct.error):
-                pass
-            add("mtp", p, method, extra=extra or None)
+        # Speculative / draft modules (mtp, dflash, dspark)
+        for sub, method in (("mtp", "mtp"), ("dflash", "dflash"), ("dspark", "dspark")):
+            for p in _walk_attachments(attachments / sub, (".gguf",)):
+                extra: dict[str, Any] = {}
+                try:
+                    head = _module_header(p) or {}
+                    if head.get("arch"):
+                        extra["arch"] = head["arch"]
+                    if head.get("mtp_expert_format"):
+                        extra["mtp_expert_format"] = head["mtp_expert_format"]
+                    if head.get("mtp"):
+                        extra["mtp"] = int(head["mtp"])
+                except (OSError, ValueError, struct.error):
+                    pass
+                add("mtp", p, method, attachments, extra=extra or None)
 
-    # Expert placement ranks: attachments/rank, shallow model folders (e.g. DeepSeek-1214/*.prof), and shipped data/profiles.
+        # Expert placement ranks under attachments/rank
+        rank_root = attachments / "rank"
+        if rank_root.is_dir():
+            for p in _walk_attachments(rank_root, (".bin", ".prof")):
+                try:
+                    info = inspect_rank_file(p)
+                    add("rank", p, info["format"], attachments, extra=info)
+                except (OSError, ValueError, struct.error):
+                    add("rank", p, "profile" if p.suffix.lower() == ".prof" else "unknown", attachments)
+
+    # Shallow model folders (e.g. DeepSeek-1214/*.prof) and shipped data/profiles.
     from .config import REPO_ROOT
-    rank_root = attachments / "rank"
-    if rank_root.is_dir():
-        for p in _walk_attachments(rank_root, (".bin", ".prof")):
-            try:
-                info = inspect_rank_file(p)
-                add("rank", p, info["format"], extra=info)
-            except (OSError, ValueError, struct.error):
-                # Keep unparsed .prof or non-STRP files visible as unchecked rather than crashing
-                add("rank", p, "profile" if p.suffix.lower() == ".prof" else "unknown")
-    for extra_root, depth in ((models_dir, 1), (REPO_ROOT / "data" / "profiles", 1)):
+    primary_attachments = catalog.config.modules_dir
+    extra_rank_roots: list[tuple[Path, int, Optional[Path]]] = [
+        (mroot, 1, mroot / "attachments") for mroot in model_roots
+    ]
+    extra_rank_roots.append((REPO_ROOT / "data" / "profiles", 1, None))
+    for extra_root, depth, skip_dir in extra_rank_roots:
         if not extra_root or not extra_root.is_dir():
             continue
-        for p in _walk_attachments(extra_root, (".prof",), max_depth=depth, skip_dir=attachments):
+        for p in _walk_attachments(extra_root, (".prof",), max_depth=depth, skip_dir=skip_dir):
             try:
                 info = inspect_rank_file(p)
-                add("rank", p, info["format"], extra=info)
+                add("rank", p, info["format"], primary_attachments, extra=info)
             except (OSError, ValueError, struct.error):
                 pass
 
