@@ -237,11 +237,13 @@ def image_control(session, body, *, prepare=False):
 
 
 def preset_stream(controller, body, model, max_tokens, cancel):
-    options = {k: body[k] for k in SAMPLING if body.get(k) is not None}
+    options = {k: body[k] for k in SAMPLING if body.get(k) is not None and not (k == "seed" and body[k] == -1)}
     if max_tokens is not None:
         options["num_predict"] = int(max_tokens)
     if "context" in body:
         options["num_ctx"] = body["context"]
+    elif "basalama_context" in body:
+        options["num_ctx"] = body["basalama_context"]
 
     def check_cancel():
         if cancel.is_set():

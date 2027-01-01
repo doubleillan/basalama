@@ -298,6 +298,8 @@ def make_api_server(
             min_p = body.get("min_p")
             repeat_penalty = body.get("repeat_penalty")
             seed = body.get("seed")
+            if seed == -1:
+                seed = None
             raw_stop = body.get("stop")
             stop = [raw_stop] if isinstance(raw_stop, str) else (raw_stop if isinstance(raw_stop, list) else None)
             continue_final = body.get("continue_final_message")
@@ -314,11 +316,14 @@ def make_api_server(
                 "illama_capture_output", "illama_ram_cache", "presence_penalty", "frequency_penalty",
                 "dry_multiplier", "dry_base", "dry_allowed_length",
             ) if key in body}
-            if client_key_file is not None and "basalama_context" in body:
-                if not model_id or split or images or type(body["basalama_context"]) is not int:
-                    return self._send_error(ValueError("Basalama context requires a single text model and integer context"))
-                extensions["requested_context"] = body["basalama_context"]
+            if "basalama_context" in body:
+                if not model_id or type(body["basalama_context"]) is not int:
+                    return self._send_error(ValueError("Basalama context requires a model and integer context"))
+                if not split and not images:
+                    extensions["requested_context"] = body["basalama_context"]
             image_context = body.get("basalama_image_context")
+            if images and not split and image_context is None and type(body.get("basalama_context")) is int:
+                image_context = body["basalama_context"]
             if images and not split:
                 try:
                     entry = compat.model_entry(session, model_id or (state.model_id if state else ""))

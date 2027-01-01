@@ -1940,10 +1940,10 @@ class BasalamaEngineSession:
                     opts.append("live_input=1")
 
                 room = self.state.context - len(prompt_ids) - (8 if capture_exact else 1)
-                if requested_context is not None and room < int(max_tokens or 1024):
-                    raise ValueError(f"{model_id} 입력 {len(prompt_ids)} + 출력 {max_tokens or 1024} + 예약 1 토큰이 컨텍스트 {self.state.context}을 초과합니다.")
-                if capture_exact and room < 1:
-                    raise ValueError("Exact continuation has no room in the resident context.")
+                if room < 1:
+                    if capture_exact:
+                        raise ValueError("Exact continuation has no room in the resident context.")
+                    raise ValueError(f"{model_id} 입력 {len(prompt_ids)} + 예약 1 토큰이 컨텍스트 {self.state.context}을 초과합니다.")
                 n_new = max(1, min(int(max_tokens or 1024), room))
                 ids_csv = ",".join(str(x) for x in prompt_ids)
                 opt_str = (" " + " ".join(opts)) if opts else ""
