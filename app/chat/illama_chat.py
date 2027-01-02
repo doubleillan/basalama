@@ -81,6 +81,7 @@ HTML = r"""
   <script defer src="/math-web/vendor/katex/contrib/auto-render.min.js"></script>
   <script defer src="/math-web/math-ui.js"></script>
   <link rel="stylesheet" href="/api-settings.css">
+  <script src="/version-check.js" defer></script>
   <script src="/api-settings.js" defer></script>
   <link rel="stylesheet" href="/inference-network.css">
   <script src="/inference-network.js" defer></script>
@@ -1272,6 +1273,11 @@ HTML = r"""
       </div>
 
       <div id="chatList" class="chat-list"></div>
+      <details class="github-version">
+          <summary>GitHub · <span data-version-label>버전 확인 중</span></summary>
+          <div data-version-detail></div>
+          <button type="button" data-version-refresh>다시 확인</button>
+        </details>
     </aside>
   </div>
 
@@ -5087,7 +5093,12 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def api_settings_request(self):
-        if self.command == "GET" and self.path in ("/api-settings.js", "/api-settings.css", "/inference-network.js", "/inference-network.css", "/bounded-select.js", "/bounded-select.css"):
+        if self.command == "GET" and self.path in ("/api/github-version", "/api/github-version?refresh=1"):
+            import github_version
+            refresh = self.path.endswith("?refresh=1") and self.headers.get("X-App-Version-Check") == "1"
+            json_response(self, github_version.status(refresh))
+            return True
+        if self.command == "GET" and self.path in ("/version-check.js", "/api-settings.js", "/api-settings.css", "/inference-network.js", "/inference-network.css", "/bounded-select.js", "/bounded-select.css"):
             body = (SHARED_WEB_DIR / self.path.lstrip("/")).read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", ("text/javascript" if self.path.endswith(".js") else "text/css") + "; charset=utf-8")

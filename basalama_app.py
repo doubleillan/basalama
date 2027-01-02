@@ -1100,10 +1100,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--native-worker-config", type=Path, default=None,
                    help="Optional integrated rear worker configuration; defaults to .local/native_worker.json if present")
     p.add_argument("--no-browser", action="store_true", help="Do not open browser automatically")
+    p.add_argument("--api-network", choices=("private", "local", "lan", "tailscale"), default="private",
+                   help="Key-protected API listeners. Localhost is always included.")
+    p.add_argument("--rotate-api-key", action="store_true", help="Replace the existing client API key on startup")
     args = p.parse_args(argv)
 
-    if args.port == args.api_port:
-        raise ValueError("--port and --api-port must be distinct")
+    if len({args.port, args.api_port, 19544}) != 3:
+        p.error("Use distinct ports. Port 19544 is reserved for the authenticated API.")
 
     os.environ.setdefault("BASALAMA_CHAT_DATA", str(REPO_ROOT / ".local" / "chat_data"))
     import illama_chat as chat  # type: ignore
@@ -1187,14 +1190,12 @@ def main(argv: list[str] | None = None) -> int:
     chat.UNIFIED_CONTROLLER = controller
 
     api_server = make_api_server(controller.session, "127.0.0.1", args.api_port, controller=controller)
-    engine_key_path = Path.home() / "AppData" / "Local" / "LocalLLMAPI" / "basalama.key"
-    authenticated_api = None
-    if engine_key_path.is_file():
-        try:
-            authenticated_api = make_api_server(controller.session, "127.0.0.1", 19544,
-                                                controller=controller, client_key_file=engine_key_path)
-        except OSError:
-            print("Basalama authenticated API port 19544 is unavailable.", flush=True)
+    from basalama.api_access import open_listeners, show_access
+    key_path, keyed = open_listeners(
+        "basalama", 19544, args.api_network,
+        lambda host, port, key: make_api_server(controller.session, host, port,
+                                                controller=controller, client_key_file=key),
+        rotate=args.rotate_api_key)
     chat.LOCAL_API_BASE = f"http://127.0.0.1:{api_server.server_port}"
     chat.ensure_store()
 
@@ -1218,8 +1219,7 @@ def main(argv: list[str] | None = None) -> int:
         threading.Thread(target=api_server.serve_forever, daemon=True),
         threading.Thread(target=gui_server.serve_forever, daemon=True),
     ]
-    if authenticated_api is not None:
-        threads.append(threading.Thread(target=authenticated_api.serve_forever, daemon=True))
+    threads.extend(threading.Thread(target=srv.serve_forever, daemon=True) for srv in keyed)
     if ts_gui_server is not None:
         threads.append(threading.Thread(target=ts_gui_server.serve_forever, daemon=True))
     if status_server is not None:
@@ -1234,8 +1234,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"basalama Phone:   {ts_gui_url}", flush=True)
     print(f"basalama Manager: {gui_url}manager/", flush=True)
     print(f"basalama API:     {api_url}", flush=True)
-    if authenticated_api is not None:
-        print("Basalama authenticated API: http://127.0.0.1:19544/v1", flush=True)
+    show_access("basalama", key_path, keyed)
+    import github_version
+    github_version.start()
     print(f"Models dir:       {controller.config.models_dir}", flush=True)
     print(f"Modules dir:      {controller.config.modules_dir}", flush=True)
 
@@ -1256,7 +1257,7 @@ def main(argv: list[str] | None = None) -> int:
                     pass
             controller.native_worker = None
         controller.close()
-        for srv in (gui_server, ts_gui_server, api_server, authenticated_api, status_server):
+        for srv in (gui_server, ts_gui_server, api_server, *keyed, status_server):
             if srv is None:
                 continue
             try:

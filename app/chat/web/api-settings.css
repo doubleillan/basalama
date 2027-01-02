@@ -18,3 +18,9 @@
 #api-settings-dialog .api-status[data-error=true]{color:var(--danger,#ff9292)}
 @media(max-width:480px){#api-settings-dialog{padding:16px}#api-settings-dialog .api-row{grid-template-columns:1fr;gap:0}}
 #model-settings-dialog #api-settings-dialog.api-settings-embedded{width:100%;max-height:none;overflow:visible;border:0;border-radius:0;padding:0;background:transparent}
+
+.github-version { flex:0 0 auto; min-width:0; margin:4px 10px; font-size:12px; line-height:1.6; color:var(--muted, #a6a9b5); }
+.github-version summary { padding:5px 0; cursor:pointer; overflow-wrap:anywhere; }
+.github-version[data-state=update] summary,.github-version[data-state=different] summary { color:var(--accent, #cb995d); }
+.github-version [data-version-detail] { white-space:pre-line; overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
+.github-version [data-version-refresh] { padding:3px 10px; min-height:28px; margin-top:5px; background:transparent; border:1px solid currentColor; border-radius:8px; font-size:12px; color:inherit; cursor:pointer; }

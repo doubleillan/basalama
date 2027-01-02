@@ -63,14 +63,14 @@ def capabilities(session, entry):
             "vision_sequential": bool(vision and not vision["resident"]), "count_tokens": True, "parallel_slots": 1}
 
 
-def reasoning_capabilities(entry):
+def reasoning_capabilities(entry, *, flash=False):
     arch = entry.get("arch")
     if arch == MUSEGLIMMER_ARCH:
         return {"values": list(MUSEGLIMMER_EFFORTS), "source": "template"}
     if arch == DEEPSEEK_ARCH:
         return {"values": ["none", "low", "high", "max"], "source": "template",
                 "numeric_range": DEEPSEEK_EFFORT_RANGE}
-    if flash_effort_model(entry):
+    if flash or flash_effort_model(entry):
         return {"values": ["none", *FLASH_EFFORTS], "source": "template"}
     if arch in PROMPT_TOGGLE_ARCHES:
         return {"values": ["none", "on"], "source": "template"}
@@ -91,6 +91,7 @@ def preset_entries(controller):
         yield {"id": preset_chat.PREFIX + row["id"], "object": "model", "owned_by": "basalama",
                "arch": plan.arch, "layers": plan.layers, "context_length": plan.context,
                "name": row.get("name", row["id"]),
+               "reasoning_effort": reasoning_capabilities({"arch": plan.arch}, flash=getattr(plan, "flash_effort", False)),
                "capabilities": {"streaming": True, "tools": False, "vision": False,
                                 "vision_supported": False, "count_tokens": False, "parallel_slots": 1}}
 

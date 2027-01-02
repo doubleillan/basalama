@@ -21,7 +21,7 @@ Compared to upstream Basalt `v0.7.3`, `basalama` adds the following capabilities
 - **Unified Web GUI, `/manager/`, and OpenAI Loopback API**:
   - Integrated Chat GUI (`:8100/`: streaming, `<think>` controls, KaTeX math, attachments, separate K/V KV cache selection, pause/TPS limits, Exact Continue, mid-generation `추론에 추가`, and named RAM cache snapshots).
   - `/manager/` UI for folder/module configuration (including multi-folder scanning and direct Hugging Face downloads), saved solo & multi-PC presets, live per-PC VRAM/RAM/SSD residency telemetry, expert activity heatmaps, interactive manual expert placement/pinning/slot limits, and automatic swap policies.
-  - OpenAI-compatible loopback API (`:19543/v1`) plus an optional authenticated local endpoint (`:19544/v1`).
+  - OpenAI-compatible loopback API (`:19543/v1`) plus a key-protected API on port 19544.
 - **Multi-PC Distributed Stage Splitting (Native TCP Stages)**:
   - HMAC-authenticated binary TCP stage pipeline (`BASALAMA_STAGE_KEY`) supporting 2-PC and N-PC arbitrary-order / multi-segment pipelines (`1-2-3-1`, `1-2-1-3` on `qwen4exp`), 128-token batched prefill, distributed speculative `VERIFY/COMMIT` and lookup, UVA pinned RAM (DecMoe) pipeline overlap, per-PC mixed models/quantizations, DeepSeek-V4.1 Flash 1214 contiguous 2-PC stages (cuts 1–39, FP16 KV), and dense Gemma 4 FP8 KV split contract.
 - **Standalone Model Setup & Direct Hugging Face Downloader**:
@@ -152,6 +152,20 @@ basalama-gui.bat --no-browser --port 8100 --api-port 19543
 - **Chat GUI**: `http://127.0.0.1:8100/` (streaming, `<think>` reasoning display, Continue, KaTeX math, chat history stored separately in `.local/chat_data`)
 - **Model & Module Manager**: `http://127.0.0.1:8100/manager/` (configure `models_dir` and `modules_dir`, inspect/select `engram`/`mmproj`/`mtp`/`rank` modules, load/unload/cancel)
 - **OpenAI Loopback API**: `http://127.0.0.1:19543/v1` (`/health`, `/v1/models`, `/v1/chat/completions` with streaming SSE & mid-stream cancellation via `STOP`)
+
+### API access from another PC
+
+The unified server prints its API key and base URLs to the interactive console. Enter the displayed LAN or Tailscale URL (`http://<IP>:19544/v1`) and the key in your OpenAI-compatible client. Remote clients can list models and use Chat Completions. The same API key can change model execution settings for everyone on the server, so only share it with trusted users. Models with `x_model_settings: 1` support `POST /v1/model-settings`. Send `{"model":"model-id"}` to read the controls and revision. Send `{"model":"model-id","revision":"returned revision","changes":{"kv-cache":"fp16"}}` to persist changes. The server may reload the active model. The server generates a per-user LocalLLMAPI/basalama.key on first launch and reuses it. Restart with --rotate-api-key to replace it. Keep the key file and console contents private.
+
+The default --api-network private listens on loopback, private LAN and Tailscale-range IPv4 addresses. Use local for loopback only, or lan or tailscale to add only that network. Plain HTTP on a LAN is unencrypted. Use trusted networks only. Firewall settings are unchanged.
+
+### Checking and updating the installed source
+
+Startup checks the public GitHub `main` branch in the background. Open **GitHub** below the chat history or run `python github_version.py` to check again. Git installs report the commit and tracked edits. ZIP installs compare published source files. The result excludes the native executable and model weights. Set `LOCAL_APP_VERSION_CHECK=0` to disable the startup request. A failed check leaves the server running.
+
+Use `git-update.bat --preview` to compare commits and `git-update.bat` to update a clean Git installation. Starting with this version the updater checks the selected commit for the authenticated API listener, key handling and model settings before a fast-forward. It rejects updates containing private API settings. Python-only updates keep the installed engine. Restart the server after updating and verify the addresses in its console. The existing valid API key remains in place unless you request rotation.
+
+The model list distinguishes `max_context_length` (model capacity), `configured_context_length` (saved preset) and `loaded_context_length` (current allocation). Unknown values may be absent or null.
 
 ### Live expert placement
 

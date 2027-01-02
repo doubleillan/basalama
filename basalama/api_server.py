@@ -44,7 +44,8 @@ def make_api_server(
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Access-Control-Allow-Origin", "*")
+            if client_key_file is None:
+                self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(raw)
@@ -77,42 +78,29 @@ def make_api_server(
             return data
 
         def do_OPTIONS(self) -> None:
-            if not self._local_key_path_allowed("OPTIONS"): return
+            if not self._api_allowed(): return
             self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
+            if client_key_file is None:
+                self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-        def _local_key_path_allowed(self, method):
+        def _api_allowed(self):
             if client_key_file is None:
                 return True
-            path = self.path.partition("?")[0]
-            allowed = {"GET": {"/v1/models", "/health"}, "POST": {"/v1/chat/completions", "/v1/basalama/prepare-context"}}
-            if path not in allowed.get(method, ()):
-                self.close_connection = True
-                self._send_json({"error": {"message": "Not found", "type": "local_api_error"}}, 404)
-                return False
-            expected_host = f"127.0.0.1:{self.server.server_port}"
-            if self.headers.get_all("Host", []) != [expected_host] or self.headers.get("Origin"):
-                self.close_connection = True
-                self._send_json({"error": {"message": "Use the local API from your application server", "type": "local_api_error"}}, 403)
-                return False
-            auth = self.headers.get_all("Authorization", [])
-            try:
-                key = client_key_file.read_text(encoding="ascii").strip()
-                candidate = auth[0].encode("ascii") if len(auth) == 1 else b""
-                good = len(key) == 49 and key.startswith("local-") and __import__("hmac").compare_digest(candidate, ("Bearer " + key).encode("ascii"))
-            except (OSError, UnicodeError):
-                good = False
-            if not good:
-                self.close_connection = True
-                self._send_json({"error": {"message": "Basalama API key required", "type": "local_api_error"}}, 401)
-            return good
+            from .api_access import key_status
+            code, message = key_status(self, host, client_key_file, prepare_context=True)
+            if code == 200:
+                return True
+            self.close_connection = True
+            error = {"error": {"message": message, "type": "local_api_error"}}
+            self._send_json(error, code)
+            return False
 
         def do_GET(self) -> None:
-            if not self._local_key_path_allowed("GET"): return
+            if not self._api_allowed(): return
             path = urlsplit(self.path).path.rstrip("/") or "/"
             if path == "/health":
                 self._send_json(session.status())
@@ -122,7 +110,8 @@ def make_api_server(
             if path == "/v1/models":
                 models = session.catalog.refresh()
                 status = session.status()
-                state = session.state
+                # Use one status snapshot so a concurrent reload cannot mix two models.
+                loaded_id = status.get("model") if status.get("loaded") and not status.get("split_route") else None
                 now = int(time.time())
                 rows = [
                     {
@@ -133,23 +122,48 @@ def make_api_server(
                         "arch": m["arch"],
                         "layers": m.get("layers"),
                         "expert_count": m.get("expert_count"),
-                        "context_length": (status.get("context") if state and state.model_id == m["id"]
-                                           else m.get("context_length")),
-                        "status": {"value": "loaded" if state and state.model_id == m["id"]
-                                   and status.get("loaded") else "unloaded"},
+                        "max_context_length": m.get("context_length"),
+                        "loaded_context_length": status.get("context") if loaded_id == m["id"] else None,
+                        "context_length": status.get("context") if loaded_id == m["id"] else m.get("context_length"),
+                        "status": {"value": "loaded" if loaded_id == m["id"] else "unloaded"},
                         "capabilities": compat.capabilities(session, m),
                         "reasoning_effort": compat.reasoning_capabilities(m),
                     }
                     for m in sorted(models.values(), key=lambda x: x["id"].casefold())
                 ]
-                rows.extend(compat.preset_entries(controller))
+                for preset in compat.preset_entries(controller):
+                    active = status.get("loaded") and status.get("split_route") == preset["id"]
+                    preset.update(configured_context_length=preset.get("context_length"),
+                                  loaded_context_length=status.get("context") if active else None,
+                                  status={"value": "loaded" if active else "unloaded"})
+                    rows.append(preset)
+                if client_key_file is not None and controller is not None:
+                    for row in rows:
+                        row["x_model_settings"] = 1
                 self._send_json({"object": "list", "data": rows})
                 return
             self._send_json({"error": {"message": f"Not found: {path}"}}, 404)
 
         def do_POST(self) -> None:
-            if not self._local_key_path_allowed("POST"): return
+            if not self._api_allowed(): return
             path = urlsplit(self.path).path.rstrip("/") or "/"
+            if path == "/v1/model-settings" and client_key_file is not None and controller is not None:
+                from . import model_settings_api, preset_settings
+                def read(model):
+                    if model.startswith("saved-preset/"):
+                        if not any(r["id"] == model for r in compat.preset_entries(controller)):
+                            raise ValueError("Unknown preset")
+                        return preset_settings.view(controller, model)
+                    view = controller.local_model_view(model)
+                    if view["model"] != model:
+                        raise ValueError("Unknown model")
+                    return view
+                def save(model, settings):
+                    if model.startswith("saved-preset/"):
+                        return preset_settings.save(controller, model, settings)
+                    return controller.application_model_settings({"model": model, "settings": settings})
+                status, data = model_settings_api.handle(self, "basalama", read, save)
+                return self._send_json(data, status)
             try:
                 body = self._read_json(path)
             except (ValueError, TypeError, OverflowError) as exc:
@@ -400,7 +414,8 @@ def make_api_server(
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            if client_key_file is None:
+                self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.close_connection = True
 

@@ -49,3 +49,9 @@ scratch/
 *.tokens
 local_config.json
 worklog.md
+
+# Per-user inference access
+LocalLLMAPI/
+illama.key
+basalama.key
+*.dscapi

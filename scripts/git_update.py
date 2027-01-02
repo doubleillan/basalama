@@ -17,6 +17,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+if __package__:
+    from .api_update_guard import preflight
+else:
+    from api_update_guard import preflight
+
 REBUILD_TRIGGER_PREFIXES = ("src/", "include/", "cmake/")
 REBUILD_TRIGGER_FILES = {"cmakelists.txt"}
 DEFAULT_BUILD_MODELS = "qwen4exp+qwen35+gemma4+deepseek41+museglimmer"
@@ -91,10 +96,9 @@ def main(argv: list[str] | None = None) -> int:
     if r_url.returncode != 0:
         print(f"[ERROR] Remote '{args.remote}' is not configured.", file=sys.stderr)
         return 1
-    remote_url = r_url.stdout.strip()
 
     print(f"Repository: {repo}")
-    print(f"Source:     {args.remote} ({remote_url}) <- {branch}")
+    print(f"Source:     {args.remote} <- {branch}")
 
     # Check in-progress git state
     for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"):
@@ -144,7 +148,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[ERROR] Remote tracking branch '{upstream}' not found.", file=sys.stderr)
         return 1
 
-    counts = run_git(repo, ["rev-list", "--left-right", "--count", f"HEAD...{upstream}"]).stdout.strip().split()
+    target = r_up.stdout.strip()
+    try:
+        preflight(repo, target)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+        print(f"[BLOCKED] {exc}", file=sys.stderr)
+        return 3
+    counts = run_git(repo, ["rev-list", "--left-right", "--count", f"HEAD...{target}"]).stdout.strip().split()
     ahead, behind = int(counts[0]), int(counts[1])
 
     if ahead == 0 and behind == 0:
@@ -167,11 +177,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # behind > 0 and ahead == 0 -> safe fast-forward check
     changed_files = [
-        ln for ln in run_git(repo, ["diff", "--name-only", f"HEAD..{upstream}"]).stdout.splitlines() if ln.strip()
+        ln for ln in run_git(repo, ["diff", "--name-only", f"HEAD..{target}"]).stdout.splitlines() if ln.strip()
     ]
     old_sha = run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
 
-    r_ff = run_git(repo, ["merge", "--ff-only", upstream], check=False)
+    r_ff = run_git(repo, ["merge", "--ff-only", "--no-overwrite-ignore", target], check=False)
     if r_ff.returncode != 0:
         print(
             "[BLOCKED] Fast-forward update refused (possible untracked file conflict). Local files preserved:\n"
